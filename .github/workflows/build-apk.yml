@@ -42,6 +42,16 @@ jobs:
             cp -a "$tmp"/. build/
           }
           shopt -s nullglob
+          # Safety check: exactly one base project ZIP is allowed
+          base_zips=()
+          for f in *.zip; do
+            case "$f" in *phase*|*patch*|*update*) ;; *) base_zips+=("$f") ;; esac
+          done
+          if [ "${#base_zips[@]}" -gt 1 ]; then
+            echo "::error::More than one base project ZIP found: ${base_zips[*]}"
+            echo "ERROR: Keep only ONE project ZIP in the repo. Delete the old ones and run again."
+            exit 1
+          fi
           for f in *.zip; do
             case "$f" in *phase*|*patch*|*update*) continue ;; esac
             echo "Unpacking base ZIP: $f"
@@ -55,6 +65,11 @@ jobs:
           done
           test -f build/package.json || { echo "ERROR: package.json not found. Upload the full project ZIP to the repo."; exit 1; }
           test -d build/native-android || { echo "ERROR: native-android folder not found."; exit 1; }
+          if grep -q "no intermediate Granted dialog" build/src/components/VoiceView.tsx; then
+            echo "BUILD CHECK: voice code is the NEW version (popup fix present)"
+          else
+            echo "::warning::BUILD CHECK: voice code is the OLD version (popup fix missing)"
+          fi
           echo "Automation files present:"
           ls build/native-android/app/src/main/java/com/zuzu/ai/assistant/
 
