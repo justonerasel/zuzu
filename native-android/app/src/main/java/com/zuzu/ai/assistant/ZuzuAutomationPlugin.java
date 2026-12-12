@@ -3,7 +3,6 @@ package com.zuzu.ai.assistant;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.provider.Settings;
 import android.text.TextUtils;
 
@@ -19,7 +18,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.util.List;
 
 /**
- * Capacitor plugin "ZuzuAutomation": phone control (Accessibility) + notification reading / auto-reply.
+ * Capacitor plugin "ZuzuAutomation": phone control (Accessibility) + notification reading.
  */
 @CapacitorPlugin(name = "ZuzuAutomation")
 public class ZuzuAutomationPlugin extends Plugin {
@@ -162,39 +161,6 @@ public class ZuzuAutomationPlugin extends Plugin {
         JSObject r = new JSObject();
         r.put("success", true);
         r.put("texts", arr);
-        call.resolve(r);
-    }
-
-    @PluginMethod
-    public void setAutoReply(PluginCall call) {
-        SharedPreferences.Editor ed = getContext()
-                .getSharedPreferences(ZuzuNotificationListener.PREFS, Context.MODE_PRIVATE).edit();
-        if (call.hasOption("enabled")) {
-            ed.putBoolean(ZuzuNotificationListener.KEY_ENABLED, Boolean.TRUE.equals(call.getBoolean("enabled", false)));
-        }
-        if (call.hasOption("message")) {
-            ed.putString(ZuzuNotificationListener.KEY_MESSAGE, call.getString("message", ZuzuNotificationListener.DEFAULT_MESSAGE));
-        }
-        if (call.hasOption("cooldownMinutes")) {
-            Integer c = call.getInt("cooldownMinutes", 30);
-            ed.putInt(ZuzuNotificationListener.KEY_COOLDOWN_MIN, c == null ? 30 : c);
-        }
-        if (call.hasOption("apps")) {
-            ed.putString(ZuzuNotificationListener.KEY_APPS, call.getString("apps", ZuzuNotificationListener.DEFAULT_APPS));
-        }
-        ed.apply();
-        getAutoReplyConfig(call);
-    }
-
-    @PluginMethod
-    public void getAutoReplyConfig(PluginCall call) {
-        SharedPreferences p = getContext()
-                .getSharedPreferences(ZuzuNotificationListener.PREFS, Context.MODE_PRIVATE);
-        JSObject r = new JSObject();
-        r.put("enabled", p.getBoolean(ZuzuNotificationListener.KEY_ENABLED, false));
-        r.put("message", p.getString(ZuzuNotificationListener.KEY_MESSAGE, ZuzuNotificationListener.DEFAULT_MESSAGE));
-        r.put("cooldownMinutes", p.getInt(ZuzuNotificationListener.KEY_COOLDOWN_MIN, 30));
-        r.put("apps", p.getString(ZuzuNotificationListener.KEY_APPS, ZuzuNotificationListener.DEFAULT_APPS));
         call.resolve(r);
     }
 

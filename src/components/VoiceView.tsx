@@ -9,13 +9,14 @@ import {
   History,
   Send
 } from 'lucide-react';
-import { AppSettings, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
+import { AppSettings, EmotionStyleId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
   PERSONALITIES,
   VOICE_IDENTITIES,
   getDefaultGeminiVoiceForIdentity,
   resolveGeminiVoiceForSettings
 } from '../constants/personalities';
+import { parseEmotionTaggedResponse } from '../utils/conversationEngine';
 import {
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
@@ -47,6 +48,7 @@ interface VoiceViewProps {
   onUpdateSettings: (settings: Partial<AppSettings>) => void;
   onMinimize: () => void;
   onCancelSession?: () => void;
+  onVoiceStatusChange?: (status: 'idle' | 'listening' | 'thinking' | 'speaking' | 'muted') => void;
   onOpenHistory?: () => void;
   currentSession: VoiceSession | null;
   setCurrentSession: React.Dispatch<React.SetStateAction<VoiceSession | null>>;
@@ -58,6 +60,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   onUpdateSettings,
   onMinimize,
   onCancelSession,
+  onVoiceStatusChange,
   onOpenHistory,
   currentSession,
   setCurrentSession,
@@ -411,7 +414,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       suppressContinuousOnceRef.current = false;
       if (cmd) {
         handleUserVoiceInputRef.current(cmd);
-      } else {
+      } else if (!isListening && !isProcessing && !isSpeaking && !isStartingRef.current && captureControllerRef.current === null) {
         ensurePermissionAndStartRef.current();
       }
     };
@@ -474,11 +477,21 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     return () => window.removeEventListener('zuzu-voice-stop', onStop);
   }, []);
 
-  // Keep all app-generated UI/haptic/notification sounds muted while Voice Mode is active, and restore preference afterward
+  // Keep all app-generated UI/haptic/notification sounds muted while Voice Mode is active, and notify parent shell
   const isVoiceConversationActive = isListening || isProcessing || isSpeaking || isMuted;
   useEffect(() => {
     setVoiceModeQuiet('voiceview', isVoiceConversationActive);
-  }, [isVoiceConversationActive]);
+    const liveStatus = isMuted
+      ? 'muted'
+      : isSpeaking
+      ? 'speaking'
+      : isProcessing
+      ? 'thinking'
+      : isListening
+      ? 'listening'
+      : 'idle';
+    onVoiceStatusChange?.(liveStatus);
+  }, [isVoiceConversationActive, isListening, isProcessing, isSpeaking, isMuted]);
 
   const handleToggleMute = () => {
     const nextMuted = !isMutedRef.current;
@@ -487,11 +500,12 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     setSpeakingMuted(nextMuted);
   };
 
-  // Speak response using human Gemini TTS or free Android native TextToSpeech / browser SpeechSynthesis
+  // Speak response using expressive Gemini TTS or calibrated native/browser fallback
   const speakZuzuResponse = (
     responseText: string,
     targetIdentity: VoiceIdentity,
-    onFinishCallback?: () => void
+    onFinishCallback?: () => void,
+    emotionStyle?: EmotionStyleId
   ) => {
     if (isCancelledRef.current) return;
     const latestSettings = settingsRef.current;
@@ -509,6 +523,10 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       voiceIdentity: targetIdentity,
       voiceName,
       customGeminiKey: latestSettings.customGeminiApiKey,
+      emotionStyle,
+      personality: latestSettings.activePersonality,
+      gfIntensity: latestSettings.gfIntensity,
+      languageHint: latestSettings.recognitionLanguage,
       speechRate: latestSettings.speechRate,
       volume: latestSettings.volume ?? 1.0,
       onStart: () => {
@@ -788,7 +806,12 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         return;
       }
 
-      const aiReply = aiResult.reply;
+      const parsedAiReply = parseEmotionTaggedResponse(aiResult.reply, false);
+      const aiReply = parsedAiReply.cleanText;
+      const resolvedEmotion =
+        aiResult.emotionStyle && aiResult.emotionStyle !== 'neutral'
+          ? aiResult.emotionStyle
+          : parsedAiReply.emotionStyle;
       const sources = Array.isArray(aiResult.sources) ? aiResult.sources : [];
       setLastSources(sources);
 
@@ -804,7 +827,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       setIsProcessing(false);
       setAiReplyText(aiReply);
 
-      speakZuzuResponse(aiReply, currentId);
+      speakZuzuResponse(aiReply, currentId, undefined, resolvedEmotion);
     } catch (err: any) {
       if (err?.name === 'AbortError' || isCancelledRef.current) {
         setIsProcessing(false);

@@ -12,7 +12,7 @@ import {
   Bell,
   Send
 } from 'lucide-react';
-import { ActiveTab, AppSettings, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
+import { ActiveTab, AppSettings, EmotionStyleId, RecognitionLanguage, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
   VOICE_IDENTITIES,
   getDefaultGeminiVoiceForIdentity,
@@ -36,13 +36,14 @@ import {
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
 import { saveVoiceSession, getMemories, saveMemory } from '../utils/storage';
-import { getPersonalizedGreeting } from '../utils/greetingHelper';
+import { getPersonalizedGreeting, nextDashboardGreetingNonce } from '../utils/greetingHelper';
 import { ScreenAssistantModal } from './ScreenAssistantModal';
 import { NotesRemindersModal, getNotes, getReminders, executeConfirmedMessageIntent } from './NotesRemindersModal';
 import { getReminderCategory } from '../utils/assistantStore';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { formatSourcePublicationTime } from '../utils/sourceFormat';
+import { SUPPORTED_LANGUAGES, parseEmotionTaggedResponse } from '../utils/conversationEngine';
 
 interface DashboardViewProps {
   settings: AppSettings;
@@ -60,8 +61,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onNavigateTab,
   onRequestApiKeyModal
 }) => {
-  // 1. Clock and Greeting State
-  const [greeting, setGreeting] = useState<string>(() => getPersonalizedGreeting(settings));
+  // 1. Clock and Greeting State (stable non-repeating per visit/context)
+  const greetingNonceRef = useRef<number>(nextDashboardGreetingNonce());
+  const [greeting, setGreeting] = useState<string>(() =>
+    getPersonalizedGreeting(settings, new Date(), {
+      weatherCity: settings.lastWeatherCity,
+      visitNonce: greetingNonceRef.current
+    })
+  );
   const [timeString, setTimeString] = useState<string>('09:41');
   const [amPmString, setAmPmString] = useState<string>('AM');
   const [dayString, setDayString] = useState<string>('Wednesday');
@@ -166,13 +173,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     };
   }, []);
 
-  // Real-time Clock & Greeting Effect
+  // Refresh welcome message ONLY when personality/language/hour-slot changes (never flickering every second)
+  const lastGreetingHourRef = useRef<number>(new Date().getHours());
+  useEffect(() => {
+    setGreeting(
+      getPersonalizedGreeting(settings, new Date(), {
+        weatherCity: settings.lastWeatherCity,
+        visitNonce: greetingNonceRef.current
+      })
+    );
+  }, [
+    settings.activePersonality,
+    settings.gfGreetingEnabled,
+    settings.gfIntensity,
+    settings.userNickname,
+    settings.assistantNickname,
+    settings.greetingStyle,
+    settings.timeBasedGreetings,
+    settings.recognitionLanguage,
+    settings.lastWeatherCity
+  ]);
+
+  // Real-time Clock Effect
   useEffect(() => {
     const updateClock = () => {
       const now = new Date();
       const hour = now.getHours();
 
-      setGreeting(getPersonalizedGreeting(settings, now));
+      if (hour !== lastGreetingHourRef.current) {
+        lastGreetingHourRef.current = hour;
+        setGreeting(
+          getPersonalizedGreeting(settingsRef.current, now, {
+            weatherCity: settingsRef.current.lastWeatherCity,
+            visitNonce: greetingNonceRef.current
+          })
+        );
+      }
 
       const rawHour = hour % 12 || 12;
       const formattedHour = String(rawHour).padStart(2, '0');
@@ -189,16 +225,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     updateClock();
     const interval = setInterval(updateClock, 1000);
     return () => clearInterval(interval);
-  }, [
-    settings.activePersonality,
-    settings.gfGreetingEnabled,
-    settings.gfIntensity,
-    settings.userNickname,
-    settings.assistantNickname,
-    settings.greetingStyle,
-    settings.timeBasedGreetings,
-    settings.recognitionLanguage
-  ]);
+  }, []);
 
   // Begin live microphone speech capture cleanly
   const beginMicCapture = async () => {
@@ -608,9 +635,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         return;
       }
 
-      const reply = aiResult.reply;
+      const cleanReply = parseEmotionTaggedResponse(aiResult.reply, false).cleanText;
       const sources = Array.isArray(aiResult.sources) ? aiResult.sources : [];
-      setLastAiResponse(reply);
+      setLastAiResponse(cleanReply);
       setLastSources(sources);
 
       const aiVoiceMsg: VoiceMessage = {
@@ -618,7 +645,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         conversation_type: 'voice',
         sessionId: currentSessionRef.current?.id || 'vox',
         sender: 'assistant',
-        text: reply,
+        text: cleanReply,
         timestamp: Date.now() + 100,
         voiceIdentity: currentId,
         audioDuration: 3,
@@ -630,7 +657,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         saveVoiceSession(currentSessionRef.current);
       }
 
-      speakSpokenReply(reply, currentId);
+      speakSpokenReply(cleanReply, currentId, aiResult.emotionStyle);
     } catch (err: any) {
       if (err?.name === 'AbortError' || isCancelledRef.current) {
         setOrbState('idle');
@@ -649,8 +676,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  // Speak response using free Android native TextToSpeech / browser SpeechSynthesis
-  const speakSpokenReply = (textToSpeak: string, identity: VoiceIdentity) => {
+  // Speak response using expressive Gemini TTS or emotion-calibrated fallback speech
+  const speakSpokenReply = (textToSpeak: string, identity: VoiceIdentity, emotionStyle?: EmotionStyleId) => {
     const latestSettings = settingsRef.current;
     const resolved = resolveGeminiVoiceForSettings(latestSettings.geminiVoiceName, identity);
     const voiceName =
@@ -666,6 +693,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       voiceIdentity: identity,
       voiceName,
       customGeminiKey: latestSettings.customGeminiApiKey,
+      emotionStyle,
+      personality: latestSettings.activePersonality,
+      gfIntensity: latestSettings.gfIntensity,
+      languageHint: latestSettings.recognitionLanguage,
       speechRate: latestSettings.speechRate,
       volume: latestSettings.volume ?? 1.0,
       onStart: () => {
@@ -742,9 +773,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  // Toggle Language between English and Bengali
+  // Cycle Language across Auto, Bengali, English, Hindi, Urdu, Nepali
   const handleToggleLanguage = () => {
-    const nextLang = settings.recognitionLanguage === 'bn-BD' ? 'en-US' : 'bn-BD';
+    const order: RecognitionLanguage[] = ['auto', 'bn-BD', 'en-US', 'hi-IN', 'ur-PK', 'ne-NP'];
+    const idx = order.indexOf(settings.recognitionLanguage);
+    const nextLang = order[(idx + 1) % order.length];
     playHapticSound('switch');
     onUpdateSettings({ recognitionLanguage: nextLang });
   };
@@ -1016,7 +1049,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div>
             <div className="text-xs font-bold text-slate-800">Language</div>
             <div className="text-[10px] text-sky-700 font-semibold truncate">
-              {settings.recognitionLanguage === 'bn-BD' ? 'বাংলা (BN)' : 'English (US)'}
+              {SUPPORTED_LANGUAGES.find((l) => l.code === settings.recognitionLanguage)?.shortLabel || 'Auto'}
             </div>
           </div>
         </button>

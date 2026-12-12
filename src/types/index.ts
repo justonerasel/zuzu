@@ -15,6 +15,21 @@ export type PersonalityId =
 
 export type GfIntensity = 'sweet' | 'romantic' | 'playful' | 'flirty';
 
+export type RecognitionLanguage = 'auto' | 'bn-BD' | 'en-US' | 'hi-IN' | 'ur-PK' | 'ne-NP';
+
+export type EmotionStyleId =
+  | 'warm_caring'
+  | 'happy_excited'
+  | 'playful_teasing'
+  | 'romantic_flirty'
+  | 'shy_sweet'
+  | 'gentle_pout'
+  | 'empathetic_comfort'
+  | 'serious_focused'
+  | 'curious_engaged'
+  | 'calm_soothing'
+  | 'neutral';
+
 export interface Personality {
   id: PersonalityId;
   name: string;
@@ -163,6 +178,7 @@ export type ThemePresetId =
 export interface AppSettings {
   activeIdentity: VoiceIdentity;
   activePersonality: PersonalityId;
+  previousPersonality?: PersonalityId;
   customPersonalityPrompt: string;
   continuousListening: boolean;
   memoryEnabled: boolean; // Long-Term Memory toggle
@@ -174,7 +190,7 @@ export interface AppSettings {
   // Voice Calibration & Speech Preferences
   speechRate: number;
   soundEffects: boolean;
-  recognitionLanguage: 'auto' | 'en-US' | 'bn-BD';
+  recognitionLanguage: RecognitionLanguage;
   viewMode: 'android_frame' | 'fullscreen';
 
   // Orb Customization

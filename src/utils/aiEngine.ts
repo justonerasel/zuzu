@@ -94,7 +94,7 @@ export function generateIntelligentAnswer(options: GenerateResponseOptions): str
     }
   }
 
-  // 0.2 Developer / Creator Persona Knowledge (MD. Rasel Hossen)
+  // 0.2 Developer / Creator Persona Knowledge (MD RASEL HOSSEN)
   if (
     lower.includes('who created you') ||
     lower.includes('who made you') ||
@@ -112,9 +112,9 @@ export function generateIntelligentAnswer(options: GenerateResponseOptions): str
     /কে বানিয়েছে|কে বানিয়েছে|কে তৈরি করেছে|ডেভেলপার কে|তৈরি করেছেন কে|রাসেলকে চেনো|রাসেল কে/i.test(q)
   ) {
     if (isBengali) {
-      return `আমাকে তৈরি ও ডেভেলপ করেছেন **রাসেল (MD. Rasel Hossen)**! তিনি বাংলাদেশের একজন কম্পিউটার সায়েন্স শিক্ষার্থী এবং ফুল-স্ট্যাক ও অ্যান্ড্রয়েড ডেভেলপার। তাঁর গিটহাব ও টিকটক আইডি হলো @justonerasel। তাঁর দক্ষতা ও ভালোবাসায় তৈরি হয়ে আমি এখন আপনার স্মার্ট এআই সহকারী হিসেবে কাজ করছি!`;
+      return `আমাকে তৈরি করেছেন MD RASEL HOSSEN (@justonerasel)। তিনি বাংলাদেশের একজন কম্পিউটার সায়েন্স শিক্ষার্থী এবং Zuzu AI-এর ক্রিয়েটর ও ইনডিপেনডেন্ট AI ডেভেলপার। তাঁর আগ্রহের ক্ষেত্র হলো Artificial Intelligence, Software Development, Automation এবং Emerging Technologies।`;
     }
-    return `I was created and developed by **Rasel (MD. Rasel Hossen)**! He is a Computer Science student and full-stack Android & AI developer from Bangladesh (@justonerasel on GitHub & TikTok). I am proud to be his creation and always ready to help you!`;
+    return `I was created by MD RASEL HOSSEN (@justonerasel), a Computer Science student from Bangladesh and the independent AI developer behind Zuzu AI. His core interests are Artificial Intelligence, Software Development, Automation, and Emerging Technologies.`;
   }
 
   // 1. Identity / Name questions

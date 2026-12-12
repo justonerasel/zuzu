@@ -40,7 +40,7 @@ import {
   Radio,
   MapPin,
   GraduationCap,
-  Github,
+  Camera,
   RefreshCw,
   Sliders,
   Eye,
@@ -105,6 +105,11 @@ import {
 } from '../utils/permission';
 import { ParticleOrb, OrbState } from './ParticleOrb';
 import AutomationPanel from './AutomationPanel';
+import {
+  DEVELOPER_PUBLIC_PROFILE,
+  SUPPORTED_LANGUAGES,
+  setSessionLanguageOverride
+} from '../utils/conversationEngine';
 import { THEME_PRESETS, isValidHexColor, getThemeDetails } from '../utils/theme';
 import { User as FirebaseAuthUser } from 'firebase/auth';
 import {
@@ -1539,22 +1544,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <Globe2 className="w-3.5 h-3.5 text-purple-600" />
                     <span>Language &amp; Speech Preference</span>
                   </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    {[
-                      { id: 'auto', label: 'Auto (Bilingual)' },
-                      { id: 'en-US', label: 'English (US)' },
-                      { id: 'bn-BD', label: 'বাংলা (Bengali)' }
-                    ].map(lang => (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {SUPPORTED_LANGUAGES.map((lang) => (
                       <button
-                        key={lang.id}
-                        onClick={() => onUpdateSettings({ recognitionLanguage: lang.id as any })}
-                        className={`py-2 px-1 text-[11px] font-semibold rounded-xl border text-center transition-all ${
-                          settings.recognitionLanguage === lang.id
+                        key={lang.code}
+                        type="button"
+                        onClick={() => {
+                          setSessionLanguageOverride(lang.code === 'auto' ? null : lang.code);
+                          onUpdateSettings({ recognitionLanguage: lang.code });
+                          playHapticSound('switch');
+                        }}
+                        className={`min-h-[44px] py-2 px-2 text-[11px] font-semibold rounded-xl border text-center transition-all flex flex-col items-center justify-center ${
+                          settings.recognitionLanguage === lang.code
                             ? 'bg-purple-100/90 border-purple-300 text-purple-800 font-bold shadow-xs'
                             : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
                         }`}
                       >
-                        {lang.label}
+                        <span>{lang.nativeLabel}</span>
+                        <span className="text-[9px] opacity-70">{lang.label}</span>
                       </button>
                     ))}
                   </div>
@@ -2036,7 +2043,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           key={p.id}
                           onClick={() => {
-                            onUpdateSettings({ activePersonality: p.id });
+                            const patch: Partial<AppSettings> = { activePersonality: p.id };
+                            if (p.id === 'GF Mode' && settings.activePersonality !== 'GF Mode') {
+                              patch.previousPersonality = settings.activePersonality;
+                            }
+                            onUpdateSettings(patch);
                             playHapticSound('switch');
                           }}
                           className={`p-2.5 rounded-xl border text-left transition-all flex items-center justify-between ${
@@ -2159,11 +2170,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
 
                     <div className="p-2.5 bg-white/80 rounded-xl border border-pink-200/60 text-[11px] text-pink-900 space-y-1">
-                      <div className="font-bold text-[10px] text-pink-700 uppercase">Sample GF Mode Response:</div>
+                      <div className="font-bold text-[10px] text-pink-700 uppercase">GF Tone Preview:</div>
                       <div className="italic">
-                        "হাই {settings.userNickname || 'বাবুসোনা'}, তোমাকে খুব মিস করছিলাম! আজকের দিনটা কেমন কাটল গো? কোনো মন খারাপ থাকলে আমাকে বলো না ❤️"
+                        "হাই {settings.userNickname || 'জান'}, সারাদিন কেমন গেল তোমার? মন খারাপ থাকলে আমাকে বলো কিন্তু, আমি আছি তো ❤️"
                       </div>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const restoreTo: PersonalityId =
+                          settings.previousPersonality && settings.previousPersonality !== 'GF Mode'
+                            ? settings.previousPersonality
+                            : 'Friendly';
+                        onUpdateSettings({ activePersonality: restoreTo });
+                        playHapticSound('switch');
+                      }}
+                      className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-white hover:bg-pink-100/70 text-pink-800 border border-pink-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>
+                        Exit GF Mode (Restore{' '}
+                        {settings.previousPersonality && settings.previousPersonality !== 'GF Mode'
+                          ? settings.previousPersonality
+                          : 'Friendly'}
+                        )
+                      </span>
+                    </button>
                   </div>
                 )}
               </div>
@@ -2513,66 +2546,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             {/* ----------------------------------------------------------- */}
-            {/* 7. SMART MINIMAL ANDROID PERMISSIONS MANAGER                */}
+            {/* 7. CLEAN ZUZU PERMISSIONS CENTER                            */}
             {/* ----------------------------------------------------------- */}
             {activeCategory === 'permissions' && (() => {
               const grantedCount = PERMISSION_DEFINITIONS.filter(
-                p => permissionStatuses[p.id] === 'granted'
+                (p) => permissionStatuses[p.id] === 'granted'
               ).length;
               const filteredPerms = PERMISSION_DEFINITIONS.filter(
-                p => permCategoryFilter === 'all' || p.category === permCategoryFilter
+                (p) => permCategoryFilter === 'all' || p.category === permCategoryFilter
               );
 
               return (
                 <div className="space-y-3.5 animate-fade-in text-slate-800">
-                  {/* Assistant Permissions Explanation Card */}
-                  <div className="p-4 bg-gradient-to-r from-teal-50 via-cyan-50 to-blue-50 border border-teal-200/80 rounded-2xl shadow-xs space-y-2">
-                    <div className="flex items-center justify-between">
+                  {/* Summary Card */}
+                  <div className="p-4 bg-white/95 border border-teal-200/80 rounded-2xl shadow-xs space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-bold uppercase tracking-wider text-teal-900 flex items-center gap-1.5">
                         <ShieldCheck className="w-4 h-4 text-teal-600" />
-                        <span>Smart Android Permissions</span>
+                        <span>Permissions Center</span>
                       </span>
-                      <span className="text-[9px] font-mono font-bold bg-white text-teal-800 px-2 py-0.5 rounded-full border border-teal-200">
-                        {grantedCount} / {PERMISSION_DEFINITIONS.length} Active
+                      <span className="text-[10px] font-bold bg-teal-50 text-teal-800 px-2.5 py-0.5 rounded-full border border-teal-200">
+                        {grantedCount} / {PERMISSION_DEFINITIONS.length} Granted
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-600 leading-relaxed">
-                      Minimal permissions strictly matching active Zuzu AI features. Permissions are requested only when you use Voice Assistant, Notifications, GPS Weather, Camera Vision, Files, Wake Service, or Alarms.
+                      Every permission is isolated to the exact feature that needs it and can be enabled or reviewed individually at any time.
                     </p>
+
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={refreshAllPermissions}
+                        disabled={isCheckingPermissions}
+                        className="min-h-[44px] py-2 px-3 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 text-[11px] font-bold border border-slate-200 flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 text-teal-600 ${isCheckingPermissions ? 'animate-spin' : ''}`}
+                        />
+                        <span>{isCheckingPermissions ? 'Checking...' : 'Refresh Status'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={openAndroidAppSettingsGuide}
+                        className="min-h-[44px] py-2 px-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold shadow-xs flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>App Settings</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <AutomationPanel />
-
-                  {/* Permissions Toolbar: On-demand re-check + App Settings */}
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={refreshAllPermissions}
-                      disabled={isCheckingPermissions}
-                      className="py-2 px-3 rounded-xl bg-white/90 hover:bg-white text-slate-700 text-[11px] font-bold border border-teal-200/80 shadow-xs flex items-center justify-center gap-1.5 transition-colors"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 text-teal-600 ${isCheckingPermissions ? 'animate-spin' : ''}`} />
-                      <span>{isCheckingPermissions ? 'Checking...' : 'Re-check All'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={openAndroidAppSettingsGuide}
-                      className="py-2 px-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold shadow-xs flex items-center justify-center gap-1.5 transition-colors"
-                      title="Open Android App Settings directly"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Open App Settings</span>
-                    </button>
-                  </div>
-
-                  {/* Category Filter Pills (Implemented Features Only) */}
+                  {/* Category Filter Tabs */}
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-                    {PERMISSION_CATEGORY_TABS.map(tab => {
+                    {PERMISSION_CATEGORY_TABS.map((tab) => {
                       const count =
                         tab.id === 'all'
                           ? PERMISSION_DEFINITIONS.length
-                          : PERMISSION_DEFINITIONS.filter(p => p.category === tab.id).length;
+                          : PERMISSION_DEFINITIONS.filter((p) => p.category === tab.id).length;
                       const isActive = permCategoryFilter === tab.id;
                       return (
                         <button
@@ -2582,10 +2613,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             setPermCategoryFilter(tab.id);
                             playHapticSound('switch');
                           }}
-                          className={`px-2.5 py-1.5 rounded-xl text-[10px] font-bold whitespace-nowrap border transition-all flex-shrink-0 ${
+                          className={`min-h-[38px] px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap border transition-all flex-shrink-0 ${
                             isActive
                               ? 'bg-teal-600 text-white border-teal-600 shadow-xs'
-                              : 'bg-white/85 text-slate-600 border-slate-200 hover:border-teal-300'
+                              : 'bg-white/90 text-slate-600 border-slate-200 hover:border-teal-300'
                           }`}
                         >
                           {tab.label} ({count})
@@ -2594,25 +2625,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     })}
                   </div>
 
-                  {/* Status Notice Toast */}
+                  {/* Status Feedback Banner */}
                   {permNotice && (
-                    <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl text-blue-900 text-xs flex items-center justify-between animate-fade-in shadow-xs">
-                      <div className="flex items-center gap-2">
-                        <Sparkles className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />
-                        <span>{permNotice}</span>
+                    <div className="p-3 bg-teal-50 border border-teal-200 rounded-xl text-teal-950 text-xs flex items-center justify-between gap-2 animate-fade-in shadow-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Sparkles className="w-3.5 h-3.5 text-teal-600 flex-shrink-0" />
+                        <span className="truncate">{permNotice}</span>
                       </div>
                       <button
+                        type="button"
                         onClick={() => setPermNotice(null)}
-                        className="text-blue-500 hover:text-blue-800 ml-2"
+                        className="p-1 text-teal-600 hover:text-teal-900 flex-shrink-0"
+                        aria-label="Dismiss permission message"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   )}
 
-                  {/* Minimal Feature-Mapped Permission Cards */}
-                  <div className="space-y-2">
-                    {filteredPerms.map(def => {
+                  {/* Clean Individual Permission Cards */}
+                  <div className="space-y-2.5">
+                    {filteredPerms.map((def) => {
                       const status = permissionStatuses[def.id] || 'prompt';
                       const isLoading = permActionLoadingId === def.id;
                       const Icon =
@@ -2625,127 +2658,120 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           : def.category === 'location'
                           ? MapPin
                           : def.category === 'camera'
-                          ? Sparkles
+                          ? Camera
                           : def.category === 'files_media'
                           ? FileText
                           : def.category === 'alarms_reminders'
                           ? Clock
                           : Globe2;
 
+                      const badgeStyle =
+                        status === 'granted'
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                          : status === 'system_required'
+                          ? 'bg-amber-100 text-amber-800 border-amber-300'
+                          : status === 'unsupported'
+                          ? 'bg-slate-100 text-slate-600 border-slate-300'
+                          : status === 'permanently_denied'
+                          ? 'bg-rose-100 text-rose-800 border-rose-300'
+                          : 'bg-slate-100 text-slate-700 border-slate-200';
+
+                      const badgeLabel =
+                        status === 'granted'
+                          ? 'Granted'
+                          : status === 'system_required'
+                          ? 'System Req'
+                          : status === 'permanently_denied'
+                          ? 'Blocked'
+                          : status === 'denied'
+                          ? 'Denied'
+                          : status === 'unsupported'
+                          ? 'APK Only'
+                          : 'Ready';
+
                       return (
                         <div
                           key={def.id}
-                          className="p-3 bg-white/95 border border-teal-100 rounded-2xl shadow-xs flex items-center justify-between gap-2.5 text-slate-800"
+                          className="p-3.5 bg-white/95 border border-slate-200/80 rounded-2xl shadow-xs flex items-center justify-between gap-3 text-slate-800"
                         >
-                          <div className="flex items-start gap-2.5 min-w-0">
-                            <div className="w-8 h-8 rounded-xl bg-teal-50 border border-teal-200/60 text-teal-700 flex items-center justify-center flex-shrink-0 mt-0.5">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="w-9 h-9 rounded-xl bg-teal-50 border border-teal-200/60 text-teal-700 flex items-center justify-center flex-shrink-0 mt-0.5">
                               <Icon className="w-4 h-4" />
                             </div>
                             <div className="min-w-0">
-                              <div className="text-xs font-bold text-slate-800 truncate">
-                                {def.name}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-bold text-slate-900">
+                                  {def.name}
+                                </span>
+                                <span
+                                  className={`text-[9px] font-bold px-2 py-0.5 rounded-full border ${badgeStyle}`}
+                                >
+                                  {badgeLabel}
+                                </span>
                               </div>
-                              <div className="text-[9px] font-mono text-teal-700/80 truncate">
-                                {def.androidManifestName}
-                              </div>
-                              <p className="text-[10px] text-slate-500 line-clamp-2 mt-0.5 leading-snug">
+                              <p className="text-[11px] text-slate-500 mt-1 leading-snug">
                                 {def.whyNeeded}
                               </p>
                             </div>
                           </div>
 
-                          <div className="flex flex-col items-end gap-1.5 flex-shrink-0">
-                            <span
-                              className={`text-[9px] font-mono px-2 py-0.5 rounded-full flex items-center gap-1 font-bold border ${
-                                status === 'granted'
-                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                  : status === 'system_required'
-                                  ? 'bg-amber-100 text-amber-800 border-amber-300'
-                                  : status === 'unsupported'
-                                  ? 'bg-slate-100 text-slate-600 border-slate-300'
-                                  : 'bg-rose-100 text-rose-800 border-rose-300'
-                              }`}
-                            >
-                              {status === 'granted' ? (
-                                <>
-                                  <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600" />
-                                  <span>GRANTED</span>
-                                </>
-                              ) : status === 'system_required' ? (
-                                <>
-                                  <Sliders className="w-2.5 h-2.5 text-amber-700" />
-                                  <span>SYSTEM REQ</span>
-                                </>
-                              ) : status === 'permanently_denied' ? (
-                                <>
-                                  <ShieldAlert className="w-2.5 h-2.5 text-rose-600" />
-                                  <span>BLOCKED</span>
-                                </>
-                              ) : status === 'unsupported' ? (
-                                <span>APK ONLY</span>
-                              ) : (
-                                <>
-                                  <ShieldAlert className="w-2.5 h-2.5 text-rose-600" />
-                                  <span>NEEDED</span>
-                                </>
-                              )}
+                          <button
+                            type="button"
+                            onClick={() => handlePermAction(def.id)}
+                            disabled={isLoading || status === 'unsupported'}
+                            className={`min-h-[44px] px-3.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 flex-shrink-0 transition-all shadow-xs ${
+                              status === 'granted'
+                                ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                : status === 'system_required'
+                                ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                                : status === 'permanently_denied'
+                                ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                                : status === 'unsupported'
+                                ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
+                                : 'bg-teal-600 hover:bg-teal-700 text-white'
+                            }`}
+                          >
+                            {isLoading ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : status === 'granted' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : status === 'permanently_denied' ? (
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {isLoading
+                                ? 'Wait'
+                                : status === 'granted'
+                                ? 'Active'
+                                : status === 'permanently_denied'
+                                ? 'Settings'
+                                : status === 'unsupported'
+                                ? 'APK'
+                                : def.isSpecialSystemSetting
+                                ? 'Configure'
+                                : 'Enable'}
                             </span>
-
-                            <button
-                              type="button"
-                              onClick={() => handlePermAction(def.id)}
-                              disabled={isLoading || status === 'unsupported'}
-                              className={`py-1 px-2.5 rounded-xl text-[10px] font-bold flex items-center gap-1 transition-all shadow-xs ${
-                                status === 'granted'
-                                  ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                  : status === 'system_required'
-                                  ? 'bg-amber-500 hover:bg-amber-600 text-white'
-                                  : status === 'permanently_denied'
-                                  ? 'bg-rose-600 hover:bg-rose-700 text-white'
-                                  : status === 'unsupported'
-                                  ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
-                                  : 'bg-teal-600 hover:bg-teal-700 text-white'
-                              }`}
-                            >
-                              {isLoading ? (
-                                <RefreshCw className="w-3 h-3 animate-spin" />
-                              ) : status === 'granted' ? (
-                                <Check className="w-3 h-3 text-emerald-600" />
-                              ) : status === 'permanently_denied' ? (
-                                <ExternalLink className="w-3 h-3" />
-                              ) : (
-                                <Sparkles className="w-3 h-3" />
-                              )}
-                              <span>
-                                {isLoading
-                                  ? '...'
-                                  : status === 'granted'
-                                  ? 'Active ✓'
-                                  : status === 'permanently_denied'
-                                  ? 'Open Settings'
-                                  : status === 'unsupported'
-                                  ? 'Android'
-                                  : def.isSpecialSystemSetting
-                                  ? 'Configure'
-                                  : 'Enable'}
-                              </span>
-                            </button>
-                          </div>
+                          </button>
                         </div>
                       );
                     })}
                   </div>
 
-                  {/* Minimal Security Sandbox Guarantee Card */}
-                  <div className="p-4 bg-slate-900 text-white rounded-2xl shadow-md space-y-2 mt-2">
+                  {/* Device Control & Notification Reader Section */}
+                  <AutomationPanel />
+
+                  {/* Privacy Architecture Note */}
+                  <div className="p-4 bg-slate-900 text-white rounded-2xl shadow-md space-y-1.5">
                     <div className="flex items-center gap-2">
                       <ShieldCheck className="w-4 h-4 text-teal-400" />
                       <span className="text-xs font-bold text-teal-300 uppercase tracking-wide">
-                        Minimal Permission Architecture
+                        On-Demand Privacy
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-300 leading-relaxed">
-                      Zuzu AI requests zero Contacts, Phone Call, SMS, Bluetooth, System Overlay, or App-Inventory permissions. Only verified device capabilities used by active features are included.
+                      Zuzu AI requests zero Contacts, Phone Call, SMS, or System Overlay permissions and asks only for device capabilities tied directly to active tools.
                     </p>
                   </div>
                 </div>
@@ -2753,18 +2779,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             })()}
 
             {/* ----------------------------------------------------------- */}
-            {/* 8. ABOUT & DEVELOPER SUB-PAGE (Requirement 11)              */}
+            {/* 8. ABOUT & DEVELOPER SUB-PAGE                               */}
             {/* ----------------------------------------------------------- */}
             {activeCategory === 'about_developer' && (
               <div className="space-y-4 animate-fade-in text-slate-800">
                 {/* Clean Centered Developer Profile Card */}
                 <div className="p-6 bg-white/95 border border-rose-100 rounded-3xl shadow-xs text-center flex flex-col items-center">
-                  {/* Centered Profile Photo from real uploaded asset */}
+                  {/* Centered Profile Photo */}
                   <div className="relative mb-3.5">
                     {!profileImgError ? (
                       <img
                         src="/developer_profile.jpg"
-                        alt="MD RASEL HOSSEN"
+                        alt={DEVELOPER_PUBLIC_PROFILE.name}
                         onError={(e) => {
                           const target = e.currentTarget as HTMLImageElement;
                           if (target.src.includes('.jpg')) {
@@ -2785,20 +2811,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Developer Name */}
+                  {/* Developer Name & Role */}
                   <h3 className="text-xl font-black text-slate-900 tracking-tight">
-                    MD RASEL HOSSEN
+                    {DEVELOPER_PUBLIC_PROFILE.name}
                   </h3>
+                  <p className="text-xs font-semibold text-rose-600 mt-0.5">
+                    {DEVELOPER_PUBLIC_PROFILE.role}
+                  </p>
 
-                  {/* Identity & Personal Background Cards */}
+                  {/* Strictly Approved Identity Details */}
                   <div className="mt-4 space-y-2.5 w-full max-w-xs">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2.5 text-left">
+                      <div className="w-8 h-8 rounded-lg bg-slate-200 text-slate-800 flex items-center justify-center flex-shrink-0">
+                        <User className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400 font-semibold uppercase">Username</div>
+                        <div className="text-xs font-bold text-slate-800 font-mono">
+                          @{DEVELOPER_PUBLIC_PROFILE.username}
+                        </div>
+                      </div>
+                    </div>
+
                     <div className="p-3 rounded-xl bg-purple-50/70 border border-purple-100 flex items-center gap-2.5 text-left">
                       <div className="w-8 h-8 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center flex-shrink-0">
                         <GraduationCap className="w-4 h-4" />
                       </div>
                       <div>
                         <div className="text-[10px] text-slate-400 font-semibold uppercase">Background</div>
-                        <div className="text-xs font-bold text-slate-800">Student, Computer Science</div>
+                        <div className="text-xs font-bold text-slate-800">
+                          {DEVELOPER_PUBLIC_PROFILE.background}
+                        </div>
                       </div>
                     </div>
 
@@ -2807,58 +2850,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <MapPin className="w-4 h-4" />
                       </div>
                       <div>
-                        <div className="text-[10px] text-slate-400 font-semibold uppercase">Location</div>
-                        <div className="text-xs font-bold text-slate-800">Bangladesh</div>
+                        <div className="text-[10px] text-slate-400 font-semibold uppercase">Country</div>
+                        <div className="text-xs font-bold text-slate-800">
+                          {DEVELOPER_PUBLIC_PROFILE.country}
+                        </div>
                       </div>
                     </div>
 
-                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-left">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-lg bg-slate-200 text-slate-800 flex items-center justify-center flex-shrink-0">
-                          <Github className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <div className="text-[10px] text-slate-400 font-semibold uppercase">GitHub Profile</div>
-                          <div className="text-xs font-bold text-slate-800 font-mono">@justonerasel</div>
+                    <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-100 flex items-start gap-2.5 text-left">
+                      <div className="w-8 h-8 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center flex-shrink-0 mt-0.5">
+                        <Code2 className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400 font-semibold uppercase">Interests</div>
+                        <div className="text-xs font-bold text-slate-800 leading-relaxed">
+                          {DEVELOPER_PUBLIC_PROFILE.interests}
                         </div>
                       </div>
-
-                      <a
-                        href="https://github.com/justonerasel"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-bold flex items-center gap-1 hover:bg-black transition-colors"
-                        title="View GitHub profile"
-                      >
-                        <span>Visit</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </div>
-
-                    {/* TikTok Profile Card (Requirement 7) */}
-                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-left">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-lg bg-pink-50 border border-pink-200 text-pink-600 flex items-center justify-center flex-shrink-0 shadow-2xs">
-                          <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24">
-                            <path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.298-.002.595.042.88.13V9.4a6.33 6.33 0 0 0-1-.08A6.34 6.34 0 0 0 3 15.66a6.34 6.34 0 0 0 10.82 4.47 6.27 6.27 0 0 0 1.88-4.47V8.58a8.27 8.27 0 0 0 4.84 1.56V6.69h-.95z" />
-                          </svg>
-                        </div>
-                        <div>
-                          <div className="text-[10px] text-slate-400 font-semibold uppercase">TikTok Profile</div>
-                          <div className="text-xs font-bold text-slate-800 font-mono">@justonerasel</div>
-                        </div>
-                      </div>
-
-                      <a
-                        href="https://www.tiktok.com/@justonerasel"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-pink-600 to-rose-600 text-white text-[11px] font-bold flex items-center gap-1 hover:opacity-95 transition-opacity"
-                        title="View TikTok profile"
-                      >
-                        <span>Visit</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
                     </div>
                   </div>
                 </div>

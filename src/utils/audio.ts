@@ -1,6 +1,14 @@
-import { VoiceIdentity } from '../types';
+import { EmotionStyleId, GfIntensity, PersonalityId, VoiceIdentity } from '../types';
 import { getNativeZuzuPlugin } from './permission';
 import { directGeminiSpeechGenerate } from './apiConfig';
+import { EMOTION_STYLES } from '../constants/emotionStyles';
+import {
+  detectMessageLanguage,
+  inferEmotionFromContext,
+  parseEmotionTaggedResponse,
+  resolveTtsStylePrompt,
+  stripSpeechControlArtifacts
+} from './conversationEngine';
 
 let nativeTtsHandles: Array<{ remove: () => Promise<void> | void }> = [];
 let browserSpeechFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -159,6 +167,10 @@ export interface SpeakOptions {
   voiceIdentity: VoiceIdentity;
   voiceName?: string;
   customGeminiKey?: string;
+  emotionStyle?: EmotionStyleId;
+  personality?: PersonalityId;
+  gfIntensity?: GfIntensity;
+  languageHint?: string;
   speechRate?: number;
   volume?: number;
   onStart?: () => void;
@@ -232,16 +244,32 @@ export function stopSpeaking(): void {
 }
 
 function cleanTextForSpeech(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/g, 'Code block omitted.')
+  const withoutTags = stripSpeechControlArtifacts(text);
+  return withoutTags
+    .replace(/```[\s\S]*?```/g, 'Code snippet omitted.')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/[*_#~]/g, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_#~|]/g, '')
+    .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+function detectSpeechLocale(text: string, hint?: string): string {
+  if (/[\u0980-\u09FF]/.test(text)) return 'bn-BD';
+  if (/[\u0600-\u06FF\u0750-\u077F]/.test(text)) return 'ur-PK';
+  if (/[\u0900-\u097F]/.test(text)) {
+    return detectMessageLanguage(text).ttsLocale;
+  }
+  if (hint && hint !== 'auto' && hint !== 'bn-en') return hint;
+  return 'en-US';
 }
 
 async function speakWithDeviceFallback(params: {
   text: string;
   voiceIdentity: VoiceIdentity;
+  emotionStyle?: EmotionStyleId;
+  languageHint?: string;
   speechRate: number;
   volume: number;
   seq: number;
@@ -268,9 +296,11 @@ async function speakWithDeviceFallback(params: {
     return;
   }
 
-  const isBengali = /[\u0980-\u09FF]/.test(cleanText);
-  const safeRate = Math.max(0.75, Math.min(1.5, params.speechRate));
-  const pitch = params.voiceIdentity === 'male' ? 0.92 : 1.12;
+  const locale = detectSpeechLocale(cleanText, params.languageHint);
+  const styleDef = EMOTION_STYLES[params.emotionStyle || 'neutral'] || EMOTION_STYLES.neutral;
+  const safeRate = Math.max(0.75, Math.min(1.45, params.speechRate * styleDef.fallbackRateMultiplier));
+  const basePitch = params.voiceIdentity === 'male' ? 0.93 : 1.09;
+  const pitch = Math.max(0.8, Math.min(1.25, basePitch * styleDef.fallbackPitch));
 
   const nativePlugin = getNativeZuzuPlugin();
   if (nativePlugin?.speakNative) {
@@ -329,7 +359,7 @@ async function speakWithDeviceFallback(params: {
 
       await nativePlugin.speakNative({
         text: cleanText,
-        language: isBengali ? 'bn-BD' : 'en-US',
+        language: locale,
         rate: safeRate,
         pitch
       });
@@ -348,6 +378,8 @@ async function speakWithDeviceFallback(params: {
   speakWithBrowserSpeech({
     text: cleanText,
     voiceIdentity: params.voiceIdentity,
+    emotionStyle: params.emotionStyle,
+    languageHint: locale,
     speechRate: safeRate,
     volume: params.volume,
     seq: params.seq,
@@ -435,6 +467,7 @@ async function speakWithGeminiVoice(params: {
   voiceIdentity: VoiceIdentity;
   voiceName?: string;
   apiKey: string;
+  stylePrompt?: string;
   speechRate: number;
   volume: number;
   seq: number;
@@ -453,6 +486,7 @@ async function speakWithGeminiVoice(params: {
       apiKey: params.apiKey,
       text: chunk,
       voiceName,
+      stylePrompt: params.stylePrompt,
       signal: controller.signal
     }).catch(() => null);
 
@@ -499,6 +533,10 @@ export async function speakText(options: SpeakOptions): Promise<void> {
   const {
     text,
     voiceIdentity,
+    emotionStyle,
+    personality = 'Normal',
+    gfIntensity = 'sweet',
+    languageHint,
     speechRate = 1.0,
     volume = 1.0,
     onStart,
@@ -509,11 +547,29 @@ export async function speakText(options: SpeakOptions): Promise<void> {
   stopSpeaking();
   const seq = speechGenerationSeq;
 
-  const cleanText = cleanTextForSpeech(text);
+  const parsed = parseEmotionTaggedResponse(text, false);
+  const cleanText = cleanTextForSpeech(parsed.cleanText);
   if (!cleanText) {
     onEnd?.();
     return;
   }
+
+  const resolvedEmotion: EmotionStyleId =
+    emotionStyle && emotionStyle !== 'neutral'
+      ? emotionStyle
+      : parsed.emotionStyle !== 'neutral'
+      ? parsed.emotionStyle
+      : inferEmotionFromContext(cleanText, personality, gfIntensity);
+
+  const detectedLang = detectSpeechLocale(cleanText, languageHint);
+  const stylePrompt = resolveTtsStylePrompt({
+    emotionStyle: resolvedEmotion,
+    text: cleanText,
+    personality,
+    voiceIdentity,
+    gfIntensity,
+    languageHint: detectedLang
+  });
 
   const safeRate = Math.max(0.75, Math.min(1.5, speechRate));
   const safeVolume = Math.max(0, Math.min(1, volume));
@@ -525,6 +581,7 @@ export async function speakText(options: SpeakOptions): Promise<void> {
       voiceIdentity,
       voiceName: options.voiceName,
       apiKey: geminiKey,
+      stylePrompt,
       speechRate: safeRate,
       volume: safeVolume,
       seq,
@@ -535,10 +592,12 @@ export async function speakText(options: SpeakOptions): Promise<void> {
     if (seq !== speechGenerationSeq) return;
   }
 
-  // Fallback: the phone's built-in voice (more robotic)
+  // Fallback: the phone's built-in voice calibrated with emotion & multilingual locale
   await speakWithDeviceFallback({
     text: cleanText,
     voiceIdentity,
+    emotionStyle: resolvedEmotion,
+    languageHint: detectedLang,
     speechRate: safeRate,
     volume: safeVolume,
     seq,
@@ -551,6 +610,8 @@ export async function speakText(options: SpeakOptions): Promise<void> {
 function speakWithBrowserSpeech({
   text,
   voiceIdentity,
+  emotionStyle,
+  languageHint,
   speechRate = 1.0,
   volume = 1.0,
   seq,
@@ -560,6 +621,8 @@ function speakWithBrowserSpeech({
 }: {
   text: string;
   voiceIdentity: VoiceIdentity;
+  emotionStyle?: EmotionStyleId;
+  languageHint?: string;
   speechRate?: number;
   volume?: number;
   seq: number;
@@ -586,41 +649,29 @@ function speakWithBrowserSpeech({
   const cleanText = cleanTextForSpeech(text);
   const utterance = new SpeechSynthesisUtterance(cleanText);
 
-  const isBengali = /[\u0980-\u09FF]/.test(cleanText);
+  const locale = detectSpeechLocale(cleanText, languageHint);
+  const langPrefix = locale.split('-')[0].toLowerCase();
   const voices = window.speechSynthesis.getVoices();
 
-  const safeRate = Math.max(0.75, Math.min(1.5, speechRate));
+  const styleDef = EMOTION_STYLES[emotionStyle || 'neutral'] || EMOTION_STYLES.neutral;
+  const safeRate = Math.max(0.75, Math.min(1.45, speechRate));
   const safeVolume = Math.max(0, Math.min(1, volume));
+  const basePitch = voiceIdentity === 'male' ? 0.93 : 1.09;
 
   utterance.rate = safeRate;
   utterance.volume = safeVolume;
+  utterance.pitch = Math.max(0.8, Math.min(1.25, basePitch * styleDef.fallbackPitch));
+  utterance.lang = locale;
 
-  if (voiceIdentity === 'male') {
-    utterance.pitch = 0.92;
-    if (isBengali) {
-      const bnVoice = voices.find(v => v.lang.startsWith('bn') && (v.name.includes('Male') || v.name.includes('David') || v.name.includes('Natural')));
-      if (bnVoice) utterance.voice = bnVoice;
-      utterance.lang = 'bn-BD';
-    } else {
-      const maleVoice = voices.find(v =>
-        (v.name.includes('Male') || v.name.includes('David') || v.name.includes('Guy') || v.name.includes('George') || v.name.includes('Daniel') || v.name.includes('Natural')) &&
-        v.lang.startsWith('en')
-      ) || voices.find(v => v.lang.startsWith('en'));
-      if (maleVoice) utterance.voice = maleVoice;
-    }
-  } else {
-    utterance.pitch = 1.12;
-    if (isBengali) {
-      const bnVoice = voices.find(v => v.lang.startsWith('bn') && (v.name.includes('Female') || v.name.includes('Zira') || v.name.includes('Natural')));
-      if (bnVoice) utterance.voice = bnVoice;
-      utterance.lang = 'bn-BD';
-    } else {
-      const femaleVoice = voices.find(v =>
-        (v.name.includes('Female') || v.name.includes('Zira') || v.name.includes('Samantha') || v.name.includes('Jenny') || v.name.includes('Victoria') || v.name.includes('Google US English')) &&
-        v.lang.startsWith('en')
-      ) || voices.find(v => v.lang.startsWith('en'));
-      if (femaleVoice) utterance.voice = femaleVoice;
-    }
+  const preferMalePattern = /Male|David|Guy|George|Daniel|Natural/i;
+  const preferFemalePattern = /Female|Zira|Samantha|Jenny|Victoria|Google US English|Natural/i;
+  const genderMatch = voiceIdentity === 'male' ? preferMalePattern : preferFemalePattern;
+
+  const matchedVoice =
+    voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix) && genderMatch.test(v.name)) ||
+    voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
+  if (matchedVoice) {
+    utterance.voice = matchedVoice;
   }
 
   let ended = false;

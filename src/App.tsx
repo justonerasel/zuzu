@@ -58,6 +58,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [currentVoiceSession, setCurrentVoiceSession] = useState<VoiceSession | null>(null);
   const [isVoiceMinimized, setIsVoiceMinimized] = useState(false);
+  const [voiceLiveStatus, setVoiceLiveStatus] = useState<'idle' | 'listening' | 'thinking' | 'speaking' | 'muted'>('idle');
+  const [isVoiceSessionLive, setIsVoiceSessionLive] = useState(false);
   const [textMessageCount, setTextMessageCount] = useState(0);
   const [voiceSessionCount, setVoiceSessionCount] = useState(0);
   const [isBackendConnected, setIsBackendConnected] = useState(true);
@@ -281,8 +283,15 @@ export default function App() {
 
   const handleSelectTab = (tab: ActiveTab) => {
     if (tab === 'voice') {
-      setIsVoiceMinimized(false);
+      // Stop any Dashboard-inline voice capture before entering full Voice Mode
+      if (activeTab !== 'voice') {
+        setIsVoiceMinimized(false);
+      }
+    } else if (activeTab === 'voice' && isVoiceSessionLive) {
+      // Never kill an active Voice Mode conversation when switching to Chat, Settings, Permissions, History, or Home
+      setIsVoiceMinimized(true);
     }
+
     if (tab !== 'settings') {
       setSettingsTargetCategory(null);
     }
@@ -305,6 +314,8 @@ export default function App() {
     stopSpeaking();
     setSpeakingMuted(false);
     setVoiceModeQuiet('voiceview', false);
+    setIsVoiceSessionLive(false);
+    setVoiceLiveStatus('idle');
     setIsVoiceMinimized(false);
   };
 
@@ -320,17 +331,17 @@ export default function App() {
         onSelectIdentity={handleSelectIdentity}
         onOpenSettings={() => {
           setSettingsTargetCategory(null);
-          setActiveTab('settings');
+          handleSelectTab('settings');
         }}
-        onOpenChat={() => setActiveTab('chat')}
-        onOpenHistory={() => setActiveTab('history')}
+        onOpenChat={() => handleSelectTab('chat')}
+        onOpenHistory={() => handleSelectTab('history')}
         isBackendConnected={isBackendConnected}
         firebaseUser={firebaseUser}
         userProfile={userProfile}
         onOpenAuthModal={() => setAuthModalConfig({ isOpen: true, mode: 'signin' })}
         onOpenProfile={() => {
           setSettingsTargetCategory('profile');
-          setActiveTab('settings');
+          handleSelectTab('settings');
         }}
       />
 
@@ -368,13 +379,23 @@ export default function App() {
           />
         )}
 
-        {(activeTab === 'voice' || isVoiceMinimized) && (
+        {(activeTab === 'voice' || isVoiceMinimized || isVoiceSessionLive) && (
           <div className={activeTab === 'voice' ? 'flex-1 flex flex-col overflow-hidden h-full' : 'hidden'}>
             <VoiceView
               settings={settings}
               onUpdateSettings={handleUpdateSettings}
               onMinimize={handleMinimizeVoice}
-              onCancelSession={() => setIsVoiceMinimized(false)}
+              onCancelSession={() => {
+                setIsVoiceMinimized(false);
+                setIsVoiceSessionLive(false);
+                setVoiceLiveStatus('idle');
+              }}
+              onVoiceStatusChange={(status) => {
+                setVoiceLiveStatus(status);
+                if (status !== 'idle') {
+                  setIsVoiceSessionLive(true);
+                }
+              }}
               onOpenHistory={() => handleSelectTab('history')}
               currentSession={currentVoiceSession}
               setCurrentSession={setCurrentVoiceSession}
@@ -427,10 +448,11 @@ export default function App() {
         )}
 
 
-        {/* Floating Android Assistive Bubble if Voice Mode is minimized */}
-        {isVoiceMinimized && activeTab !== 'voice' && (
+        {/* Floating Android Assistive Bubble if Voice Mode is minimized or navigated away while live */}
+        {(isVoiceMinimized || (isVoiceSessionLive && activeTab !== 'voice')) && activeTab !== 'voice' && (
           <MinimizedVoiceOverlay
             activeIdentity={settings.activeIdentity}
+            status={voiceLiveStatus}
             onMaximize={handleMaximizeVoice}
             onClose={handleCloseMinimizedVoice}
           />
@@ -442,12 +464,12 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
         activeIdentity={settings.activeIdentity}
-        isVoiceActive={Boolean(currentVoiceSession || isVoiceMinimized)}
+        isVoiceActive={Boolean(isVoiceSessionLive || isVoiceMinimized)}
         onMicClick={() => {
           resumeAudioContextOnGesture();
           if (activeTab === 'voice') {
             window.dispatchEvent(new CustomEvent('zuzu-voice-orb-toggle'));
-          } else if (isVoiceMinimized) {
+          } else if (isVoiceMinimized || isVoiceSessionLive) {
             handleMaximizeVoice();
           } else {
             handleSelectTab('voice');
@@ -463,6 +485,8 @@ export default function App() {
           setSpeakingMuted(false);
           setVoiceModeQuiet('voiceview', false);
           setIsVoiceMinimized(false);
+          setIsVoiceSessionLive(false);
+          setVoiceLiveStatus('idle');
           setCurrentVoiceSession(null);
         }}
       />

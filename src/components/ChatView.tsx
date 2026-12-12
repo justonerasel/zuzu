@@ -24,6 +24,7 @@ import {
   PendingReminderClarification,
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
+import { parseEmotionTaggedResponse } from '../utils/conversationEngine';
 import { MarkdownMessage } from './MarkdownMessage';
 
 function classifyAssistantCard(msg: ChatMessage): {
@@ -284,11 +285,12 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         return;
       }
 
+      const cleanReplyText = parseEmotionTaggedResponse(aiResult.reply, false).cleanText;
       const assistantMsg: ChatMessage = {
         id: `chat-ai-${Date.now()}`,
         conversation_type: 'text',
         sender: 'assistant',
-        text: aiResult.reply,
+        text: cleanReplyText,
         timestamp: Date.now(),
         voiceIdentity: settings.activeIdentity,
         personality: settings.activePersonality,

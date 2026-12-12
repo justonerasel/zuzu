@@ -342,6 +342,16 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             ordered.add("bn_BD");
             ordered.add("bn-IN");
             ordered.add("bn");
+        } else if ("hi-IN".equalsIgnoreCase(clean) || "hi".equalsIgnoreCase(clean)) {
+            ordered.add("hi-IN");
+            ordered.add("hi");
+        } else if ("ur-PK".equalsIgnoreCase(clean) || "ur".equalsIgnoreCase(clean)) {
+            ordered.add("ur-PK");
+            ordered.add("ur-IN");
+            ordered.add("ur");
+        } else if ("ne-NP".equalsIgnoreCase(clean) || "ne".equalsIgnoreCase(clean)) {
+            ordered.add("ne-NP");
+            ordered.add("ne");
         } else if ("auto".equalsIgnoreCase(clean) || clean.isEmpty()) {
             ordered.add("en-US");
             ordered.add("bn-BD");
@@ -552,7 +562,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, resolvedLang);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, resolvedLang);
-            intent.putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", new String[]{"bn-BD", "en-US"});
+            intent.putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", new String[]{"bn-BD", "en-US", "hi-IN", "ur-PK", "ne-NP"});
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
@@ -836,13 +846,35 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     }
 
     private Locale resolveBestTtsLocale(String lang) {
-        if ("bn-BD".equalsIgnoreCase(lang) || "bn".equalsIgnoreCase(lang)) {
+        String lower = lang != null ? lang.trim().toLowerCase(Locale.US) : "en-us";
+        if (lower.startsWith("bn")) {
             Locale[] bnCandidates = new Locale[]{
                     new Locale("bn", "BD"),
                     new Locale("bn", "IN"),
                     new Locale("bn")
             };
             for (Locale loc : bnCandidates) {
+                if (textToSpeech.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
+                    return loc;
+                }
+            }
+        } else if (lower.startsWith("hi")) {
+            Locale[] hiCandidates = new Locale[]{new Locale("hi", "IN"), new Locale("hi")};
+            for (Locale loc : hiCandidates) {
+                if (textToSpeech.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
+                    return loc;
+                }
+            }
+        } else if (lower.startsWith("ur")) {
+            Locale[] urCandidates = new Locale[]{new Locale("ur", "PK"), new Locale("ur", "IN"), new Locale("ur")};
+            for (Locale loc : urCandidates) {
+                if (textToSpeech.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
+                    return loc;
+                }
+            }
+        } else if (lower.startsWith("ne")) {
+            Locale[] neCandidates = new Locale[]{new Locale("ne", "NP"), new Locale("ne")};
+            for (Locale loc : neCandidates) {
                 if (textToSpeech.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
                     return loc;
                 }

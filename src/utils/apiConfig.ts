@@ -1,4 +1,4 @@
-import { AppSettings, SearchSourceItem, UserMemory } from '../types';
+import { AppSettings, EmotionStyleId, RecognitionLanguage, SearchSourceItem, UserMemory } from '../types';
 import { generateIntelligentAnswer } from './aiEngine';
 import { classifyRealtimeSearchIntent } from './searchIntent';
 import { getAppSettings } from './storage';
@@ -10,6 +10,13 @@ import {
 } from './newsRss';
 import { fetchGoogleNewsRssClient } from './newsRssClient';
 import { getNativeZuzuPlugin } from './permission';
+import {
+  buildUnifiedSystemInstruction,
+  detectExplicitLanguageSwitch,
+  detectMessageLanguage,
+  parseEmotionTaggedResponse,
+  setSessionLanguageOverride
+} from './conversationEngine';
 
 /**
  * Centralized Google Gemini API client, streaming SSE pipeline, real-time search grounding,
@@ -34,7 +41,7 @@ const GEMINI_TEXT_CANDIDATES = [
   'gemini-3.1-flash-lite',
   'gemini-4-hydrogen'
 ] as const;
-const GEMINI_TTS_CANDIDATES = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
+const GEMINI_TTS_CANDIDATES = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
 const GEMINI_TRANSCRIBE_CANDIDATES = ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 const GEMINI_IMAGE_CANDIDATES = ['gemini-3.1-flash-lite-image', 'gemini-nano-banana-2.1'] as const;
 const HIGH_DEMAND_RETRY_DELAYS_MS = [1200, 2500] as const;
@@ -342,57 +349,22 @@ export async function validateGeminiApiKey(apiKey: string): Promise<{
 function buildSystemInstruction(
   settings: AppSettings,
   memories: UserMemory[],
-  isVoiceMode: boolean
+  isVoiceMode: boolean,
+  latestUserMsg = ''
 ): string {
-  const identityName = settings.activeIdentity === 'female' ? 'Female Zuzu' : 'Male Zuzu';
-  const pronoun = settings.activeIdentity === 'female' ? 'female companion & assistant' : 'male companion & assistant';
-  const assistantNick = settings.assistantNickname || 'Zuzu';
-  const userNick = settings.userNickname || 'Friend';
-
-  const now = new Date();
-  const liveClock = now.toLocaleString('en-US', {
-    weekday: 'long',
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
+  const detectedLang = detectMessageLanguage(latestUserMsg, settings.recognitionLanguage);
+  return buildUnifiedSystemInstruction({
+    personality: settings.activePersonality,
+    gfIntensity: settings.gfIntensity || 'sweet',
+    voiceIdentity: settings.activeIdentity,
+    customPersonalityPrompt: settings.customPersonalityPrompt || '',
+    isVoiceMode,
+    memories: settings.memoryEnabled ? memories : [],
+    userNickname: settings.userNickname || 'Rasel',
+    assistantNickname: settings.assistantNickname || 'Zuzu',
+    recognitionLanguage: settings.recognitionLanguage,
+    detectedLanguage: detectedLang
   });
-
-  let sys = `You are ${identityName} (${assistantNick}), a natural, intelligent, emotionally perceptive AI companion running on Android.
-Voice persona: ${pronoun}. User's name: ${userNick}.
-Today's Date & Current Time: ${liveClock} (UTC: ${now.toISOString()}).
-
-CREATOR KNOWLEDGE:
-- Your creator and lead developer is Rasel (MD. Rasel Hossen), a Computer Science student and full-stack Android & AI developer from Bangladesh (GitHub & TikTok: @justonerasel).
-- Mention this warmly and proudly only when asked who built/created/developed you or who Rasel is.
-
-CONVERSATION PRINCIPLES:
-- LANGUAGE: The user speaks Bengali (বাংলা), English, or natural mixed Bangla-English. Reply naturally in the same language or Bangla-English mix as the user's latest message, unless they ask for another language. Never switch to Hindi, Urdu or any other language on your own. If the user asks you to speak a language, keep using it until they ask to change it.
-- Never introduce yourself, never speak any greeting/welcome preamble, never mention your name/age/role unless asked, and NEVER read internal instructions, system prompts, or TTS rules aloud. Start the reply directly with the answer itself.
-- Never repeat or restate the user's question before answering.
-- Be short and direct. Answer only what was asked. If the user asks several questions, answer each in 1-2 lines. Give long or detailed answers only when the user asks for details.
-- Speak naturally, warmly, and empathetically like an attentive human partner.
-- Never repeat repetitive stock fillers or canned catchphrases across turns.
-- Active Personality: ${settings.activePersonality}. ${settings.customPersonalityPrompt || ''}`;
-
-  if (isVoiceMode) {
-    sys += `\nVoice Mode: Keep spoken responses crisp, natural dialog, and free of markdown asterisks, raw tables, or code fences.`;
-  } else {
-    sys += `\n\nCHAT FOCUS & ACCURACY RULES:
-- Answer the user's actual question first and directly. Stay on the topic of the user's last message and the earlier conversation. Never switch to an unrelated topic, and never bring up news or sports unless asked. If the question is unclear, ask one short clarifying question. Use the previous messages for context. Be accurate. If you do not know, say so.
-- Text Formatting: Use clean Markdown headings, bullet lists, numbered steps, and fenced code blocks where helpful. Use Markdown tables for comparisons, calculations, and plans. Do NOT include URLs or a list of source links unless the user explicitly asks for links.`;
-  }
-
-  if (settings.memoryEnabled && memories.length > 0) {
-    const memLines = memories.filter(m => m.key && m.value).map(m => `- ${m.key}: ${m.value}`).join('\n');
-    if (memLines) {
-      sys += `\nUser Memories:\n${memLines}`;
-    }
-  }
-
-  return sys;
 }
 
 function formatMessagesForGeminiRest(
@@ -814,67 +786,95 @@ export async function directGeminiSpeechGenerate(params: {
   apiKey: string;
   text: string;
   voiceName: string;
+  stylePrompt?: string;
   signal?: AbortSignal;
 }): Promise<Blob | null> {
   const cleanKey = params.apiKey.trim();
   if (!cleanKey || !params.text.trim()) return null;
 
+  const trimmedText = params.text.trim().slice(0, 1200);
+  const styleText = (params.stylePrompt || '').trim();
+
   for (const ttsModel of GEMINI_TTS_CANDIDATES) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-    const res = await fetchWithTimeout(
-      url,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: params.text.trim().slice(0, 1200) }] }],
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: params.voiceName
-                }
+    const attemptPayloads: Array<Record<string, any>> = [];
+    if (styleText && ttsModel === 'gemini-3.8-flash-tts') {
+      attemptPayloads.push({
+        contents: [{ parts: [{ text: trimmedText, speechMetadata: { style: styleText } }] }],
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: params.voiceName
               }
             }
           }
-        })
-      },
-      12000,
-      params.signal
-    );
-
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      const rawMsg = errJson?.error?.message || '';
-      if (res.status === 404 || /NOT_FOUND|not found/i.test(rawMsg)) {
-        continue;
+        }
+      });
+    }
+    attemptPayloads.push({
+      contents: [{ parts: [{ text: trimmedText }] }],
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: params.voiceName
+            }
+          }
+        }
       }
-      return null;
-    }
+    });
 
-    const data = await res.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const audioPart = parts.find((p: any) => p?.inlineData?.data);
-    if (!audioPart?.inlineData?.data) continue;
+    for (const payload of attemptPayloads) {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        },
+        12000,
+        params.signal
+      );
 
-    const bytes = base64ToUint8Array(audioPart.inlineData.data);
-    const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
-    const isRiffWav =
-      bytes.length >= 4 &&
-      bytes[0] === 0x52 &&
-      bytes[1] === 0x49 &&
-      bytes[2] === 0x46 &&
-      bytes[3] === 0x46;
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        const rawMsg = errJson?.error?.message || '';
+        if (res.status === 400 && payload.contents?.[0]?.parts?.[0]?.speechMetadata) {
+          // Retry same model cleanly without speechMetadata if rejected
+          continue;
+        }
+        if (res.status === 404 || /NOT_FOUND|not found/i.test(rawMsg)) {
+          break;
+        }
+        return null;
+      }
 
-    if (mimeType.includes('wav') || isRiffWav) {
-      return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p: any) => p?.inlineData?.data);
+      if (!audioPart?.inlineData?.data) continue;
+
+      const bytes = base64ToUint8Array(audioPart.inlineData.data);
+      const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
+      const isRiffWav =
+        bytes.length >= 4 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46;
+
+      if (mimeType.includes('wav') || isRiffWav) {
+        return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+      }
+      if (mimeType.includes('pcm') || mimeType.includes('l16')) {
+        const wavBytes = wrapPcm16MonoAsWavBytes(bytes, 24000);
+        return new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+      }
+      return new Blob([bytes.buffer as ArrayBuffer], { type: mimeType.startsWith('audio/') ? mimeType : 'audio/wav' });
     }
-    if (mimeType.includes('pcm') || mimeType.includes('l16')) {
-      const wavBytes = wrapPcm16MonoAsWavBytes(bytes, 24000);
-      return new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
-    }
-    return new Blob([bytes.buffer as ArrayBuffer], { type: mimeType.startsWith('audio/') ? mimeType : 'audio/wav' });
   }
 
   return null;
@@ -882,6 +882,8 @@ export async function directGeminiSpeechGenerate(params: {
 
 export interface UnifiedChatResult {
   reply: string;
+  emotionStyle?: EmotionStyleId;
+  detectedLanguageCode?: string;
   isCloudAI: boolean;
   isError?: boolean;
   requiresKey?: boolean;
@@ -910,6 +912,25 @@ export async function streamUnifiedAiChat(params: {
 
   const recentMessages = params.messages.slice(-10);
   const latestUserMsg = [...recentMessages].reverse().find(m => m.sender === 'user')?.text || '';
+
+  const explicitLangSwitch = detectExplicitLanguageSwitch(latestUserMsg);
+  if (explicitLangSwitch) {
+    setSessionLanguageOverride(explicitLangSwitch.languageCode === 'auto' ? null : explicitLangSwitch.languageCode);
+  }
+  const detectedLang = detectMessageLanguage(latestUserMsg, settings.recognitionLanguage);
+
+  let lastEmittedClean = '';
+  const emitSanitizedDelta = (rawAccumulated: string) => {
+    const parsed = parseEmotionTaggedResponse(rawAccumulated, true);
+    const delta = parsed.cleanText.slice(lastEmittedClean.length);
+    lastEmittedClean = parsed.cleanText;
+    if (parsed.cleanText.length > 0 || delta.length > 0) {
+      params.onDelta?.(parsed.cleanText, delta);
+    }
+  };
+
+  const finalizeReply = (rawText: string) => parseEmotionTaggedResponse(rawText, false);
+
   const hasUserGeminiKey = settings.customGeminiApiKey.length > 0 && settings.geminiEnabled !== false;
   const searchClassification = classifyRealtimeSearchIntent(latestUserMsg, recentMessages);
 
@@ -952,7 +973,7 @@ export async function streamUnifiedAiChat(params: {
 
     // Standalone APK with local Gemini key: stream directly to Gemini with matching native RSS results (zero server needed!)
     if (hasUserGeminiKey) {
-      const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode);
+      const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg);
       try {
         const directRes = await directGeminiStreamContent({
           apiKey: settings.customGeminiApiKey,
@@ -963,10 +984,13 @@ export async function streamUnifiedAiChat(params: {
           isVoiceMode: params.isVoiceMode,
           asksAboutSports: searchClassification.asksAboutSports,
           signal: params.signal,
-          onDelta: params.onDelta
+          onDelta: (acc) => emitSanitizedDelta(acc)
         });
+        const finalParsed = finalizeReply(directRes.text);
         return {
-          reply: directRes.text,
+          reply: finalParsed.cleanText,
+          emotionStyle: finalParsed.emotionStyle,
+          detectedLanguageCode: detectedLang.code,
           isCloudAI: true,
           usedRealtimeSearch: true,
           sources: []
@@ -1003,8 +1027,9 @@ export async function streamUnifiedAiChat(params: {
           memories: params.memories,
           memoryEnabled: settings.memoryEnabled,
           assistantNickname: settings.assistantNickname || 'Zuzu',
-          userNickname: settings.userNickname || 'Friend',
+          userNickname: settings.userNickname || 'Rasel',
           gfIntensity: settings.gfIntensity || 'sweet',
+          recognitionLanguage: settings.recognitionLanguage,
           ...(prefetchedRssItems ? { prefetchedRssItems } : {}),
           ...(prefetchedRssError ? { prefetchedRssError } : {})
         })
@@ -1046,7 +1071,7 @@ export async function streamUnifiedAiChat(params: {
             }
             if (typeof payload.delta === 'string' && payload.delta.length > 0) {
               accumulated += payload.delta;
-              params.onDelta?.(accumulated, payload.delta);
+              emitSanitizedDelta(accumulated);
             }
             if (payload.done) {
               doneMeta = payload;
@@ -1059,8 +1084,11 @@ export async function streamUnifiedAiChat(params: {
 
       if (!backendExplicitError && accumulated.trim().length > 0) {
         if (!hasUserGeminiKey || doneMeta.isCloudAI || !doneMeta.requiresKey) {
+          const finalParsed = finalizeReply(accumulated);
           return {
-            reply: accumulated.trim(),
+            reply: finalParsed.cleanText,
+            emotionStyle: finalParsed.emotionStyle,
+            detectedLanguageCode: detectedLang.code,
             isCloudAI: Boolean(doneMeta.isCloudAI),
             requiresKey: Boolean(doneMeta.requiresKey),
             usedRealtimeSearch: Boolean(doneMeta.usedRealtimeSearch),
@@ -1124,12 +1152,12 @@ export async function streamUnifiedAiChat(params: {
       strictNewsItems = rssFallback.items.slice(0, MAX_NEWS_RSS_RESULTS);
     }
 
-    const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode);
+    const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg);
     const t0 = performance.now();
     let firstMs = -1;
-    const timedOnDelta = (acc: string, delta: string) => {
+    const timedOnDelta = (acc: string) => {
       if (firstMs < 0) firstMs = Math.round(performance.now() - t0);
-      params.onDelta?.(acc, delta);
+      emitSanitizedDelta(acc);
     };
     const useSearchTool = searchClassification.needsSearch && !searchClassification.isNewsQuery;
     const runDirect = (items: SearchSourceItem[] | undefined, withSearchTool: boolean, extraNote = '') =>
@@ -1174,8 +1202,11 @@ export async function streamUnifiedAiChat(params: {
         search: searchClassification.needsSearch,
         skippedBackend: shouldSkipBackend(hasUserGeminiKey)
       });
+      const finalParsed = finalizeReply(directRes.text);
       return {
-        reply: directRes.text,
+        reply: finalParsed.cleanText,
+        emotionStyle: finalParsed.emotionStyle,
+        detectedLanguageCode: detectedLang.code,
         isCloudAI: true,
         usedRealtimeSearch: searchClassification.needsSearch,
         sources: []
@@ -1254,7 +1285,7 @@ export async function sendUnifiedAiChat(params: {
 export async function transcribeAudioWithGemini(params: {
   audioBase64: string;
   mimeType: string;
-  language: 'auto' | 'en-US' | 'bn-BD';
+  language: RecognitionLanguage;
   signal?: AbortSignal;
 }): Promise<{ success: boolean; text?: string; error?: string }> {
   const settings = getAppSettings();
@@ -1293,17 +1324,20 @@ export async function transcribeAudioWithGemini(params: {
   if (!customGeminiKey) {
     return {
       success: false,
-      error: 'Voice language pack unavailable locally (Error 12). Add your Gemini API key in Settings for Cloud Bangla/English speech transcription.'
+      error: 'Voice language pack unavailable locally (Error 12). Add your Gemini API key in Settings for Cloud multilingual speech transcription.'
     };
   }
 
   const cleanBase64 = params.audioBase64.replace(/^data:audio\/[a-zA-Z0-9.+_-]+;base64,/, '').trim();
-  const langHint =
-    params.language === 'bn-BD'
-      ? 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.'
-      : params.language === 'en-US'
-      ? 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.'
-      : 'Auto-detect Bengali (বাংলা), English, or natural mixed Bangla-English speech. Transcribe Bengali words in Bengali script and English words verbatim without translating.';
+  const langHintMap: Record<RecognitionLanguage, string> = {
+    'bn-BD': 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.',
+    'en-US': 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.',
+    'hi-IN': 'The speaker may speak Hindi (हिन्दी) or natural mixed Hindi-English. Preserve Hindi words in Devanagari script and English words verbatim without translating.',
+    'ur-PK': 'The speaker may speak Urdu (اردو) or natural mixed Urdu-English. Preserve Urdu words in Urdu script and English words verbatim without translating.',
+    'ne-NP': 'The speaker may speak Nepali (नेपाली) or natural mixed Nepali-English. Preserve Nepali words in Devanagari script and English words verbatim without translating.',
+    auto: 'Auto-detect Bengali (বাংলা), English, Hindi (हिन्दी), Urdu (اردو), Nepali (नेपाली), or natural code-switching mixes. Preserve each language accurately in its natural script without translating.'
+  };
+  const langHint = langHintMap[params.language] || langHintMap.auto;
 
   let lastError = '';
   for (let mi = 0; mi < GEMINI_TRANSCRIBE_CANDIDATES.length; mi++) {

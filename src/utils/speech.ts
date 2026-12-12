@@ -1,8 +1,9 @@
+import { RecognitionLanguage } from '../types';
 import { getNativeZuzuPlugin } from './permission';
 import { transcribeAudioWithGemini } from './apiConfig';
 
 export interface VoiceCaptureOptions {
-  language: 'auto' | 'en-US' | 'bn-BD';
+  language: RecognitionLanguage;
   onStart?: () => void;
   onPartial?: (text: string) => void;
   onResult: (finalText: string) => void;
@@ -47,11 +48,14 @@ function emitMicLevel(level: number) {
   window.dispatchEvent(new CustomEvent('zuzu-mic-level', { detail: { level: clamped } }));
 }
 
-function resolveRecognitionLanguage(lang: 'auto' | 'en-US' | 'bn-BD'): string {
-  if (lang === 'bn-BD') return 'bn-BD';
-  if (lang === 'en-US') return 'en-US';
-  if (typeof navigator !== 'undefined' && navigator.language?.toLowerCase().startsWith('bn')) {
-    return 'bn-BD';
+function resolveRecognitionLanguage(lang: RecognitionLanguage): string {
+  if (lang && lang !== 'auto') return lang;
+  if (typeof navigator !== 'undefined') {
+    const navLang = (navigator.language || '').toLowerCase();
+    if (navLang.startsWith('bn')) return 'bn-BD';
+    if (navLang.startsWith('hi')) return 'hi-IN';
+    if (navLang.startsWith('ur')) return 'ur-PK';
+    if (navLang.startsWith('ne')) return 'ne-NP';
   }
   return 'en-US';
 }
@@ -75,7 +79,7 @@ function blobToBase64(blob: Blob): Promise<string> {
  * (ERROR_LANGUAGE_NOT_SUPPORTED / ERROR_LANGUAGE_UNAVAILABLE) or Web Speech API is missing.
  */
 async function startCloudAudioRecordingFallback(params: {
-  language: 'auto' | 'en-US' | 'bn-BD';
+  language: RecognitionLanguage;
   onListeningStarted?: () => void;
   onPartial?: (text: string) => void;
   onFinish: (text: string) => void;

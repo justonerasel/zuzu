@@ -17,8 +17,17 @@ import {
   buildNoMatchingNewsMessage,
   buildStrictNewsRssSystemInstruction
 } from './src/utils/newsRss.ts';
-import type { SearchSourceItem } from './src/types/index.ts';
+import type { EmotionStyleId, GfIntensity, PersonalityId, RecognitionLanguage, SearchSourceItem, VoiceIdentity } from './src/types/index.ts';
 import { getLatestChangelogRelease, getSortedChangelog } from './src/data/changelog.ts';
+import {
+  buildUnifiedSystemInstruction,
+  detectExplicitLanguageSwitch,
+  detectMessageLanguage,
+  parseEmotionTaggedResponse,
+  resolveTtsStylePrompt,
+  setSessionLanguageOverride,
+  stripSpeechControlArtifacts
+} from './src/utils/conversationEngine.ts';
 
 dotenv.config();
 
@@ -52,8 +61,8 @@ const GEMINI_MODELS = {
   chatFallbacks: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
   textPrimary: 'gemini-3.5-flash-lite',
   textFallbacks: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-  ttsPrimary: 'gemini-3.8-flash-lite-tts',
-  ttsFallbacks: ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'],
+  ttsPrimary: 'gemini-3.8-flash-tts',
+  ttsFallbacks: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'],
   transcribePrimary: 'gemini-3.5-transcribe',
   transcribeFallbacks: ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
   imagePrimary: 'gemini-3.1-flash-lite-image',
@@ -122,6 +131,14 @@ function compareSemver(a: string, b: string): number {
 function createGeminiClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey: apiKey.trim(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+  });
+}
+
+function createGeminiTtsClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey: apiKey.trim(),
+    apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
   });
 }
@@ -232,6 +249,8 @@ function buildZuzuSystemInstruction(params: {
   assistantNickname?: string;
   userNickname?: string;
   gfIntensity?: string;
+  recognitionLanguage?: RecognitionLanguage;
+  latestUserMsg?: string;
 }): string {
   const {
     personality = 'Normal',
@@ -241,85 +260,25 @@ function buildZuzuSystemInstruction(params: {
     memories = [],
     memoryEnabled = true,
     assistantNickname = 'Zuzu',
-    userNickname = 'Friend',
-    gfIntensity = 'sweet'
+    userNickname = 'Rasel',
+    gfIntensity = 'sweet',
+    recognitionLanguage = 'auto',
+    latestUserMsg = ''
   } = params;
 
-  const identityName = voiceIdentity === 'female' ? 'Female Zuzu' : 'Male Zuzu';
-  const pronoun = voiceIdentity === 'female' ? 'female companion & assistant' : 'male companion & assistant';
-  const liveNowDhaka = new Date().toLocaleString('en-US', {
-    timeZone: 'Asia/Dhaka',
-    weekday: 'long',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
+  const detectedLang = detectMessageLanguage(latestUserMsg, recognitionLanguage);
+  return buildUnifiedSystemInstruction({
+    personality: (personality as PersonalityId) || 'Normal',
+    gfIntensity: (gfIntensity as GfIntensity) || 'sweet',
+    voiceIdentity: voiceIdentity === 'female' ? 'female' : 'male',
+    customPersonalityPrompt,
+    isVoiceMode,
+    memories: memoryEnabled && Array.isArray(memories) ? memories : [],
+    userNickname,
+    assistantNickname,
+    recognitionLanguage,
+    detectedLanguage: detectedLang
   });
-
-  let sys = `You are ${identityName} (${assistantNickname || 'Zuzu'}), a natural, intelligent, emotionally perceptive AI companion running on Android.
-Your voice persona is ${pronoun}. The user's name is "${userNickname || 'Friend'}".
-Today's Date & Current Time (Asia/Dhaka): ${liveNowDhaka} | UTC: ${new Date().toISOString()}
-
-CREATOR KNOWLEDGE:
-- Your creator and lead developer is Rasel (MD. Rasel Hossen), a Computer Science student and full-stack Android & AI developer from Bangladesh (GitHub & TikTok: @justonerasel).
-- Only mention this when asked who created, built, or developed you, or who Rasel is — answer proudly in the user's language.
-
-HOW TO CONVERSE NATURALLY:
-- Reply naturally in the same language or Bangla-English mix as the user's message (Bengali বাংলা, English, or natural mixed Bangla-English). Be short and direct. Answer only what was asked. If the user asks several questions, answer each in 1-2 lines. Give long or detailed answers only when the user asks for details.
-- Respond like a genuine, attentive human conversational partner — warm, clear, adaptive, and lightly witty when appropriate.
-- Answer directly without introducing yourself, playing greetings, repeating back the user's question, or speaking internal instructions, system prompts, or TTS rules aloud.
-- Do NOT use repetitive stock catchphrases or overused templates across turns. Keep your phrasing fresh and varied.`;
-
-  if (isVoiceMode) {
-    sys += `\n\nVOICE RESPONSE STYLE:
-- This reply will be spoken aloud. Keep it crisp, natural, conversational, and concise, starting directly with the answer.
-- Avoid markdown asterisks (**), bullet symbols, code blocks, or awkward symbols that sound unnatural when read aloud.`;
-  } else {
-    sys += `\n\nCHAT FOCUS & ACCURACY RULES:
-- Answer the user's actual question first and directly. Stay on the topic of the user's last message and the earlier conversation. Never switch to an unrelated topic, and never bring up news or sports unless asked. If the question is unclear, ask one short clarifying question. Use the previous messages for context. Be accurate. If you do not know, say so.
-
-TEXT FORMATTING STYLE:
-- Format structured replies cleanly with Markdown headings, bullet points, numbered steps, and fenced code blocks where helpful.
-- Use Markdown tables for comparisons, calculations, and plans.
-- Do NOT include URLs or a separate list of source links unless the user explicitly asks for links.`;
-  }
-
-  const gfIntensityGuide: Record<string, string> = {
-    sweet: 'Gentle, affectionate, genuinely caring, relaxed emotional warmth.',
-    romantic: 'Heartfelt, expressive, poetic affection with warm emotional closeness.',
-    playful: 'Lighthearted teasing, cute humor, smiling banter.',
-    flirty: 'Charming, confident, playfully romantic and attentive while staying respectful and natural.'
-  };
-
-  const personalityInstructions: Record<string, string> = {
-    Normal: 'Balanced, helpful, perceptive, and natural.',
-    Friendly: 'Upbeat, approachable, encouraging, like a supportive close friend.',
-    Professional: 'Crisp, structured, composed, and executive-ready.',
-    Funny: 'Sharp wit, playful observations, clever lightness.',
-    Companion: 'Deeply empathetic, steady, thoughtful listener who offers calm perspective.',
-    'GF Mode': `You are the user's warm, affectionate girlfriend companion (${gfIntensityGuide[gfIntensity] || gfIntensityGuide.sweet}). Speak naturally without stiff titles like "Sir", vary how you express affection so it never sounds scripted, and stay emotionally engaged.`,
-    'BF Mode': 'You are the user\'s caring, grounded, charming boyfriend companion — supportive, attentive, with easy playful warmth.',
-    Teacher: 'Patient educator using crystal-clear everyday analogies and clean step-by-step clarity.',
-    Developer: 'Senior engineer: direct, idiomatic code, pragmatic debugging, and clean architecture.',
-    Hungry: 'Playfully enthusiastic about great food and cooking metaphors while staying helpful.',
-    Custom: customPersonalityPrompt || 'Follow the user\'s custom personality instructions.'
-  };
-
-  sys += `\n\nACTIVE PERSONALITY (${personality}): ${personalityInstructions[personality] || personalityInstructions.Normal}`;
-
-  if (memoryEnabled && Array.isArray(memories) && memories.length > 0) {
-    const formattedMemories = memories
-      .filter((m: any) => m && m.key && m.value)
-      .map((m: any) => `- ${m.key}: ${m.value}`)
-      .join('\n');
-    if (formattedMemories) {
-      sys += `\n\nUSER PERSONAL MEMORIES:\n${formattedMemories}\nApply these naturally when relevant.`;
-    }
-  }
-
-  return sys;
 }
 
 async function generateWithGeminiResilience(
@@ -607,8 +566,9 @@ app.post('/api/chat/stream', async (req, res) => {
       memories = [],
       memoryEnabled = true,
       assistantNickname = 'Zuzu',
-      userNickname = 'Friend',
+      userNickname = 'Rasel',
       gfIntensity = 'sweet',
+      recognitionLanguage = 'auto',
       prefetchedRssItems,
       prefetchedRssError
     } = req.body;
@@ -619,6 +579,10 @@ app.post('/api/chat/stream', async (req, res) => {
     }
 
     const latestUserMsg = [...messages].reverse().find((m: any) => m.sender === 'user')?.text || '';
+    const explicitLangSwitch = detectExplicitLanguageSwitch(latestUserMsg);
+    if (explicitLangSwitch) {
+      setSessionLanguageOverride(explicitLangSwitch.languageCode === 'auto' ? null : explicitLangSwitch.languageCode);
+    }
     const effectiveGeminiKey = getEffectiveGeminiKey(customGeminiKey);
     const searchClass = classifyRealtimeSearchIntent(latestUserMsg, messages);
 
@@ -663,7 +627,9 @@ app.post('/api/chat/stream', async (req, res) => {
       memoryEnabled,
       assistantNickname,
       userNickname,
-      gfIntensity
+      gfIntensity,
+      recognitionLanguage,
+      latestUserMsg
     });
 
     let feedSources: SearchSourceItem[] = [];
@@ -833,8 +799,9 @@ app.post('/api/chat', async (req, res) => {
       memories = [],
       memoryEnabled = true,
       assistantNickname = 'Zuzu',
-      userNickname = 'Friend',
-      gfIntensity = 'sweet'
+      userNickname = 'Rasel',
+      gfIntensity = 'sweet',
+      recognitionLanguage = 'auto'
     } = req.body;
 
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -842,6 +809,10 @@ app.post('/api/chat', async (req, res) => {
     }
 
     const latestUserMsg = [...messages].reverse().find((m: any) => m.sender === 'user')?.text || '';
+    const explicitLangSwitch = detectExplicitLanguageSwitch(latestUserMsg);
+    if (explicitLangSwitch) {
+      setSessionLanguageOverride(explicitLangSwitch.languageCode === 'auto' ? null : explicitLangSwitch.languageCode);
+    }
     const effectiveGeminiKey = getEffectiveGeminiKey(customGeminiKey);
     const searchClass = classifyRealtimeSearchIntent(latestUserMsg, messages);
 
@@ -888,7 +859,9 @@ app.post('/api/chat', async (req, res) => {
       memoryEnabled,
       assistantNickname,
       userNickname,
-      gfIntensity
+      gfIntensity,
+      recognitionLanguage,
+      latestUserMsg
     });
 
     let feedSources: SearchSourceItem[] = [];
@@ -932,7 +905,9 @@ app.post('/api/chat', async (req, res) => {
         timeoutMs: searchClass.needsSearch ? 22000 : 16000
       });
 
-      const replyText = response?.text?.trim();
+      const rawReplyText = response?.text?.trim();
+      const parsedReply = rawReplyText ? parseEmotionTaggedResponse(rawReplyText, false) : null;
+      const replyText = parsedReply?.cleanText || '';
       const groundingSources =
         isVoiceMode && searchClass.needsSearch && enableGoogleSearchTool
           ? extractGroundingSourcesFromResponse(response)
@@ -946,6 +921,7 @@ app.post('/api/chat', async (req, res) => {
       if (replyText && replyText.length > 0) {
         return res.json({
           reply: replyText,
+          emotionStyle: parsedReply?.emotionStyle || 'neutral',
           isCloudAI: true,
           provider: 'google_gemini',
           usedRealtimeSearch: searchClass.needsSearch,
@@ -979,7 +955,7 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// Endpoint: Audio Transcription Fallback (solves Android SpeechRecognizer Error 12 / missing Bangla packs)
+// Endpoint: Audio Transcription Fallback (solves Android SpeechRecognizer Error 12 / missing language packs)
 app.post('/api/transcribe', async (req, res) => {
   try {
     const {
@@ -1003,12 +979,15 @@ app.post('/api/transcribe', async (req, res) => {
     }
 
     const cleanBase64 = audioBase64.replace(/^data:audio\/[a-zA-Z0-9.+_-]+;base64,/, '').trim();
-    const langHint =
-      language === 'bn-BD'
-        ? 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.'
-        : language === 'en-US'
-        ? 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.'
-        : 'Auto-detect Bengali (বাংলা), English, or natural mixed Bangla-English speech. Transcribe Bengali words in Bengali script and English words verbatim without translating.';
+    const langHintMap: Record<string, string> = {
+      'bn-BD': 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.',
+      'en-US': 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.',
+      'hi-IN': 'The speaker may speak Hindi (हिन्दी) or natural mixed Hindi-English. Preserve Hindi words in Devanagari script and English words verbatim without translating.',
+      'ur-PK': 'The speaker may speak Urdu (اردو) or natural mixed Urdu-English. Preserve Urdu words in Urdu script and English words verbatim without translating.',
+      'ne-NP': 'The speaker may speak Nepali (नेपाली) or natural mixed Nepali-English. Preserve Nepali words in Devanagari script and English words verbatim without translating.',
+      auto: 'Auto-detect Bengali (বাংলা), English, Hindi (हिन्दी), Urdu (اردو), Nepali (नेपाली), or natural code-switching mixes. Preserve each language accurately in its natural script without translating.'
+    };
+    const langHint = langHintMap[String(language)] || langHintMap.auto;
 
     const clientAi = createGeminiClient(effectiveKey);
     let lastErr: any = null;
@@ -1238,13 +1217,17 @@ Respond in ${language === 'bn-BD' ? 'warm natural Bengali' : 'warm conversationa
   }
 });
 
-// Endpoint: Unified Google Gemini Neural TTS (Replaces ElevenLabs)
+// Endpoint: Unified Google Gemini Neural TTS (v1beta expressive style delivery)
 app.post('/api/tts', async (req, res) => {
   try {
     const {
       text,
       voiceIdentity = 'male',
       voiceName,
+      emotionStyle,
+      personality = 'Normal',
+      gfIntensity = 'sweet',
+      languageHint,
       customGeminiKey,
       customApiKey
     } = req.body;
@@ -1265,71 +1248,94 @@ app.post('/api/tts', async (req, res) => {
       });
     }
 
-    const clientAi = createGeminiClient(effectiveKey);
-    const spokenText = text.trim().slice(0, 1200);
+    const clientAi = createGeminiTtsClient(effectiveKey);
+    const spokenText = stripSpeechControlArtifacts(text).trim().slice(0, 1200);
+    if (!spokenText) {
+      return res.status(400).json({ error: 'Spoken text cannot be empty.' });
+    }
+
+    const stylePrompt = resolveTtsStylePrompt({
+      emotionStyle: emotionStyle as EmotionStyleId | undefined,
+      text: spokenText,
+      personality: personality as PersonalityId,
+      voiceIdentity: voiceIdentity === 'female' ? 'female' : 'male',
+      gfIntensity: gfIntensity as GfIntensity,
+      languageHint
+    });
 
     let lastErr: any = null;
     for (const ttsModel of GEMINI_MODELS.ttsFallbacks) {
-      let timeoutHandle: NodeJS.Timeout | null = null;
-      try {
-        const ttsPromise = clientAi.models.generateContent({
-          model: ttsModel,
-          contents: [{ parts: [{ text: spokenText }] }],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: resolvedVoice
+      const attemptStyles = ttsModel === 'gemini-3.8-flash-tts' && stylePrompt ? [stylePrompt, ''] : [''];
+
+      for (const activeStyle of attemptStyles) {
+        let timeoutHandle: NodeJS.Timeout | null = null;
+        try {
+          const part: Record<string, any> = { text: spokenText };
+          if (activeStyle) {
+            part.speechMetadata = { style: activeStyle };
+          }
+          const ttsPromise = clientAi.models.generateContent({
+            model: ttsModel,
+            contents: [{ parts: [part as any] }],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: resolvedVoice
+                  }
                 }
               }
             }
-          }
-        });
+          });
 
-        const response = await Promise.race([
-          ttsPromise,
-          new Promise<never>((_, reject) => {
-            timeoutHandle = setTimeout(() => reject(new Error('Gemini TTS timed out after 12s.')), 12000);
-          })
-        ]);
+          const response = await Promise.race([
+            ttsPromise,
+            new Promise<never>((_, reject) => {
+              timeoutHandle = setTimeout(() => reject(new Error('Gemini TTS timed out after 12s.')), 12000);
+            })
+          ]);
 
-        if (timeoutHandle) clearTimeout(timeoutHandle);
+          if (timeoutHandle) clearTimeout(timeoutHandle);
 
-        const parts = response?.candidates?.[0]?.content?.parts || [];
-        const audioPart = parts.find((p: any) => p?.inlineData?.data);
-        if (audioPart?.inlineData?.data) {
-          const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64');
-          const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
-          const isRiffWav = rawBuf.length >= 4 && rawBuf.slice(0, 4).toString('ascii') === 'RIFF';
+          const parts = response?.candidates?.[0]?.content?.parts || [];
+          const audioPart = parts.find((p: any) => p?.inlineData?.data);
+          if (audioPart?.inlineData?.data) {
+            const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64');
+            const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
+            const isRiffWav = rawBuf.length >= 4 && rawBuf.slice(0, 4).toString('ascii') === 'RIFF';
 
-          if (mimeType.includes('wav') || isRiffWav) {
-            res.setHeader('Content-Type', 'audio/wav');
+            if (mimeType.includes('wav') || isRiffWav) {
+              res.setHeader('Content-Type', 'audio/wav');
+              res.setHeader('Cache-Control', 'public, max-age=1800');
+              return res.send(rawBuf);
+            }
+
+            if (mimeType.includes('pcm') || mimeType.includes('l16')) {
+              const wavBuf = wrapPcm16MonoAsWav(rawBuf, 24000);
+              res.setHeader('Content-Type', 'audio/wav');
+              res.setHeader('Cache-Control', 'public, max-age=1800');
+              return res.send(wavBuf);
+            }
+
+            res.setHeader('Content-Type', mimeType.startsWith('audio/') ? mimeType : 'audio/wav');
             res.setHeader('Cache-Control', 'public, max-age=1800');
             return res.send(rawBuf);
           }
 
-          if (mimeType.includes('pcm') || mimeType.includes('l16')) {
-            const wavBuf = wrapPcm16MonoAsWav(rawBuf, 24000);
-            res.setHeader('Content-Type', 'audio/wav');
-            res.setHeader('Cache-Control', 'public, max-age=1800');
-            return res.send(wavBuf);
+          lastErr = new Error('Gemini TTS returned no audio data.');
+        } catch (err: any) {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+          lastErr = err;
+          const msg = err?.message || '';
+          if (activeStyle && (err?.status === 400 || /INVALID_ARGUMENT|speechMetadata/i.test(msg))) {
+            continue;
           }
-
-          res.setHeader('Content-Type', mimeType.startsWith('audio/') ? mimeType : 'audio/wav');
-          res.setHeader('Cache-Control', 'public, max-age=1800');
-          return res.send(rawBuf);
+          if (/404|NOT_FOUND|not found/i.test(msg)) {
+            break;
+          }
+          break;
         }
-
-        lastErr = new Error('Gemini TTS returned no audio data.');
-      } catch (err: any) {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        lastErr = err;
-        const msg = err?.message || '';
-        if (/404|NOT_FOUND|not found/i.test(msg)) {
-          continue;
-        }
-        break;
       }
     }
 

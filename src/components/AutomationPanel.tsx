@@ -1,13 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { Bell, Smartphone, ExternalLink, RefreshCw, Activity } from 'lucide-react';
 import {
   AutomationStatus,
-  AutoReplyConfig,
   getAutomationStatus,
-  getAutoReplyConfig,
   isAutomationAvailable,
   openAccessibilitySettings,
   openNotificationListenerSettings,
-  setAutoReply,
 } from '../utils/automation';
 
 const EMPTY: AutomationStatus = {
@@ -16,26 +14,31 @@ const EMPTY: AutomationStatus = {
   notificationListenerEnabled: false,
 };
 
-function StatusPill({ on }: { on: boolean }) {
+function StatusBadge({ on }: { on: boolean }) {
   return (
     <span
-      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+      className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
         on
           ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-          : 'bg-rose-100 text-rose-800 border-rose-300'
+          : 'bg-slate-100 text-slate-600 border-slate-200'
       }`}
     >
-      {on ? 'চালু আছে' : 'বন্ধ'}
+      {on ? 'Active' : 'Off'}
     </span>
   );
 }
 
 export default function AutomationPanel() {
   const [status, setStatus] = useState<AutomationStatus>(EMPTY);
-  const [cfg, setCfg] = useState<AutoReplyConfig | null>(null);
-  const [message, setMessage] = useState('');
   const native = isAutomationAvailable();
-  const [timing, setTiming] = useState<{ model: string; firstMs: number; totalMs: number; search: boolean; skippedBackend: boolean; at: number } | null>(null);
+  const [timing, setTiming] = useState<{
+    model: string;
+    firstMs: number;
+    totalMs: number;
+    search: boolean;
+    skippedBackend: boolean;
+    at: number;
+  } | null>(null);
 
   const readTiming = useCallback(() => {
     try {
@@ -49,11 +52,6 @@ export default function AutomationPanel() {
   const refresh = useCallback(async () => {
     readTiming();
     setStatus(await getAutomationStatus());
-    const c = await getAutoReplyConfig();
-    if (c) {
-      setCfg(c);
-      setMessage(c.message);
-    }
   }, [readTiming]);
 
   useEffect(() => {
@@ -65,128 +63,95 @@ export default function AutomationPanel() {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [refresh]);
 
-  const toggleAutoReply = async () => {
-    if (!cfg) return;
-    const next = await setAutoReply({ enabled: !cfg.enabled, message });
-    if (next) setCfg(next);
-  };
-
-  const saveMessage = async () => {
-    const next = await setAutoReply({ message });
-    if (next) setCfg(next);
-  };
-
   if (!native) {
     return (
-      <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-[11px] text-amber-900">
-        ফোন নিয়ন্ত্রণ ও অটো-রিপ্লাই শুধু ইনস্টল করা APK তে কাজ করে।
+      <div className="p-3.5 bg-white/90 border border-slate-200 rounded-2xl text-xs text-slate-600 flex items-center gap-2.5 shadow-xs">
+        <div className="w-8 h-8 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center flex-shrink-0">
+          <Smartphone className="w-4 h-4" />
+        </div>
+        <p className="text-[11px] leading-snug">
+          Android Accessibility &amp; Notification Reader services activate inside the installed Android APK.
+        </p>
       </div>
     );
   }
 
   return (
-    <div className="p-4 bg-white/95 border border-teal-200 rounded-2xl shadow-xs space-y-3 text-slate-800">
-      <div className="text-xs font-bold uppercase tracking-wider text-teal-900">
-        ফোন নিয়ন্ত্রণ ও অটো-রিপ্লাই
-      </div>
-
-      <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-xs font-bold">অ্যাক্সেসিবিলিটি সার্ভিস</div>
-          <p className="text-[10px] text-slate-500 leading-snug">
-            স্ক্রিন পড়া, ট্যাপ, টাইপ, স্ক্রল, ব্যাক/হোম। Android নিয়ম অনুযায়ী আপনাকে একবার নিজে অন করতে হবে।
-          </p>
+    <div className="p-4 bg-white/95 border border-teal-100 rounded-2xl shadow-xs space-y-3.5 text-slate-800">
+      <div className="flex items-center justify-between">
+        <div className="text-xs font-bold uppercase tracking-wider text-teal-900 flex items-center gap-1.5">
+          <Smartphone className="w-4 h-4 text-teal-600" />
+          <span>Device Control &amp; Reader Services</span>
         </div>
-        <div className="flex flex-col items-end gap-1.5 flex-shrink-0">
-          <StatusPill on={status.accessibilityConnected} />
-          {!status.accessibilityConnected && (
-            <button
-              type="button"
-              onClick={openAccessibilitySettings}
-              className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-teal-600 text-white"
-            >
-              অন করুন
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-3">
-        <div className="min-w-0">
-          <div className="text-xs font-bold">নোটিফিকেশন অ্যাক্সেস</div>
-          <p className="text-[10px] text-slate-500 leading-snug">
-            মেসেজের নোটিফিকেশন পড়া ও অটো-রিপ্লাই পাঠানোর জন্য।
-          </p>
-        </div>
-        <div className="flex flex-col items-end gap-1.5 flex-shrink-0">
-          <StatusPill on={status.notificationListenerEnabled} />
-          {!status.notificationListenerEnabled && (
-            <button
-              type="button"
-              onClick={openNotificationListenerSettings}
-              className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-teal-600 text-white"
-            >
-              অন করুন
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="border-t border-slate-100 pt-3 space-y-2">
-        <div className="flex items-center justify-between">
-          <div className="text-xs font-bold">ব্যস্ত থাকলে অটো-রিপ্লাই</div>
-          <button
-            type="button"
-            onClick={toggleAutoReply}
-            disabled={!cfg || !status.notificationListenerEnabled}
-            className={`text-[10px] font-bold px-3 py-1 rounded-lg disabled:opacity-40 ${
-              cfg?.enabled ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
-            }`}
-          >
-            {cfg?.enabled ? 'চালু' : 'বন্ধ'}
-          </button>
-        </div>
-        <textarea
-          value={message}
-          onChange={e => setMessage(e.target.value)}
-          rows={3}
-          className="w-full text-[11px] p-2 rounded-xl border border-slate-200 bg-white"
-          placeholder="অটো-রিপ্লাইয়ের মেসেজ লিখুন"
-        />
         <button
           type="button"
-          onClick={saveMessage}
-          className="text-[10px] font-bold px-3 py-1.5 rounded-lg bg-teal-600 text-white"
+          onClick={refresh}
+          className="min-h-[36px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-bold flex items-center gap-1 transition-colors"
         >
-          মেসেজ সেভ করুন
+          <RefreshCw className="w-3 h-3" />
+          <span>Refresh</span>
         </button>
-        <p className="text-[10px] text-slate-500 leading-snug">
-          গ্রুপ চ্যাটে রিপ্লাই যাবে না। একই ব্যক্তিকে ৩০ মিনিটে একবারের বেশি যাবে না।
-        </p>
       </div>
 
-      <div className="border-t border-slate-100 pt-3 space-y-1">
-        <div className="flex items-center justify-between">
-          <div className="text-xs font-bold">চ্যাটের গতির রিপোর্ট (শেষ উত্তর)</div>
+      {/* Accessibility Service */}
+      <div className="p-3 rounded-xl bg-slate-50/80 border border-slate-200/80 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+            <span>Accessibility Control</span>
+            <StatusBadge on={status.accessibilityConnected} />
+          </div>
+          <p className="text-[11px] text-slate-500 leading-snug mt-0.5">
+            Enables hands-free screen reading, scrolling, navigation, and voice tap actions.
+          </p>
+        </div>
+        {!status.accessibilityConnected && (
           <button
             type="button"
-            onClick={readTiming}
-            className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-slate-200 text-slate-700"
+            onClick={openAccessibilitySettings}
+            className="min-h-[44px] px-3.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold flex items-center gap-1.5 flex-shrink-0 transition-colors"
           >
-            রিফ্রেশ
+            <span>Enable</span>
+            <ExternalLink className="w-3 h-3" />
           </button>
-        </div>
-        {timing ? (
-          <p className="text-[10px] text-slate-600 leading-relaxed font-mono">
-            মডেল: {timing.model || 'অজানা'}
-            <br />
-            প্রথম শব্দ: {(timing.firstMs / 1000).toFixed(1)} সেকেন্ড, মোট: {(timing.totalMs / 1000).toFixed(1)} সেকেন্ড
-            <br />
-            সার্চ: {timing.search ? 'হ্যাঁ' : 'না'}, পুরনো সার্ভার বাদ: {timing.skippedBackend ? 'হ্যাঁ' : 'না'}
-          </p>
-        ) : (
-          <p className="text-[10px] text-slate-500">চ্যাটে একটা প্রশ্ন করে এখানে ফিরে রিফ্রেশ চাপুন।</p>
         )}
+      </div>
+
+      {/* Notification Listener */}
+      <div className="p-3 rounded-xl bg-slate-50/80 border border-slate-200/80 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+            <Bell className="w-3.5 h-3.5 text-teal-600" />
+            <span>Notification Reader</span>
+            <StatusBadge on={status.notificationListenerEnabled} />
+          </div>
+          <p className="text-[11px] text-slate-500 leading-snug mt-0.5">
+            Allows Zuzu to read incoming alerts aloud when you ask.
+          </p>
+        </div>
+        {!status.notificationListenerEnabled && (
+          <button
+            type="button"
+            onClick={openNotificationListenerSettings}
+            className="min-h-[44px] px-3.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold flex items-center gap-1.5 flex-shrink-0 transition-colors"
+          >
+            <span>Enable</span>
+            <ExternalLink className="w-3 h-3" />
+          </button>
+        )}
+      </div>
+
+      {/* Response Timing Snapshot */}
+      <div className="border-t border-slate-100 pt-2.5 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+        <div className="flex items-center gap-1.5 font-medium">
+          <Activity className="w-3.5 h-3.5 text-teal-600" />
+          {timing ? (
+            <span className="font-mono">
+              Last reply: {timing.model || 'Gemini'} • {(timing.firstMs / 1000).toFixed(1)}s first / {(timing.totalMs / 1000).toFixed(1)}s total
+            </span>
+          ) : (
+            <span>Ask a question in Chat to inspect response latency.</span>
+          )}
+        </div>
       </div>
     </div>
   );

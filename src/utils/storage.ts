@@ -462,7 +462,15 @@ export function getAppSettings(): AppSettings {
 
 export function saveAppSettings(settings: Partial<AppSettings>): AppSettings {
   const current = getAppSettings();
-  const updated: AppSettings = { ...current, ...settings };
+  const nextPatch: Partial<AppSettings> = { ...settings };
+  if (
+    nextPatch.activePersonality === 'GF Mode' &&
+    current.activePersonality !== 'GF Mode' &&
+    !nextPatch.previousPersonality
+  ) {
+    nextPatch.previousPersonality = current.activePersonality;
+  }
+  const updated: AppSettings = { ...current, ...nextPatch };
   localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(updated));
   notifyZuDataChanged();
   return updated;

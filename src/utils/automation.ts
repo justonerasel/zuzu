@@ -6,19 +6,11 @@ export interface AutomationStatus {
   notificationListenerEnabled: boolean;
 }
 
-export interface AutoReplyConfig {
-  enabled: boolean;
-  message: string;
-  cooldownMinutes: number;
-  apps: string;
-}
-
 export interface NotificationItem {
   package: string;
   title: string;
   text: string;
   time: number;
-  autoReplied: boolean;
 }
 
 export interface ActionResult {
@@ -77,24 +69,6 @@ export const typeText = (text: string) => run('typeText', { text });
 export const scrollScreen = (direction: 'up' | 'down') => run('scrollScreen', { direction });
 export const tapAt = (x: number, y: number) => run('tapAt', { x, y });
 export const readScreen = () => run('readScreen');
-
-export async function getAutoReplyConfig(): Promise<AutoReplyConfig | null> {
-  if (!isAutomationAvailable()) return null;
-  try {
-    return (await ZuzuAutomation.getAutoReplyConfig()) as AutoReplyConfig;
-  } catch {
-    return null;
-  }
-}
-
-export async function setAutoReply(cfg: Partial<AutoReplyConfig>): Promise<AutoReplyConfig | null> {
-  if (!isAutomationAvailable()) return null;
-  try {
-    return (await ZuzuAutomation.setAutoReply(cfg)) as AutoReplyConfig;
-  } catch {
-    return null;
-  }
-}
 
 export async function getRecentNotifications(): Promise<NotificationItem[]> {
   if (!isAutomationAvailable()) return [];

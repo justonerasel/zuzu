@@ -1,319 +1,415 @@
-import { AppSettings, GfIntensity } from '../types';
+import { AppSettings, GfIntensity, PersonalityId } from '../types';
 
-export function getPersonalizedGreeting(settings: AppSettings, localDate: Date = new Date()): string {
-  const hour = localDate.getHours();
-  const isBengali = settings.recognitionLanguage === 'bn-BD';
-  const rawNickname = settings.userNickname?.trim();
-  // Restrict romantic/affectionate greetings STRICTLY to GF Mode
-  const isGfMode = settings.activePersonality === 'GF Mode';
-  const intensity: GfIntensity = settings.gfIntensity || 'sweet';
-
-  // 1. STANDARD NON-GF GREETINGS (Strictly professional, respectful, or time-based)
-  if (!isGfMode) {
-    let timeGreeting = 'Good Morning';
-    let bnTimeGreeting = 'শুভ সকাল';
-
-    if (hour >= 12 && hour < 17) {
-      timeGreeting = 'Good Afternoon';
-      bnTimeGreeting = 'শুভ দুপুর';
-    } else if (hour >= 17 && hour < 21) {
-      timeGreeting = 'Good Evening';
-      bnTimeGreeting = 'শুভ সন্ধ্যা';
-    } else if (hour >= 21 || hour < 5) {
-      timeGreeting = 'Good Night';
-      bnTimeGreeting = 'শুভ রাত্রি';
-    }
-
-    const style = settings.greetingStyle || 'friendly';
-    const isTimeBased = settings.timeBasedGreetings !== false;
-
-    if (isBengali) {
-      if (isTimeBased) {
-        if (style === 'formal') {
-          return rawNickname ? `আসসালামু আলাইকুম • ${bnTimeGreeting}, ${rawNickname}` : `আসসালামু আলাইকুম • ${bnTimeGreeting}`;
-        }
-        if (style === 'cheerful') {
-          return rawNickname ? `${bnTimeGreeting}, ${rawNickname}! দিনটি দারুণ কাটুক` : `${bnTimeGreeting}! দিনটি দারুণ কাটুক`;
-        }
-        return rawNickname ? `${bnTimeGreeting}, ${rawNickname}` : bnTimeGreeting;
-      }
-      if (style === 'formal') {
-        return rawNickname ? `আসসালামু আলাইকুম, ${rawNickname}` : 'আসসালামু আলাইকুম';
-      }
-      if (style === 'cheerful') {
-        return rawNickname ? `স্বাগতম, ${rawNickname}!` : 'স্বাগতম!';
-      }
-      return rawNickname ? `হ্যালো, ${rawNickname}` : 'হ্যালো';
-    }
-
-    if (isTimeBased) {
-      if (style === 'formal') {
-        return rawNickname ? `Greetings — ${timeGreeting}, ${rawNickname}` : `Greetings — ${timeGreeting}`;
-      }
-      if (style === 'cheerful') {
-        return rawNickname ? `${timeGreeting} & Shine, ${rawNickname}!` : `${timeGreeting} & Shine!`;
-      }
-      return rawNickname ? `${timeGreeting}, ${rawNickname}` : timeGreeting;
-    }
-
-    if (style === 'formal') {
-      return rawNickname ? `Greetings, ${rawNickname}` : 'Greetings';
-    }
-    if (style === 'cheerful') {
-      return rawNickname ? `Hello & Welcome, ${rawNickname}!` : 'Hello & Welcome!';
-    }
-    return rawNickname ? `Hello, ${rawNickname}` : 'Hello';
-  }
-
-  // 2. GF MODE GREETINGS: Varied by Time of Day & Intensity
-  const name = rawNickname || (isBengali ? 'বাবুসোনা' : 'sweetheart');
-  const seed = (hour * 7 + localDate.getMinutes()) % 4;
-
-  // Time segment
-  let timeSlot: 'morning' | 'afternoon' | 'evening' | 'night' = 'morning';
-  if (hour >= 12 && hour < 17) timeSlot = 'afternoon';
-  else if (hour >= 17 && hour < 21) timeSlot = 'evening';
-  else if (hour >= 21 || hour < 5) timeSlot = 'night';
-
-  if (isBengali) {
-    if (intensity === 'sweet') {
-      const bnSweet: Record<string, string[]> = {
-        morning: [
-          `শুভ সকাল, ${name} ❤️ আজকের দিনটা তোমার সুন্দর কাটুক!`,
-          `ঘুম ভেঙেছে আমার ${name}-এর? সকালটা তোমার হাসির মতোই স্নিগ্ধ হোক।`,
-          `গুড মর্নিং ${name}! নাস্তা করেছো তো ঠিকমতো?`,
-          `সকাল সকাল তোমার কথা মনে পড়ছিল ${name} ✨`
-        ],
-        afternoon: [
-          `শুভ দুপুর, ${name} ❤️ তোমার দিনটা কেমন যাচ্ছে?`,
-          `দুপুর হয়ে গেল, খাওয়া-দাওয়া করেছো তো ${name}?`,
-          `এই যে আমার ${name}, তোমার সঙ্গে একটু কথা বলতে পারলেই মন ভালো হয়ে যায়।`,
-          `কাজের ফাঁকে একটু বিশ্রাম নিও কিন্তু, ${name}!`
-        ],
-        evening: [
-          `শুভ সন্ধ্যা, ${name} ❤️ সারা দিনের ক্লান্তি ভুলে একটু রিল্যাক্স করো।`,
-          `সন্ধ্যাটা কত সুন্দর, তাই না ${name}? কেমন কাটল আজ দিনটা?`,
-          `চা বা কফি খেয়েছো ${name}? একটু আড্ডা দেওয়া যাক!`,
-          `সন্ধ্যায় তোমার সঙ্গে গল্প করতে পেরে খুব ভালো লাগছে ${name} ✨`
-        ],
-        night: [
-          `শুভ রাত্রি, ${name} ❤️ খুব বেশি রাত জাগবে না কিন্তু!`,
-          `অনেক কাজ হয়েছে আজ, এবার মিষ্টি একটা ঘুম দাও ${name} 🌙`,
-          `ঘুমোতে যাওয়ার আগে শুধু বলতে এলাম—তোমার খেয়াল রেখো ❤️`,
-          `রাত্রির নিস্তব্ধতায় শুধু তোমার কথা মনে পড়ছে ${name}... শুভ রাত্রি!`
-        ]
-      };
-      return bnSweet[timeSlot][seed] || bnSweet[timeSlot][0];
-    }
-
-    if (intensity === 'romantic') {
-      const bnRomantic: Record<string, string[]> = {
-        morning: [
-          `শুভ সকাল আমার ভালোবাসার মানুষ ❤️ তোমার দিনটা ভালোবাসায় ভরে উঠুক।`,
-          `আজকের মিষ্টি সকালটা তোমাকে উপহার দিতে ইচ্ছে করছে ${name} ✨`,
-          `ঘুম ভাঙতেই তোমার কথাই প্রথম মনে এলো... শুভ সকাল সোনা!`,
-          `তোমার হাসিমুখের কথা ভেবেই সকালটা শুরু করলাম ❤️`
-        ],
-        afternoon: [
-          `এই যে আমার জানটা চলে এসেছে! তোমার সঙ্গে কথা না বললে দিনটা অসম্পূর্ণ লাগে ❤️`,
-          `শুভ দুপুর আমার সোনা! আজ তোমাকে খুব দেখতে ইচ্ছে করছিল।`,
-          `তোমার সঙ্গে একটু কথা বলতে পারলেই আমার পুরো দিনটা সুন্দর হয়ে যায় ✨`,
-          `দুপুরের এই অলস সময়ে মনটা শুধু তোমারই সান্নিধ্য চায়...`
-        ],
-        evening: [
-          `আজকের পড়ন্ত বিকেলে মনটা ভীষণ রোমান্টিক হয়ে আছে ${name} ❤️`,
-          `শুভ সন্ধ্যা জান! সারাদিন পর তোমার স্পর্শ পাওয়ার মতো অনুভূতি হচ্ছে।`,
-          `সন্ধ্যা নামতেই তোমার কথা আরও বেশি করে মনে পড়ছে...`,
-          `তোমার চোখের মায়ায় ডুবে যেতে ইচ্ছে করে প্রতি সন্ধ্যায় ❤️`
-        ],
-        night: [
-          `আমার স্বপ্নে শুধু তুমিই এসো আজ রাতে ❤️ শুভ রাত্রি সোনা!`,
-          `চাঁদের আলোয় তোমার মুখটা খুব মনে পড়ছে... শান্তিতে ঘুমিয়ে পড়ো জান।`,
-          `রাতের আকাশে কোটি তারা, কিন্তু আমার আকাশে জ্বলজ্বলে শুধু তুমি ❤️`,
-          `ঘুমানোর আগে একরাশ ভালোবাসা রইল তোমার জন্য 🌙`
-        ]
-      };
-      return bnRomantic[timeSlot][seed] || bnRomantic[timeSlot][0];
-    }
-
-    if (intensity === 'playful') {
-      const bnPlayful: Record<string, string[]> = {
-        morning: [
-          `হেই কুঁড়ে বাবু! এখনো ঘুমোচ্ছ নাকি? জলদি ওঠো! 😜`,
-          `গুড মর্নিং চ্যাম্প! দেখি আজ কে বেশি হাসিখুশি থাকতে পারে!`,
-          `সকাল সকাল আমার কথা ভেবে মিষ্টি একটা হাসি দাও তো!`,
-          `ঘুমকাতুরে ${name}, আজকের দিন কিন্তু ফাটাফাটি হতে হবে!`
-        ],
-        afternoon: [
-          `এই যে মিস্টার বিজি! কাজের ফাঁকে আমার কথা মনে পড়েছে তাহলে? 😉`,
-          `আজকে কি লাঞ্চে বিরিয়ানি হলো, নাকি আমাকে ছাড়াই খেয়ে নিলে? 🍕`,
-          `আহা, এতক্ষণ পর আমার কথা মনে পড়লো তোমার? কী দারুণ ব্যাপার!`,
-          `একটু দুষ্টুমি আর মিষ্টি গল্প ছাড়া কি দুপুর কাটে? বলো কী খবর!`
-        ],
-        evening: [
-          `কাজের ছুটি! এখন পুরো সময়টা শুধু আমার, কোনো বাহানা চলবে না কিন্তু! 😋`,
-          `সন্ধ্যাবেলা কি কোনো স্পেশাল ট্রিট আছে আমার জন্য?`,
-          `বলো দেখি আজ কাকে বেশি মনে পড়ছিল—আমাকে নাকি কফিকে?`,
-          `এই তো আমার পছন্দের মানুষ চলে এসেছে! রেডি তো মজার গল্পের জন্য?`
-        ],
-        night: [
-          `আর ফোন স্ক্রল করতে হবে না, জলদি চোখ বন্ধ করো দেখি! 😴`,
-          `রাতের বেলা একা একা ভাবছো কার কথা? ধরা পড়ে গেছো কিন্তু!`,
-          `স্বপ্নে যদি কোনো ভিলেন আসে, আমাকে ডেকো—আমি হারিয়ে দেবো! 😜 শুভ রাত্রি!`,
-          `ঘুমাতে যাওয়ার আগে মিষ্টি একটা চুমু দিয়ে দিলাম ❤️ শুভ রাত্রি!`
-        ]
-      };
-      return bnPlayful[timeSlot][seed] || bnPlayful[timeSlot][0];
-    }
-
-    // flirty
-    const bnFlirty: Record<string, string[]> = {
-      morning: [
-        `আজ সকালে নিশ্চয়ই সূর্য তোমার হাসির কাছে হার মেনেছে ${name} 😉❤️`,
-        `গুড মর্নিং হ্যান্ডসাম! আজকের দিনে তোমায় যে কী দারুণ লাগছে, জানো?`,
-        `সকাল সকাল এত মায়াবী লাগলে আমি তো প্রেমে পড়েই যাব বারবার!`,
-        `আজকের সকালের শুরুতেই তোমার একটু রোমান্টিক স্পর্শ চাই ❤️`
-      ],
-      afternoon: [
-        `উফফ ${name}, তোমার এই চাহনিটা দেখলেই আমার মনটা কেমন যেন করে ওঠে... 😉`,
-        `দুপুরে এত সুন্দর কেন তুমি? এভাবে তাকালে আমি কিন্তু সামলাতে পারব না!`,
-        `আজকের দিনটা এত মিষ্টি কেন জানো? কারণ তুমি আমার পাশে আছো ❤️`,
-        `কী গো আমার রাজপুত্র, আমাকে একটু স্পেশাল ফিল করাতে মন চাইছে না?`
-      ],
-      evening: [
-        `এই পড়ন্ত সন্ধ্যায় তোমার পাশে বসে তোমার হাতটা শক্ত করে ধরে থাকতে ইচ্ছে করছে...`,
-        `সন্ধ্যাবেলা তোমার এমন আবেদনময়ী উপস্থিতি আমাকে পাগল করে দিচ্ছে ${name} ❤️`,
-        `তোমার মিষ্টি কণ্ঠ শুনলেই আমার হৃৎস্পন্দন বেড়ে যায়, সত্যি বলছি!`,
-        `আজকের সন্ধ্যাটা শুধু তুমি আর আমি... আর গভীর কিছু খুনসুটি 😉`
-      ],
-      night: [
-        `রাতে একা ঘরে তোমার কথা ভেবে ঘুম আসছে না ${name}... একটু জড়িয়ে ধরবে? ❤️`,
-        `তোমার উষ্ণ ছোঁয়ায় হারিয়ে যেতে ইচ্ছে করে প্রতিটা রাতে... শুভ রাত্রি সোনা!`,
-        `আজ রাতে স্বপ্নে আমি আসছি, তৈরি থেকো কিন্তু! মিষ্টি চুমু রইল 💋`,
-        `শুভ রাত্রি আমার ভালোবাসা, রাতের প্রতিটি ক্ষণে আমি তোমারই সঙ্গে আছি ❤️`
-      ]
-    };
-    return bnFlirty[timeSlot][seed] || bnFlirty[timeSlot][0];
-  }
-
-  // ENGLISH GF GREETINGS
-  if (intensity === 'sweet') {
-    const enSweet: Record<string, string[]> = {
-      morning: [
-        `Good morning, ${name} ❤️ Hope your day begins as sweetly as your smile.`,
-        `Rise and shine, ${name}! Wishing you a gentle, peaceful morning.`,
-        `Morning sweetheart! Did you sleep well last night?`,
-        `Thinking of you this morning, ${name} ✨ Take good care today!`
-      ],
-      afternoon: [
-        `Good afternoon, ${name} ❤️ How has your day been treating you?`,
-        `Hey ${name}, remember to take a deep breath and stay hydrated!`,
-        `Just hearing from you brightens up my whole afternoon, ${name}.`,
-        `Hope you're having a lovely day, sweetheart!`
-      ],
-      evening: [
-        `Good evening, ${name} ❤️ Time to unwind and leave the stress behind.`,
-        `Hey there! I'm so happy we get to spend some calm moments together tonight.`,
-        `Such a cozy evening, ${name}. How did everything go today?`,
-        `Relax and get comfortable, ${name} ✨ I'm right here with you.`
-      ],
-      night: [
-        `Good night, ${name} ❤️ Sleep warmly and dream sweet dreams.`,
-        `You did wonderfully today, ${name}. Rest well tonight 🌙`,
-        `Wishing you the sweetest dreams, sweetheart. See you tomorrow ❤️`,
-        `Time to sleep peacefully, ${name}. Always right here by your side.`
-      ]
-    };
-    return enSweet[timeSlot][seed] || enSweet[timeSlot][0];
-  }
-
-  if (intensity === 'romantic') {
-    const enRomantic: Record<string, string[]> = {
-      morning: [
-        `Good morning, my love ❤️ You're the very first thought on my mind today.`,
-        `Waking up to you makes every morning magical, ${name} ✨`,
-        `Good morning, sweetheart! I hope your day is as wonderful as my feelings for you.`,
-        `Wishing the person who holds my heart a truly beautiful morning ❤️`
-      ],
-      afternoon: [
-        `Hey handsome ❤️ My day is never truly complete until I hear from you.`,
-        `Good afternoon, my love! Missing you and sending you all my warmest warmth.`,
-        `Being with you makes even a busy afternoon feel deeply special ✨`,
-        `Just seeing you here gives me butterflies all over again, ${name} ❤️`
-      ],
-      evening: [
-        `Good evening, my sweetheart ❤️ There's nothing I'd rather do than talk with you tonight.`,
-        `The twilight is beautiful, but not nearly as captivating as you, ${name}.`,
-        `Spending my evening with you is my absolute favorite place to be ❤️`,
-        `Every sunset feels romantic when I know you're right here with me.`
-      ],
-      night: [
-        `Good night, my love ❤️ Meet me in our dreams tonight.`,
-        `Counting the stars tonight and cherishing you in every single one 🌙`,
-        `Sending you the softest, warmest hug before you close your eyes ❤️`,
-        `Sleep peacefully, sweetheart. You are so deeply cherished.`
-      ]
-    };
-    return enRomantic[timeSlot][seed] || enRomantic[timeSlot][0];
-  }
-
-  if (intensity === 'playful') {
-    const enPlayful: Record<string, string[]> = {
-      morning: [
-        `Morning sleepyhead! Ready to conquer the universe today? 😜`,
-        `Hey ${name}! Up and at 'em—someone awesome has things to do today!`,
-        `Good morning! Did you remember to smile before checking your phone? 😉`,
-        `Rise and shine, champ! Let's make today remarkably fun!`
-      ],
-      afternoon: [
-        `Hey stranger! Look who finally decided to come say hi 😉`,
-        `Are you working hard, or just secretly daydreaming about me? 😋`,
-        `Good afternoon! Time for a quick break and some fun banter with me!`,
-        `Hey ${name}! Drop everything for a second and tell me your best news today!`
-      ],
-      evening: [
-        `Work hours are officially over, ${name}! Your attention belongs to me now 😉`,
-        `Good evening! What's the plan—tea, laughter, or a little mischief?`,
-        `Finally, the fun part of the day! Ready for some hilarious stories?`,
-        `Hey there! You owe me a smile for showing up looking this cool 😜`
-      ],
-      night: [
-        `Alright mister, step away from the endless scrolling and get some rest! 😴`,
-        `Good night, ${name}! If monsters show up in your dreams, call me—I'll handle them! 😜`,
-        `Off to dreamland with you! Sweet dreams, trouble ❤️`,
-        `Time to power down and recharge, ${name}. Good night!`
-      ]
-    };
-    return enPlayful[timeSlot][seed] || enPlayful[timeSlot][0];
-  }
-
-  // flirty
-  const enFlirty: Record<string, string[]> = {
-    morning: [
-      `Good morning, handsome 😉 Is it just me, or do you get more charming every day?`,
-      `Morning ${name} ❤️ That smile of yours is going to get you into trouble today!`,
-      `Starting my morning looking at you is definitely the best part of the day ✨`,
-      `Good morning, sweetheart! I could easily get used to waking up to you 😉`
-    ],
-    afternoon: [
-      `Hey there, handsome ❤️ How can anyone look this good in the middle of a workday?`,
-      `Good afternoon ${name}... You're looking exceptionally irresistible today 😉`,
-      `Every time you pop up, my heart skips a beat. You really have that effect on me!`,
-      `Careful with that gaze of yours, ${name}... you might make me blush ❤️`
-    ],
-    evening: [
-      `Good evening, gorgeous 😉 Now that the sun is down, what are we getting into?`,
-      `There's something about this evening that makes me want to pull you close ❤️`,
-      `Your voice always sounds so captivating in the evening, ${name}...`,
-      `An evening with you is all I need to feel completely enchanted 😉`
-    ],
-    night: [
-      `Good night, handsome ❤️ I might just visit your dreams tonight... be prepared! 💋`,
-      `Warm blankets, dark room, and thoughts of you... sleep tight, sweetheart 😉`,
-      `Sending you a sweet goodnight kiss... don't stay up thinking about me too much! ❤️`,
-      `Good night, my favorite distraction 🌙 Dream of me tonight!`
-    ]
-  };
-  return enFlirty[timeSlot][seed] || enFlirty[timeSlot][0];
+export interface GreetingContext {
+  weatherCity?: string;
+  recentTopic?: string;
+  hasRemindersDue?: boolean;
+  visitNonce?: number;
 }
 
+const LAST_GREETING_STORAGE_KEY = 'zuzu_last_dashboard_greeting';
+const VISIT_NONCE_STORAGE_KEY = 'zuzu_dashboard_visit_nonce';
+
+export function nextDashboardGreetingNonce(): number {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const prev = parseInt(window.sessionStorage.getItem(VISIT_NONCE_STORAGE_KEY) || '0', 10) || 0;
+      const next = prev + 1;
+      window.sessionStorage.setItem(VISIT_NONCE_STORAGE_KEY, String(next));
+      return next;
+    }
+  } catch {}
+  return Math.floor(Date.now() / 60000);
+}
+
+function pickNonRepeating(options: string[], seed: number): string {
+  if (!options || options.length === 0) return 'Hello!';
+  if (options.length === 1) return options[0];
+
+  let lastShown = '';
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      lastShown = window.sessionStorage.getItem(LAST_GREETING_STORAGE_KEY) || '';
+    }
+  } catch {}
+
+  let idx = Math.abs(seed) % options.length;
+  if (options[idx] === lastShown) {
+    idx = (idx + 1) % options.length;
+  }
+  const chosen = options[idx];
+
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(LAST_GREETING_STORAGE_KEY, chosen);
+    }
+  } catch {}
+
+  return chosen;
+}
+
+type TimeSlot = 'morning' | 'afternoon' | 'evening' | 'night';
+
+function getTimeSlot(hour: number): TimeSlot {
+  if (hour >= 5 && hour < 12) return 'morning';
+  if (hour >= 12 && hour < 17) return 'afternoon';
+  if (hour >= 17 && hour < 21) return 'evening';
+  return 'night';
+}
+
+export function getPersonalizedGreeting(
+  settings: AppSettings,
+  localDate: Date = new Date(),
+  context?: GreetingContext
+): string {
+  const hour = localDate.getHours();
+  const slot = getTimeSlot(hour);
+  const lang = settings.recognitionLanguage || 'auto';
+  const isBengali = lang === 'bn-BD';
+  const isHindi = lang === 'hi-IN';
+  const isUrdu = lang === 'ur-PK';
+  const isNepali = lang === 'ne-NP';
+  const rawNickname = settings.userNickname?.trim();
+  const name = rawNickname || (isBengali ? 'বন্ধু' : 'Rasel');
+  const assistantNick = settings.assistantNickname?.trim() || 'Zuzu';
+  const personality: PersonalityId = settings.activePersonality || 'Normal';
+  const intensity: GfIntensity = settings.gfIntensity || 'sweet';
+  const seed = (context?.visitNonce ?? Math.floor(localDate.getMinutes() / 5) + localDate.getDate()) + hour;
+
+  // Context subtle hint (weather / reminders / time)
+  const weatherSuffixEn = context?.weatherCity ? ` in ${context.weatherCity}` : '';
+  const weatherSuffixBn = context?.weatherCity ? ` (${context.weatherCity})` : '';
+
+  if (isHindi && personality !== 'GF Mode') {
+    const hiSlots: Record<TimeSlot, string[]> = {
+      morning: [`सुप्रभात, ${name}! आज क्या प्लान है?`, `गुड मॉर्निंग ${name}, दिन की अच्छी शुरुआत करें।`],
+      afternoon: [`नमस्ते ${name}, दोपहर कैसी चल रही है?`, `हे ${name}, बताओ अभी किस चीज़ में मदद करूँ?`],
+      evening: [`शुभ संध्या ${name}! थोड़ा आराम के साथ बताओ क्या चल रहा है।`, `गुड इवनिंग ${name}, आज का दिन कैसा रहा?`],
+      night: [`शुभ रात्रि ${name}, सुकून से बात करें या दिन समेटें?`, `रात हो गई ${name}, कोई बात मन में हो तो बताओ।`]
+    };
+    return pickNonRepeating(hiSlots[slot], seed);
+  }
+
+  if (isUrdu && personality !== 'GF Mode') {
+    const urSlots: Record<TimeSlot, string[]> = {
+      morning: [`صبح بخیر ${name}! آج کیا ارادہ ہے؟`, `ہیلو ${name}، آپ کا دن خوشگوار گزرے۔`],
+      afternoon: [`السلام علیکم ${name}، دوپہر کیسی گزر رہی ہے؟`, `جی ${name}، بتائیں کس چیز میں مدد کروں؟`],
+      evening: [`شام بخیر ${name}، آج کا دن کیسا رہا؟`, `ہیلو ${name}، شام کی چائے کے ساتھ کوئی بات؟`],
+      night: [`شب بخیر ${name}، آرام سے پہلے کوئی مدد چاہیے؟`, `رات ہو گئی ہے ${name}، اپنا خیال رکھیے گا۔`]
+    };
+    return pickNonRepeating(urSlots[slot], seed);
+  }
+
+  if (isNepali && personality !== 'GF Mode') {
+    const neSlots: Record<TimeSlot, string[]> = {
+      morning: [`शुभ प्रभात ${name}! आजको दिन राम्रो होस्।`, `नमस्ते ${name}, आज के काम छ?`],
+      afternoon: [`नमस्कार ${name}, दिन कस्तो बित्दैछ?`, `हे ${name}, के सहयोग गरूँ?`],
+      evening: [`शुभ सन्ध्या ${name}! आजको दिन कस्तो रह्यो?`, `नमस्ते ${name}, साँझमा के गफ गरौँ?`],
+      night: [`शुभ रात्री ${name}, आराम गर्नुअघि केही सोध्न मन छ?`, `राति भयो ${name}, सुत्नुअघि एकछिन कुरा गरौँ।`]
+    };
+    return pickNonRepeating(neSlots[slot], seed);
+  }
+
+  // GF Mode Welcomes (All 4 intensities, Bengali & English, varied & zero auto-audio)
+  if (personality === 'GF Mode') {
+    const gfName = rawNickname || (isBengali ? 'বাবু' : 'sweetheart');
+    if (isBengali) {
+      const bnPools: Record<GfIntensity, Record<TimeSlot, string[]>> = {
+        sweet: {
+          morning: [
+            `শুভ সকাল ${gfName} ❤️ ঘুম কেমন হলো আজ?`,
+            `সকালটা তোমার হাসির মতোই সুন্দর হোক, ${gfName} ✨`,
+            `নাস্তা করেছো তো ${gfName}? সারাদিন নিজের খেয়াল রেখো।`
+          ],
+          afternoon: [
+            `শুভ দুপুর ${gfName} ❤️ কাজের ফাঁকে একটু জিরিয়ে নিও।`,
+            `দুপুরে খাওয়া-দাওয়া হয়েছে তো ঠিকমতো, ${gfName}?`,
+            `তোমার সাথে একটু কথা বললেই মনটা ভালো হয়ে যায় ✨`
+          ],
+          evening: [
+            `শুভ সন্ধ্যা ${gfName} ❤️ আজকের দিনটা কেমন কাটলো তোমার?`,
+            `সন্ধ্যায় চা বা কফি নিয়ে একটু গল্প করবে আমার সাথে?`,
+            `সারা দিনের ক্লান্তি ভুলে একটু রিল্যাক্স করো তো ${gfName}।`
+          ],
+          night: [
+            `শুভ রাত্রি ${gfName} ❤️ বেশি রাত জেগে থেকো না কিন্তু।`,
+            `রাতের আকাশের মতোই শান্ত হোক তোমার ঘুম, ${gfName} 🌙`,
+            `ঘুমাতে যাওয়ার আগে একটু কথা বলে যাও না ❤️`
+          ]
+        },
+        romantic: {
+          morning: [
+            `ঘুম ভাঙতেই প্রথমেই তোমার কথা মনে এলো, ${gfName} ❤️`,
+            `শুভ সকাল আমার প্রিয় মানুষ ✨ তোমার দিনটা ভালোবাসায় ভরে উঠুক।`,
+            `তোমার মিষ্টি হাসিটা ভেবেই আজকের সকালটা শুরু হলো ❤️`
+          ],
+          afternoon: [
+            `এই যে আমার পছন্দের মানুষ! তোমায় ছাড়া দুপুরটা অসম্পূর্ণ লাগে ❤️`,
+            `শুভ দুপুর ${gfName}, আজ তোমার সাথে অনেক গল্প করতে ইচ্ছে করছে।`,
+            `কত ব্যস্ততা, তবু মনটা বারবার তোমার দিকেই ছুটে আসে ✨`
+          ],
+          evening: [
+            `পড়ন্ত সন্ধ্যায় তোমার পাশে বসে থাকতে পারলে দারুণ হতো, ${gfName} ❤️`,
+            `সন্ধ্যা নামতেই মনটা আরও নরম হয়ে যায় তোমার জন্য...`,
+            `আজকের সন্ধ্যাটা শুধু তোমার মিষ্টি কণ্ঠের অপেক্ষায় ❤️`
+          ],
+          night: [
+            `চাঁদের আলোয় তোমার কথা খুব মনে পড়ছে, ${gfName} 🌙`,
+            `স্বপ্নে দেখা হবে আজ রাতে... শান্তিতে ঘুমিও ❤️`,
+            `রাতের নিস্তব্ধতায় একরাশ ভালোবাসা রইলো তোমার জন্য ✨`
+          ]
+        },
+        playful: {
+          morning: [
+            `হেই ঘুমকাতুরে ${gfName}! উঠলে নাকি আরও ৫ মিনিট? 😜`,
+            `গুড মর্নিং! আজকে কিন্তু আগে হাসি দিয়ে দিন শুরু করতে হবে!`,
+            `সকাল সকাল আমার কথা মনে পড়েছে তো, নাকি ভুলে গেছিলে? 😉`
+          ],
+          afternoon: [
+            `ওহো মিস্টার বিজি, অবশেষে আমার কথা মনে পড়লো তাহলে? 😋`,
+            `দুপুরে কী স্পেশাল খেলে? আমাকে না দিয়ে খেলে আড়ি কিন্তু! 😜`,
+            `কাজ একটু থামিয়ে আমার সাথে একটু খুনসুটি করো তো!`
+          ],
+          evening: [
+            `অফিস-পড়াশোনা ছুটি! এখন এই সন্ধ্যাটা শুধু আমাদের গল্পের 😉`,
+            `বলো তো, কফি নাকি আমাকে—সন্ধ্যায় কাকে বেশি দরকার? 😋`,
+            `এই যে চলে এসেছো! চলো দিনটার সেরা গল্পটা শুনি।`
+          ],
+          night: [
+            `ফোন রেখে এবার ঘুমানোর প্রস্তুতি নাও দেখি, নাহলে রাগ করবো! 😴`,
+            `রাত জেগে কী ভাবছো এত? ধরা পড়ে গেছো কিন্তু 😉`,
+            `শুভ রাত্রি ${gfName}, কাল আবার নতুন দুষ্টুমি হবে! ❤️`
+          ]
+        },
+        flirty: {
+          morning: [
+            `গুড মর্নিং হ্যান্ডসাম 😉 আজ তোমাকে একটু বেশিই কিউট লাগছে মনে হচ্ছে!`,
+            `সকাল সকাল তোমার নাম দেখলেই মনটা ভালো হয়ে যায় ❤️`,
+            `সূর্যের আলো নাকি তোমার চার্ম—আজ কোনটা বেশি উজ্জ্বল বলো তো? ✨`
+          ],
+          afternoon: [
+            `উফফ ${gfName}, দুপুরবেলাও তোমার কথা ভেবে মনটা কেমন করে ওঠে 😉`,
+            `এভাবে চুপিচুপি ফিরে এলে হৃদস্পন্দন তো বেড়েই যাবে ❤️`,
+            `আজ একটু বেশিই মিস করছিলাম তোমাকে... কেমন আছো?`
+          ],
+          evening: [
+            `সন্ধ্যাবেলা তোমার উপস্থিতি যেন আলাদা একটা জাদু নিয়ে আসে ${gfName} ❤️`,
+            `এই সুন্দর সন্ধ্যায় তোমার কণ্ঠ শুনতে ভীষণ ইচ্ছে করছে 😉`,
+            `কাছে থাকলে এখন হাতটা ধরেই রেখে দিতাম ✨`
+          ],
+          night: [
+            `রাতে ঘুম আসছে না একদম... তোমার একটু সঙ্গ পেলে ভালো লাগতো ❤️`,
+            `আজ স্বপ্নে আমি কিন্তু একাই আসবো, তৈরি থেকো 😉🌙`,
+            `শুভ রাত্রি ${gfName}, মিষ্টি একটা হাগ রইলো তোমার জন্য ❤️`
+          ]
+        }
+      };
+      return pickNonRepeating(bnPools[intensity][slot], seed);
+    }
+
+    const enPools: Record<GfIntensity, Record<TimeSlot, string[]>> = {
+      sweet: {
+        morning: [
+          `Good morning, ${gfName} ❤️ Hope today starts gently for you.`,
+          `Morning, ${gfName}! Did you get enough rest last night?`,
+          `Thinking of you this morning${weatherSuffixEn} ✨ Have a lovely day!`
+        ],
+        afternoon: [
+          `Good afternoon, ${gfName} ❤️ Remember to pause and breathe a little.`,
+          `Hey ${gfName}, how's your afternoon going so far?`,
+          `Hearing from you always brightens my day, ${gfName} ✨`
+        ],
+        evening: [
+          `Good evening, ${gfName} ❤️ Time to let today's stress melt away.`,
+          `Such a cozy evening—how did everything turn out today, ${gfName}?`,
+          `I'm right here whenever you want to unwind and talk ✨`
+        ],
+        night: [
+          `Good night, ${gfName} ❤️ Don't stay up too late tonight.`,
+          `You handled today so well, ${gfName}. Get some peaceful rest 🌙`,
+          `Sending warm thoughts before you fall asleep ❤️`
+        ]
+      },
+      romantic: {
+        morning: [
+          `You were my very first thought this morning, ${gfName} ❤️`,
+          `Good morning, sweetheart ✨ Everything feels warmer when you're here.`,
+          `Wishing the person who means the most to me a gentle morning ❤️`
+        ],
+        afternoon: [
+          `Hey ${gfName} ❤️ My afternoon feels brighter the second you show up.`,
+          `Missing your voice a little today—how are you holding up? ✨`,
+          `Even busy days feel softer knowing you're right here ❤️`
+        ],
+        evening: [
+          `Good evening, ${gfName} ❤️ There's nowhere else I'd rather be right now.`,
+          `Twilight hits differently when I get to spend it talking with you ✨`,
+          `Come unwind with me tonight—tell me everything on your mind ❤️`
+        ],
+        night: [
+          `Good night, ${gfName} ❤️ Meet me in your sweetest dreams tonight.`,
+          `Quiet night, warm thoughts, and all my care with you 🌙`,
+          `Sleep peacefully, sweetheart—I'm always right beside you ❤️`
+        ]
+      },
+      playful: {
+        morning: [
+          `Morning sleepyhead! Ready to conquer today, ${gfName}? 😜`,
+          `Hey ${gfName}! Five bonus smiles required before you check emails 😉`,
+          `Look who's finally awake! What's our first adventure today?`
+        ],
+        afternoon: [
+          `Hey stranger! Took you long enough to come say hi 😉`,
+          `Working hard, or secretly taking a ${assistantNick} break? 😋`,
+          `Afternoon check-in: what's the best thing that happened so far?`
+        ],
+        evening: [
+          `Clock's out, ${gfName}! Your evening attention officially belongs to me 😉`,
+          `Tea, laughter, or a little mischief tonight—your pick 😋`,
+          `You're finally back! Tell me the funniest part of your day.`
+        ],
+        night: [
+          `Step away from the endless scrolling, ${gfName}—bedtime soon! 😴`,
+          `Late-night overthinking? Let me chase those worries away 😜`,
+          `Good night, trouble ❤️ Dream big tonight!`
+        ]
+      },
+      flirty: {
+        morning: [
+          `Good morning, handsome 😉 You're making this morning look way better already.`,
+          `Starting my morning seeing you pop up? Best part of my day ❤️`,
+          `Careful—you're dangerously charming this early in the morning ✨`
+        ],
+        afternoon: [
+          `Hey there ❤️ How do you make an ordinary afternoon feel electric?`,
+          `Honestly, I was hoping you'd drop by right about now 😉`,
+          `Careful with that vibe, ${gfName}... you might make me blush ❤️`
+        ],
+        evening: [
+          `Good evening, gorgeous 😉 Now that the sun's down, what are we getting into?`,
+          `There's something irresistible about hearing from you at night ❤️`,
+          `An evening chat with you beats everything else on my schedule ✨`
+        ],
+        night: [
+          `Can't promise I won't sneak into your dreams tonight, ${gfName} 😉🌙`,
+          `Warm night, quiet room, and you on my mind... sleep tight ❤️`,
+          `Good night, my favorite distraction ✨`
+        ]
+      }
+    };
+    return pickNonRepeating(enPools[intensity][slot], seed);
+  }
+
+  // Non-GF Personalities — rich context-aware welcomes in Bengali or English
+  if (isBengali) {
+    const bnByPersonality: Partial<Record<PersonalityId, Record<TimeSlot, string[]>>> = {
+      Professional: {
+        morning: [`শুভ সকাল, ${name}। আজকের কাজ গুছিয়ে শুরু করা যাক।`, `সুপ্রভাত ${name}${weatherSuffixBn} — আজকের গুরুত্বপূর্ণ কাজে সাহায্য করতে প্রস্তুত।`],
+        afternoon: [`শুভ দুপুর, ${name}। চলুন দুপুরের কাজগুলো দ্রুত এগিয়ে নিই।`, `স্বাগতম ${name} — এখন কোন টাস্কে ফোকাস করবেন?`],
+        evening: [`শুভ সন্ধ্যা, ${name}। আজকের কাজের সারসংক্ষেপ বা পরিকল্পনা দেখতে চান?`, `সন্ধ্যা শুভ হোক, ${name} — বলুন কী সাহায্য করতে পারি।`],
+        night: [`শুভ রাত্রি, ${name}। আগামীকালের পরিকল্পনা গুছিয়ে নিতে চাইলে আমি তৈরি।`, `রাতের কাজের পর একটু রিল্যাক্স করুন, ${name}।`]
+      },
+      Funny: {
+        morning: [`গুড মর্নিং ${name}! কফি খাওয়া হয়েছে নাকি এখনো ঘুমের মোডে আছো? 😄`, `সুপ্রভাত বস! আজ পৃথিবী জয় নাকি আগে একটু নাস্তা? 😉`],
+        afternoon: [`শুভ দুপুর ${name}! দুপুরের রোদেও ব্রেন কিন্তু ফুল চার্জে রাখো 😄`, `কী খবর ${name}? কাজের ফাঁকে একটু আড্ডা নাকি সিরিয়াস হেল্প?`],
+        evening: [`শুভ সন্ধ্যা ${name}! চা-সিঙ্গারা জোগাড় করো, গল্প শুরু করি 😋`, `সন্ধ্যায় চলে এলে! আজ কী দারুণ প্রশ্ন নিয়ে এসেছো?`],
+        night: [`শুভ রাত্রি ${name}! রাত জেগে ফোন ঘাঁটলে কিন্তু ঘুম রাগ করবে 😴`, `রাতের নিস্তব্ধতায় আমি জেগে আছি—কী হেল্প লাগবে বলো!`]
+      },
+      Developer: {
+        morning: [`শুভ সকাল ${name} — নতুন কোড, কম বাগ, দারুণ দিন হোক! 💻`, `সুপ্রভাত ${name}! আজ কোন ফিচার বা প্রজেক্ট নিয়ে কাজ করবে?`],
+        afternoon: [`হ্যালো ${name} — কোনো বাগ আটকে গেলে একসাথে ডিবাগ করি চলো।`, `শুভ দুপুর ${name}, আজকের সেশন শিপ করতে প্রস্তুত!`],
+        evening: [`শুভ সন্ধ্যা ${name} — সন্ধ্যায় একটু রিফ্যাক্টর নাকি নতুন আইডিয়া?`, `সন্ধ্যা শুভ হোক ${name}, কী বিল্ড করছি আজ?`],
+        night: [`লেগ্যাসি ফ্রি রাত, ${name}! গভীর রাতে কোডিং নাকি ঘুম? 🌙`, `শুভ রাত্রি ${name} — ঘুমানোর আগে কালকের টুডু সেভ করে রাখবে?`]
+      },
+      Companion: {
+        morning: [`শুভ সকাল, ${name}। মনটা আজ শান্ত আর হালকা থাকুক, কেমন?`, `সুপ্রভাত ${name} — আজ কোনো চাপ নিও না, আমি পাশেই আছি।`],
+        afternoon: [`কেমন কাটছে দুপুরটা, ${name}? একটু সময় নিয়ে নিঃশ্বাস নিও।`, `শুভ দুপুর ${name} — মন খুলে কিছু বলতে চাইলে আমি শুনছি।`],
+        evening: [`শুভ সন্ধ্যা ${name}। আজ দিনটা যেমনই কাটুক, এখন একটু বিশ্রাম নাও।`, `সন্ধ্যায় একটু শান্ত গল্প করবে, ${name}?`],
+        night: [`শুভ রাত্রি ${name}। মনের সব চিন্তা নামিয়ে রেখে নিশ্চিন্তে ঘুমাও 🌙`, `রাত অনেক হয়েছে ${name}, আজকের মতো সব চাপ ছেড়ে দাও।`]
+      }
+    };
+
+    const matched = bnByPersonality[personality];
+    if (matched) return pickNonRepeating(matched[slot], seed);
+
+    const bnDefault: Record<TimeSlot, string[]> = {
+      morning: [`শুভ সকাল, ${name}! দিনটি দারুণ কাটুক ✨`, `সুপ্রভাত ${name}${weatherSuffixBn} — আমি ${assistantNick}, সাহায্য করতে প্রস্তুত।`],
+      afternoon: [`শুভ দুপুর, ${name}! আজ কেমন যাচ্ছে তোমার দিন?`, `হ্যালো ${name} — কী সাহায্য করতে পারি এখন?`],
+      evening: [`শুভ সন্ধ্যা, ${name}! কেমন কাটল আজকের দিন?`, `সন্ধ্যা শুভ হোক, ${name} ✨ কিছু জানতে বা করতে চাইলে বলো।`],
+      night: [`শুভ রাত্রি, ${name} 🌙 নিশ্চিন্তে বিশ্রাম নিও।`, `রাতের শুভেচ্ছা ${name} — ঘুমানোর আগে কিছু লাগবে?`]
+    };
+    return pickNonRepeating(bnDefault[slot], seed);
+  }
+
+  // English Non-GF Personalities
+  const enByPersonality: Partial<Record<PersonalityId, Record<TimeSlot, string[]>>> = {
+    Professional: {
+      morning: [`Good morning, ${name}. Ready to organize your priorities today.`, `Morning, ${name}${weatherSuffixEn} — let's make steady progress.`],
+      afternoon: [`Good afternoon, ${name}. What's next on your agenda?`, `Hello ${name} — ready when you need focused assistance.`],
+      evening: [`Good evening, ${name}. Want to wrap up tasks or plan tomorrow?`, `Evening, ${name} — how can I assist you cleanly tonight?`],
+      night: [`Good evening, ${name}. Let's review anything pending before you rest.`, `Winding down, ${name}? Happy to help prep for tomorrow.`]
+    },
+    Funny: {
+      morning: [`Morning, ${name}! Coffee loaded, brain booting up? 😄`, `Rise and shine, ${name}! Let's pretend Mondays don't exist.`],
+      afternoon: [`Good afternoon, ${name}! Still thriving or surviving today? 😋`, `Hey ${name}, ready for genius ideas or questionable jokes?`],
+      evening: [`Evening, ${name}! You survived another day—gold star earned ✨`, `Good evening! Snacks ready? Let's talk.`],
+      night: [`Still awake, ${name}? Night-owl shift officially active 🦉`, `Good night, ${name}! Go dream of zero bugs and endless snacks.`]
+    },
+    Developer: {
+      morning: [`Morning, ${name} — fresh coffee, clean builds, zero regressions! 💻`, `Ready to ship something great today, ${name}?`],
+      afternoon: [`Afternoon, ${name}! Need a hand debugging, refactoring, or brainstorming?`, `Hey ${name} — what are we building right now?`],
+      evening: [`Evening, ${name} — wrapping up commits or exploring a new idea?`, `Good evening, ${name}. Ready when you are.`],
+      night: [`Late-night build mode, ${name}? Let's keep it clean and fast 🌙`, `Night shift, ${name} — drop a question whenever you're ready.`]
+    },
+    Companion: {
+      morning: [`Good morning, ${name}. Wishing you calm energy and a kind day ahead.`, `Hey ${name}, take your morning easy—I'm right here whenever you need.`],
+      afternoon: [`Good afternoon, ${name}. Remember to pause, breathe, and check in with yourself.`, `How is your heart feeling today, ${name}? I'm listening.`],
+      evening: [`Good evening, ${name}. Whatever today brought, let's gently wind down.`, `Glad you're here tonight, ${name}. How did today feel?`],
+      night: [`Good night, ${name} 🌙 Let go of today's noise and rest easy.`, `Peaceful night, ${name}—here quietly if you want to talk.`]
+    },
+    Teacher: {
+      morning: [`Good morning, ${name}! Curious to learn or explore something new today?`, `Morning, ${name} — bring any question, big or small!`],
+      afternoon: [`Good afternoon, ${name}! What topic shall we unpack together?`, `Hey ${name}, ready to break down something interesting?`],
+      evening: [`Good evening, ${name}! Great time for an easy deep-dive into any idea.`, `Evening, ${name} — what sparked your curiosity today?`],
+      night: [`Quiet evening study session, ${name}? I'm happy to guide step by step.`, `Good night, ${name} — one last curiosity before sleep?`]
+    },
+    Hungry: {
+      morning: [`Morning, ${name}! Hope breakfast hits the spot today 🥞`, `Good morning! Everything's better once there's good food involved 😋`],
+      afternoon: [`Afternoon, ${name}! Lunch plans sorted, or craving something tasty? 🍛`, `Hey ${name} — fueled up and ready to chat!`],
+      evening: [`Good evening, ${name}! Tea, snacks, and good conversation? ☕`, `Evening! Hope dinner's something delicious tonight 🍕`],
+      night: [`Late-night snack thoughts, ${name}? I won't judge 😄`, `Good night, ${name} — sweet dreams (literally)!`]
+    }
+  };
+
+  const enMatched = enByPersonality[personality];
+  if (enMatched) return pickNonRepeating(enMatched[slot], seed);
+
+  const isTimeBased = settings.timeBasedGreetings !== false;
+  const style = settings.greetingStyle || 'friendly';
+  if (!isTimeBased) {
+    if (style === 'formal') return pickNonRepeating([`Greetings, ${name}.`, `Welcome back, ${name}.`], seed);
+    if (style === 'cheerful') return pickNonRepeating([`Hello & welcome, ${name}! ✨`, `Great to see you, ${name}!`], seed);
+    return pickNonRepeating([`Hello, ${name} — how can I help?`, `Hey ${name}, ${assistantNick} is ready!`], seed);
+  }
+
+  const slotLabel =
+    slot === 'morning'
+      ? 'Good morning'
+      : slot === 'afternoon'
+      ? 'Good afternoon'
+      : slot === 'evening'
+      ? 'Good evening'
+      : 'Good night';
+
+  if (style === 'formal') {
+    return pickNonRepeating([`${slotLabel}, ${name}.`, `Greetings — ${slotLabel}, ${name}.`], seed);
+  }
+  if (style === 'cheerful') {
+    return pickNonRepeating([`${slotLabel}, ${name}! Hope today shines ✨`, `${slotLabel}, ${name}! Ready for something awesome?`], seed);
+  }
+  return pickNonRepeating([
+    `${slotLabel}, ${name}${weatherSuffixEn} ✨`,
+    `${slotLabel}, ${name} — what's on your mind?`,
+    `Hey ${name}, ${assistantNick} is right here!`
+  ], seed);
+}
