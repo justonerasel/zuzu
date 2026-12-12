@@ -1,8 +1,6 @@
 package com.zuzu.ai.assistant;
 
 import android.Manifest;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -33,7 +31,6 @@ import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 
 import androidx.core.app.ActivityCompat;
-import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import androidx.credentials.Credential;
@@ -85,10 +82,8 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Capacitor Native Bridge for Zuzu AI.
  * Provides:
- * - Silent Android Foreground Service control
  * - Minimal, strictly justified runtime & system permissions
- * - Lightweight AudioRecord custom trigger monitor (Mouth Whistle & Finger Snap)
- * - Native Android SpeechRecognizer (Bangla bn-BD & English en-US) with session-ID isolation
+ * - Native Android SpeechRecognizer (Bangla bn-BD & English en-US) with session-ID isolation and PCM fallback capture
  * - Native Android TextToSpeech with queued cold-start & main-thread event safety
  * - Native app launcher, external URL opener, system settings, camera, media save/share, and reminder notifications
  */
@@ -104,8 +99,6 @@ import java.util.concurrent.atomic.AtomicLong;
         }
 )
 public class ZuzuNativeBridgePlugin extends Plugin {
-
-    private static final String REMINDER_CHANNEL_ID = "zuzu_ai_reminders_v1";
 
     private SpeechRecognizer speechRecognizer;
     private final Queue<String> pendingSpeechLocales = new ArrayDeque<>();
@@ -1555,7 +1548,6 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        stopMonitorInternal();
         stopNativeAudioCaptureThreadInternal();
         mainHandler.post(() -> {
             clearPendingTts();
