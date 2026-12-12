@@ -1,10 +1,18 @@
 import { VoiceIdentity } from '../types';
 import { getNativeZuzuPlugin } from './permission';
+import { directGeminiSpeechGenerate } from './apiConfig';
 
 let nativeTtsHandles: Array<{ remove: () => Promise<void> | void }> = [];
 let browserSpeechFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 let nativeTtsWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let mutedSilentTimer: ReturnType<typeof setTimeout> | null = null;
 let speechGenerationSeq = 0;
+let currentGeminiAudio: HTMLAudioElement | null = null;
+let currentGeminiAudioUrl: string | null = null;
+let currentGeminiVolume = 1.0;
+let ttsAbortController: AbortController | null = null;
+let activeFallbackMuteHandler: (() => void) | null = null;
+let speakingMuted = false;
 
 // Audio context for subtle UI sound effects
 let audioCtx: AudioContext | null = null;
@@ -35,7 +43,64 @@ export function resumeAudioContextOnGesture(): void {
   }
 }
 
+let uiSoundsEnabled = true;
+const voiceQuietSources = new Set<string>();
+
+function isUserSoundEffectsEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = localStorage.getItem('zuzu_settings_v2');
+    if (!raw) return true;
+    const parsed = JSON.parse(raw);
+    return parsed?.soundEffects !== false;
+  } catch {
+    return true;
+  }
+}
+
+/** Suppresses all app-generated UI/tap/haptic sounds during active Voice Mode and restores user preference when ended. */
+export function setVoiceModeQuiet(source: string, active: boolean): void {
+  if (active) {
+    voiceQuietSources.add(source);
+  } else {
+    voiceQuietSources.delete(source);
+  }
+}
+
+export function isVoiceModeQuiet(): boolean {
+  return voiceQuietSources.size > 0;
+}
+
+/** The voice screen turns the small beep sounds off so the conversation stays quiet. */
+export function setUiSoundsEnabled(enabled: boolean): void {
+  uiSoundsEnabled = enabled;
+}
+
+export function setSpeakingMuted(muted: boolean): void {
+  speakingMuted = Boolean(muted);
+  if (currentGeminiAudio) {
+    try {
+      currentGeminiAudio.muted = speakingMuted;
+      currentGeminiAudio.volume = speakingMuted ? 0 : currentGeminiVolume;
+    } catch {}
+  }
+  if (speakingMuted && activeFallbackMuteHandler) {
+    const handler = activeFallbackMuteHandler;
+    activeFallbackMuteHandler = null;
+    try {
+      handler();
+    } catch {}
+  }
+}
+
+export function isSpeakingMuted(): boolean {
+  return speakingMuted;
+}
+
 export function playHapticSound(type: 'switch' | 'listen_start' | 'listen_stop' | 'message_sent'): void {
+  if (!uiSoundsEnabled || voiceQuietSources.size > 0 || speakingMuted || !isUserSoundEffectsEnabled()) {
+    return;
+  }
   try {
     const ctx = getAudioContext();
     const osc = ctx.createOscillator();
@@ -112,6 +177,34 @@ function clearNativeTtsListeners(): void {
 
 export function stopSpeaking(): void {
   speechGenerationSeq += 1;
+  activeFallbackMuteHandler = null;
+
+  if (ttsAbortController) {
+    try {
+      ttsAbortController.abort();
+    } catch {}
+    ttsAbortController = null;
+  }
+
+  if (mutedSilentTimer) {
+    clearTimeout(mutedSilentTimer);
+    mutedSilentTimer = null;
+  }
+
+  if (currentGeminiAudio) {
+    try {
+      currentGeminiAudio.pause();
+      currentGeminiAudio.removeAttribute('src');
+      currentGeminiAudio.load();
+    } catch {}
+    currentGeminiAudio = null;
+  }
+  if (currentGeminiAudioUrl) {
+    try {
+      URL.revokeObjectURL(currentGeminiAudioUrl);
+    } catch {}
+    currentGeminiAudioUrl = null;
+  }
 
   if (browserSpeechFallbackTimer) {
     clearTimeout(browserSpeechFallbackTimer);
@@ -164,6 +257,17 @@ async function speakWithDeviceFallback(params: {
     return;
   }
 
+  if (speakingMuted) {
+    params.onStart?.();
+    mutedSilentTimer = setTimeout(() => {
+      mutedSilentTimer = null;
+      if (params.seq === speechGenerationSeq) {
+        params.onEnd?.();
+      }
+    }, 350);
+    return;
+  }
+
   const isBengali = /[\u0980-\u09FF]/.test(cleanText);
   const safeRate = Math.max(0.75, Math.min(1.5, params.speechRate));
   const pitch = params.voiceIdentity === 'male' ? 0.92 : 1.12;
@@ -176,6 +280,7 @@ async function speakWithDeviceFallback(params: {
       const done = () => {
         if (doneCalled) return;
         doneCalled = true;
+        activeFallbackMuteHandler = null;
         if (nativeTtsWatchdogTimer) {
           clearTimeout(nativeTtsWatchdogTimer);
           nativeTtsWatchdogTimer = null;
@@ -184,6 +289,13 @@ async function speakWithDeviceFallback(params: {
         if (params.seq === speechGenerationSeq) {
           params.onEnd?.();
         }
+      };
+
+      activeFallbackMuteHandler = () => {
+        try {
+          nativePlugin.stopNativeSpeak?.().catch(() => {});
+        } catch {}
+        done();
       };
 
       if (nativePlugin.addListener) {
@@ -201,7 +313,14 @@ async function speakWithDeviceFallback(params: {
       }
 
       if (params.seq !== speechGenerationSeq) {
+        activeFallbackMuteHandler = null;
         clearNativeTtsListeners();
+        return;
+      }
+      if (speakingMuted) {
+        activeFallbackMuteHandler = null;
+        clearNativeTtsListeners();
+        done();
         return;
       }
       params.onStart?.();
@@ -216,6 +335,7 @@ async function speakWithDeviceFallback(params: {
       });
       return;
     } catch (nativeErr) {
+      activeFallbackMuteHandler = null;
       if (nativeTtsWatchdogTimer) {
         clearTimeout(nativeTtsWatchdogTimer);
         nativeTtsWatchdogTimer = null;
@@ -237,9 +357,143 @@ async function speakWithDeviceFallback(params: {
   });
 }
 
+function splitIntoSpeechChunks(text: string): string[] {
+  const sentences = text.split(/(?<=[.!?\u0964\u2026\n])\s+/).map((x) => x.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let current = '';
+  let total = 0;
+  for (const sentence of sentences) {
+    // keep the first chunk short so the voice starts quickly
+    const limit = chunks.length === 0 ? 180 : 420;
+    if (current && (current + ' ' + sentence).length > limit) {
+      chunks.push(current);
+      total += current.length;
+      current = sentence;
+    } else {
+      current = current ? current + ' ' + sentence : sentence;
+    }
+    if (total > 1800) break;
+  }
+  if (current) chunks.push(current);
+  return chunks.slice(0, 6);
+}
+
+/** Plays a Gemini voice clip. Resolves 'played', 'stopped' (interrupted) or 'failed' (could not start). */
+function playGeminiClip(
+  blob: Blob,
+  seq: number,
+  rate: number,
+  volume: number,
+  onStartOnce: () => void
+): Promise<'played' | 'stopped' | 'failed'> {
+  return new Promise((resolve) => {
+    if (seq !== speechGenerationSeq) {
+      resolve('stopped');
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    currentGeminiVolume = volume;
+    audio.muted = speakingMuted;
+    audio.volume = speakingMuted ? 0 : volume;
+    audio.playbackRate = rate;
+    currentGeminiAudio = audio;
+    currentGeminiAudioUrl = url;
+
+    let settled = false;
+    const finish = (result: 'played' | 'stopped' | 'failed') => {
+      if (settled) return;
+      settled = true;
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+      if (currentGeminiAudio === audio) currentGeminiAudio = null;
+      if (currentGeminiAudioUrl === url) currentGeminiAudioUrl = null;
+      resolve(result);
+    };
+
+    audio.onplaying = () => {
+      if (seq === speechGenerationSeq) onStartOnce();
+    };
+    audio.onended = () => finish(seq === speechGenerationSeq ? 'played' : 'stopped');
+    audio.onpause = () => {
+      if (seq !== speechGenerationSeq) finish('stopped');
+    };
+    audio.onerror = () => finish('failed');
+
+    audio.play().catch(() => finish('failed'));
+  });
+}
+
 /**
- * Primary free voice output using Android's built-in TextToSpeech (ZuzuNative.speakNative)
- * and browser SpeechSynthesis on web. Zero paid external TTS API calls.
+ * Human-sounding voice through Gemini TTS (needs the user's Gemini key).
+ * Returns true if it handled the speech (finished or was interrupted),
+ * false if it could not start, so the caller can use the phone's built-in voice.
+ */
+async function speakWithGeminiVoice(params: {
+  text: string;
+  voiceIdentity: VoiceIdentity;
+  voiceName?: string;
+  apiKey: string;
+  speechRate: number;
+  volume: number;
+  seq: number;
+  onStart?: () => void;
+  onEnd?: () => void;
+}): Promise<boolean> {
+  const chunks = splitIntoSpeechChunks(params.text);
+  if (chunks.length === 0) return false;
+
+  const voiceName = (params.voiceName || '').split(/[\s(]/)[0] || (params.voiceIdentity === 'male' ? 'Orus' : 'Kore');
+  const controller = new AbortController();
+  ttsAbortController = controller;
+
+  const generate = (chunk: string): Promise<Blob | null> =>
+    directGeminiSpeechGenerate({
+      apiKey: params.apiKey,
+      text: chunk,
+      voiceName,
+      signal: controller.signal
+    }).catch(() => null);
+
+  let started = false;
+  const onStartOnce = () => {
+    if (started) return;
+    started = true;
+    params.onStart?.();
+  };
+
+  try {
+    let nextBlob: Promise<Blob | null> = generate(chunks[0]);
+    for (let i = 0; i < chunks.length; i++) {
+      if (params.seq !== speechGenerationSeq || controller.signal.aborted) return true;
+      const blob = await nextBlob;
+      if (params.seq !== speechGenerationSeq || controller.signal.aborted) return true;
+      if (!blob) {
+        if (!started) return false;
+        break;
+      }
+      nextBlob = i + 1 < chunks.length ? generate(chunks[i + 1]) : Promise.resolve(null);
+      const result = await playGeminiClip(blob, params.seq, params.speechRate, params.volume, onStartOnce);
+      if (result === 'stopped') return true;
+      if (result === 'failed') {
+        if (!started) return false;
+        break;
+      }
+    }
+
+    if (params.seq === speechGenerationSeq) params.onEnd?.();
+    return true;
+  } finally {
+    if (ttsAbortController === controller) {
+      ttsAbortController = null;
+    }
+  }
+}
+
+/**
+ * Voice output: human-sounding Gemini voice first (when the user has a Gemini key),
+ * then Android's built-in TextToSpeech (ZuzuNative.speakNative) / browser SpeechSynthesis as fallback.
  */
 export async function speakText(options: SpeakOptions): Promise<void> {
   const {
@@ -264,6 +518,24 @@ export async function speakText(options: SpeakOptions): Promise<void> {
   const safeRate = Math.max(0.75, Math.min(1.5, speechRate));
   const safeVolume = Math.max(0, Math.min(1, volume));
 
+  const geminiKey = (options.customGeminiKey || '').trim();
+  if (geminiKey) {
+    const handled = await speakWithGeminiVoice({
+      text: cleanText,
+      voiceIdentity,
+      voiceName: options.voiceName,
+      apiKey: geminiKey,
+      speechRate: safeRate,
+      volume: safeVolume,
+      seq,
+      onStart,
+      onEnd
+    });
+    if (handled) return;
+    if (seq !== speechGenerationSeq) return;
+  }
+
+  // Fallback: the phone's built-in voice (more robotic)
   await speakWithDeviceFallback({
     text: cleanText,
     voiceIdentity,
@@ -297,6 +569,15 @@ function speakWithBrowserSpeech({
 }): void {
   if (typeof window === 'undefined' || !window.speechSynthesis || seq !== speechGenerationSeq) {
     if (seq === speechGenerationSeq) onEnd?.();
+    return;
+  }
+
+  if (speakingMuted) {
+    onStart?.();
+    mutedSilentTimer = setTimeout(() => {
+      mutedSilentTimer = null;
+      if (seq === speechGenerationSeq) onEnd?.();
+    }, 350);
     return;
   }
 
@@ -346,11 +627,19 @@ function speakWithBrowserSpeech({
   const finish = () => {
     if (ended) return;
     ended = true;
+    activeFallbackMuteHandler = null;
     if (browserSpeechFallbackTimer) {
       clearTimeout(browserSpeechFallbackTimer);
       browserSpeechFallbackTimer = null;
     }
     if (seq === speechGenerationSeq) onEnd?.();
+  };
+
+  activeFallbackMuteHandler = () => {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {}
+    finish();
   };
 
   utterance.onstart = () => {
@@ -359,7 +648,12 @@ function speakWithBrowserSpeech({
   utterance.onend = () => finish();
   utterance.onerror = (e) => {
     if (ended) return;
+    if (speakingMuted) {
+      finish();
+      return;
+    }
     ended = true;
+    activeFallbackMuteHandler = null;
     if (browserSpeechFallbackTimer) {
       clearTimeout(browserSpeechFallbackTimer);
       browserSpeechFallbackTimer = null;

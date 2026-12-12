@@ -107,17 +107,6 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
     private static final String REMINDER_CHANNEL_ID = "zuzu_ai_reminders_v1";
 
-    private static class NativeTriggerSpec {
-        String id;
-        String label;
-        String kind;
-        double peakHz;
-        double crestFactor;
-        double rmsThreshold;
-        double sensitivity;
-        int whistleStreak = 0;
-    }
-
     private SpeechRecognizer speechRecognizer;
     private final Queue<String> pendingSpeechLocales = new ArrayDeque<>();
     private final AtomicBoolean isSpeechSessionActive = new AtomicBoolean(false);
@@ -139,11 +128,6 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     private volatile String activeTtsUtteranceId = null;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-
-    private final AtomicBoolean isTriggerMonitorRunning = new AtomicBoolean(false);
-    private Thread triggerMonitorThread;
-    private volatile long lastTriggerFiredAt = 0L;
-    private volatile List<NativeTriggerSpec> activeTriggers = new ArrayList<>();
 
     @Override
     public void load() {
@@ -207,280 +191,6 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     }
 
     @PluginMethod
-    public void startForegroundService(PluginCall call) {
-        Context context = getContext();
-        String wakeWord = call.getString("wakeWord", "Wake up Zuzu");
-
-        if (!hasPerm(context, Manifest.permission.RECORD_AUDIO)) {
-            JSObject denied = new JSObject();
-            denied.put("started", false);
-            denied.put("running", false);
-            denied.put("reason", "Grant Microphone permission before starting background voice service.");
-            call.resolve(denied);
-            return;
-        }
-
-        Intent serviceIntent = new Intent(context, ZuzuForegroundService.class);
-        serviceIntent.putExtra(ZuzuForegroundService.KEY_WAKE_WORD, wakeWord);
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(serviceIntent);
-            } else {
-                context.startService(serviceIntent);
-            }
-            JSObject ret = new JSObject();
-            ret.put("started", true);
-            ret.put("running", true);
-            call.resolve(ret);
-        } catch (SecurityException | IllegalStateException e) {
-            JSObject restricted = new JSObject();
-            restricted.put("started", false);
-            restricted.put("running", false);
-            restricted.put("reason", "Android 14+ OS restricted background microphone service: " + e.getMessage());
-            call.resolve(restricted);
-        } catch (Exception e) {
-            call.reject("Failed to start foreground service: " + e.getMessage());
-        }
-    }
-
-    @PluginMethod
-    public void stopForegroundService(PluginCall call) {
-        Context context = getContext();
-        Intent stopIntent = new Intent(context, ZuzuForegroundService.class);
-        stopIntent.setAction(ZuzuForegroundService.ACTION_STOP_SERVICE);
-        try {
-            context.startService(stopIntent);
-        } catch (Exception e) {
-            context.stopService(new Intent(context, ZuzuForegroundService.class));
-        }
-
-        JSObject ret = new JSObject();
-        ret.put("stopped", true);
-        ret.put("running", false);
-        call.resolve(ret);
-    }
-
-    @PluginMethod
-    public void isForegroundServiceRunning(PluginCall call) {
-        JSObject ret = new JSObject();
-        ret.put("running", ZuzuForegroundService.isServiceRunning());
-        call.resolve(ret);
-    }
-
-    @PluginMethod
-    public void startAudioTriggerMonitor(PluginCall call) {
-        Context ctx = getContext();
-        if (!hasPerm(ctx, Manifest.permission.RECORD_AUDIO)) {
-            call.reject("Microphone permission required for custom audio triggers.", "PERMISSION_DENIED");
-            return;
-        }
-
-        JSArray triggersJson = call.getArray("triggers", new JSArray());
-        List<NativeTriggerSpec> parsed = new ArrayList<>();
-        if (triggersJson != null) {
-            for (int i = 0; i < triggersJson.length(); i++) {
-                try {
-                    JSONObject obj = triggersJson.getJSONObject(i);
-                    NativeTriggerSpec spec = new NativeTriggerSpec();
-                    spec.id = obj.optString("id", "trig-" + i);
-                    spec.label = obj.optString("label", "Custom Sound");
-                    spec.kind = obj.optString("kind", "whistle");
-                    spec.peakHz = obj.optDouble("peakHz", 1600.0);
-                    spec.crestFactor = obj.optDouble("crestFactor", 3.5);
-                    spec.rmsThreshold = obj.optDouble("rmsThreshold", 0.04);
-                    spec.sensitivity = obj.optDouble("sensitivity", 0.78);
-                    parsed.add(spec);
-                } catch (Exception ignored) {}
-            }
-        }
-
-        activeTriggers = parsed;
-        if (parsed.isEmpty()) {
-            stopMonitorInternal();
-            JSObject ret = new JSObject();
-            ret.put("running", false);
-            call.resolve(ret);
-            return;
-        }
-
-        if (isTriggerMonitorRunning.get()) {
-            JSObject ret = new JSObject();
-            ret.put("running", true);
-            ret.put("count", parsed.size());
-            call.resolve(ret);
-            return;
-        }
-
-        isTriggerMonitorRunning.set(true);
-        triggerMonitorThread = new Thread(this::runAudioTriggerLoop, "ZuzuAudioTriggerLoop");
-        triggerMonitorThread.setPriority(Thread.MIN_PRIORITY);
-        triggerMonitorThread.start();
-
-        JSObject ret = new JSObject();
-        ret.put("running", true);
-        ret.put("count", parsed.size());
-        call.resolve(ret);
-    }
-
-    @PluginMethod
-    public void stopAudioTriggerMonitor(PluginCall call) {
-        stopMonitorInternal();
-        JSObject ret = new JSObject();
-        ret.put("running", false);
-        call.resolve(ret);
-    }
-
-    private void stopMonitorInternal() {
-        isTriggerMonitorRunning.set(false);
-        if (triggerMonitorThread != null) {
-            try {
-                triggerMonitorThread.interrupt();
-            } catch (Exception ignored) {}
-            triggerMonitorThread = null;
-        }
-    }
-
-    private void runAudioTriggerLoop() {
-        final int sampleRate = 16000;
-        final int frameSize = 1024;
-        int minBuf = AudioRecord.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-        );
-        int bufferSize = Math.max(minBuf, frameSize * 4);
-
-        AudioRecord recorder = null;
-        try {
-            recorder = new AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize
-            );
-            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
-                isTriggerMonitorRunning.set(false);
-                return;
-            }
-
-            short[] samples = new short[frameSize];
-            recorder.startRecording();
-
-            while (isTriggerMonitorRunning.get() && !Thread.currentThread().isInterrupted()) {
-                int read = recorder.read(samples, 0, frameSize);
-                if (read <= 0) continue;
-
-                double sumSq = 0;
-                double peakAbs = 0;
-                int zeroCrossings = 0;
-                for (int i = 0; i < read; i++) {
-                    double norm = samples[i] / 32768.0;
-                    double abs = Math.abs(norm);
-                    if (abs > peakAbs) peakAbs = abs;
-                    sumSq += norm * norm;
-                    if (i > 0 && ((samples[i - 1] >= 0 && samples[i] < 0) || (samples[i - 1] < 0 && samples[i] >= 0))) {
-                        zeroCrossings++;
-                    }
-                }
-
-                double rms = Math.sqrt(sumSq / read);
-                double crest = peakAbs / Math.max(rms, 0.0001);
-                double estHz = (zeroCrossings * sampleRate) / (2.0 * read);
-
-                long now = System.currentTimeMillis();
-                if (now - lastTriggerFiredAt < 3000) continue;
-
-                List<NativeTriggerSpec> snapshot = activeTriggers;
-                for (NativeTriggerSpec spec : snapshot) {
-                    if ("whistle".equals(spec.kind)) {
-                        double targetHz = spec.peakHz > 750 ? spec.peakHz : 1500.0;
-                        double goertzelTarget = computeGoertzelMagnitude(samples, read, sampleRate, targetHz);
-                        double goertzelRefLow = computeGoertzelMagnitude(samples, read, sampleRate, Math.max(250, targetHz * 0.55));
-                        double goertzelRefHigh = computeGoertzelMagnitude(samples, read, sampleRate, Math.min(7200, targetHz * 1.45));
-                        double ratio = goertzelTarget / Math.max(1e-5, (goertzelRefLow + goertzelRefHigh) * 0.5);
-
-                        boolean hit = rms >= Math.max(0.024, spec.rmsThreshold * 0.50)
-                                && estHz >= 750.0
-                                && Math.abs(estHz - targetHz) <= 300.0
-                                && ratio >= 3.8;
-
-                        if (hit) {
-                            spec.whistleStreak++;
-                            if (spec.whistleStreak >= 3) {
-                                fireNativeTrigger(spec, now);
-                                break;
-                            }
-                        } else {
-                            spec.whistleStreak = Math.max(0, spec.whistleStreak - 1);
-                        }
-                    } else if ("snap".equals(spec.kind)) {
-                        boolean hit = rms >= Math.max(0.042, spec.rmsThreshold * 0.55)
-                                && crest >= Math.max(3.35, spec.crestFactor * 0.70)
-                                && estHz >= 1450.0;
-                        if (hit) {
-                            fireNativeTrigger(spec, now);
-                            break;
-                        }
-                    } else {
-                        boolean hit = rms >= Math.max(0.040, spec.rmsThreshold * 0.58)
-                                && Math.abs(estHz - spec.peakHz) <= 320.0;
-                        if (hit) {
-                            spec.whistleStreak++;
-                            if (spec.whistleStreak >= 2) {
-                                fireNativeTrigger(spec, now);
-                                break;
-                            }
-                        } else {
-                            spec.whistleStreak = 0;
-                        }
-                    }
-                }
-            }
-        } catch (SecurityException | IllegalStateException ignored) {
-        } finally {
-            isTriggerMonitorRunning.set(false);
-            if (recorder != null) {
-                try {
-                    recorder.stop();
-                } catch (Exception ignored) {}
-                try {
-                    recorder.release();
-                } catch (Exception ignored) {}
-            }
-        }
-    }
-
-    private double computeGoertzelMagnitude(short[] samples, int length, int sampleRate, double targetFreq) {
-        double k = (0.5 + (length * targetFreq) / sampleRate);
-        double omega = (2.0 * Math.PI * k) / length;
-        double coeff = 2.0 * Math.cos(omega);
-        double q0 = 0;
-        double q1 = 0;
-        double q2 = 0;
-        for (int i = 0; i < length; i++) {
-            double x = samples[i] / 32768.0;
-            q0 = coeff * q1 - q2 + x;
-            q2 = q1;
-            q1 = q0;
-        }
-        return Math.sqrt(Math.max(0.0, q1 * q1 + q2 * q2 - q1 * q2 * coeff)) / length;
-    }
-
-    private void fireNativeTrigger(NativeTriggerSpec spec, long now) {
-        lastTriggerFiredAt = now;
-        spec.whistleStreak = 0;
-        stopMonitorInternal();
-        JSObject payload = new JSObject();
-        payload.put("id", spec.id);
-        payload.put("label", spec.label);
-        payload.put("kind", spec.kind);
-        payload.put("triggeredAt", now);
-        mainHandler.post(() -> notifyListeners("nativeAudioTriggerDetected", payload));
-    }
-
-    @PluginMethod
     public void checkRecordAudioPermission(PluginCall call) {
         Context ctx = getContext();
         boolean granted = hasPerm(ctx, Manifest.permission.RECORD_AUDIO);
@@ -523,12 +233,9 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         res.put("microphone", resolveRuntimeState(ctx, Manifest.permission.RECORD_AUDIO));
         res.put("modify_audio", hasPerm(ctx, Manifest.permission.MODIFY_AUDIO_SETTINGS) ? "granted" : "prompt");
 
-        // Network & Background Service (Manifest-level capabilities)
+        // Network & Reminders (Manifest-level capabilities)
         res.put("internet", hasPerm(ctx, Manifest.permission.INTERNET) ? "granted" : "denied");
         res.put("access_network", hasPerm(ctx, Manifest.permission.ACCESS_NETWORK_STATE) ? "granted" : "denied");
-        res.put("foreground_service", "granted");
-        res.put("fg_microphone", "granted");
-        res.put("wake_lock", hasPerm(ctx, Manifest.permission.WAKE_LOCK) ? "granted" : "denied");
         res.put("boot_completed", hasPerm(ctx, Manifest.permission.RECEIVE_BOOT_COMPLETED) ? "granted" : "denied");
 
         // Battery Optimization Exemption (Real OS PowerManager check)
@@ -679,8 +386,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             return;
         }
 
-        // Release any active AudioRecord capture/trigger thread before claiming the mic
-        stopMonitorInternal();
+        // Release any active AudioRecord capture thread before claiming the mic
         stopNativeAudioCaptureThreadInternal();
 
         final String langTag = call.getString("language", "en-US");
@@ -919,7 +625,6 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             return;
         }
 
-        stopMonitorInternal();
         mainHandler.post(() -> {
             isSpeechSessionActive.set(false);
             pendingSpeechLocales.clear();
@@ -956,10 +661,42 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                     return;
                 }
                 byte[] chunk = new byte[2048];
+                long lastRmsEmitAt = 0L;
+                boolean heardSpeech = false;
+                long silentMs = 0L;
                 recorder.startRecording();
                 while (isNativeAudioCaptureActive.get() && !Thread.currentThread().isInterrupted()) {
                     int read = recorder.read(chunk, 0, chunk.length);
                     if (read > 0) {
+                        double sumSq = 0.0;
+                        int sampleCount = read / 2;
+                        for (int i = 0; i + 1 < read; i += 2) {
+                            short s = (short) ((chunk[i] & 0xFF) | (chunk[i + 1] << 8));
+                            double norm = s / 32768.0;
+                            sumSq += norm * norm;
+                        }
+                        double rms = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0.0;
+                        long now = System.currentTimeMillis();
+                        if (now - lastRmsEmitAt >= 50L) {
+                            lastRmsEmitAt = now;
+                            float normalized = (float) Math.max(0.0, Math.min(1.0, rms * 6.5));
+                            JSObject rmsPayload = new JSObject();
+                            rmsPayload.put("level", normalized);
+                            mainHandler.post(() -> {
+                                if (isNativeAudioCaptureActive.get()) {
+                                    notifyListeners("nativeSpeechRms", rmsPayload);
+                                }
+                            });
+                        }
+
+                        long chunkMs = (sampleCount * 1000L) / sampleRate;
+                        if (rms > 0.024) {
+                            heardSpeech = true;
+                            silentMs = 0L;
+                        } else if (heardSpeech) {
+                            silentMs += Math.max(1L, chunkMs);
+                        }
+
                         synchronized (pcmBufferLock) {
                             if (nativePcmBuffer != null) {
                                 nativePcmBuffer.write(chunk, 0, read);
@@ -968,6 +705,12 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                                     break;
                                 }
                             }
+                        }
+
+                        if (heardSpeech && silentMs >= 1050L) {
+                            isNativeAudioCaptureActive.set(false);
+                            mainHandler.post(() -> notifyListeners("nativeAudioSilenceDetected", new JSObject()));
+                            break;
                         }
                     }
                 }

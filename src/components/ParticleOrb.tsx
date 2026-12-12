@@ -1,4 +1,6 @@
 import React, { useRef, useEffect, useState } from 'react';
+import { SmartOrb } from './SmartOrb';
+import { isSmartOrbStyle } from './smartOrbRenderers';
 import {
   OrbStyleId,
   OrbColorScheme,
@@ -223,7 +225,7 @@ function computeResponsiveOrbSize(ratio: number, fallback: number): number {
   return Math.max(255, Math.min(340, target));
 }
 
-export const ParticleOrb: React.FC<ParticleOrbProps> = ({
+const LegacyParticleOrb: React.FC<ParticleOrbProps> = ({
   state = 'idle',
   style = 'purple_spiral_globe',
   colorScheme = 'purple',
@@ -1304,4 +1306,24 @@ export const ParticleOrb: React.FC<ParticleOrbProps> = ({
       />
     </button>
   );
+};
+
+/** Uses the new smart orbs for the new styles and the classic particle orb for the old ones. */
+export const ParticleOrb: React.FC<ParticleOrbProps> = (props) => {
+  const styleId = props.style || 'aurora_flow';
+  if (isSmartOrbStyle(styleId)) {
+    return (
+      <SmartOrb
+        state={props.state}
+        style={styleId}
+        colorScheme={props.colorScheme}
+        rotationSpeed={props.rotationSpeed}
+        glowIntensity={props.glowIntensity}
+        onClick={props.onClick}
+        size={props.size}
+        responsiveWidthRatio={props.responsiveWidthRatio}
+      />
+    );
+  }
+  return <LegacyParticleOrb {...props} />;
 };

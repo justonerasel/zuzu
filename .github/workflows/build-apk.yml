@@ -108,9 +108,6 @@ jobs:
               ("android.permission.MODIFY_AUDIO_SETTINGS", None),
               ("android.permission.INTERNET", None),
               ("android.permission.ACCESS_NETWORK_STATE", None),
-              ("android.permission.FOREGROUND_SERVICE", None),
-              ("android.permission.FOREGROUND_SERVICE_MICROPHONE", None),
-              ("android.permission.WAKE_LOCK", None),
               ("android.permission.RECEIVE_BOOT_COMPLETED", None),
               ("android.permission.SCHEDULE_EXACT_ALARM", None),
               ("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", None),
@@ -177,13 +174,8 @@ jobs:
               ])
               s = s.replace("</manifest>", queries)
 
-          if "ZuzuForegroundService" not in s:
+          if "ZuzuBootReceiver" not in s:
               svc = "\n".join([
-                  '        <service',
-                  '            android:name=".ZuzuForegroundService"',
-                  '            android:enabled="true"',
-                  '            android:exported="false"',
-                  '            android:foregroundServiceType="microphone" />',
                   '        <receiver',
                   '            android:name=".ZuzuBootReceiver"',
                   '            android:enabled="true"',

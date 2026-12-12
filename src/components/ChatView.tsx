@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { detectVoiceActionIntentSmart } from '../utils/smartIntent';
 import {
   Send,
   Trash2,
@@ -65,10 +66,19 @@ interface ChatViewProps {
   onRequestApiKeyModal?: (actionName: string, onResume?: () => void) => void;
 }
 
+// A reply that is still being written keeps going even when the person leaves the chat screen.
+let chatRequestInFlight = false;
+const CHAT_UPDATED_EVENT = 'zuzu-chat-updated';
+function notifyChatUpdated(): void {
+  try {
+    window.dispatchEvent(new Event(CHAT_UPDATED_EVENT));
+  } catch {}
+}
+
 export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyModal }) => {
   const [messages, setMessages] = useState<ChatMessage[]>(() => getChatMessages());
   const [inputText, setInputText] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState<boolean>(() => chatRequestInFlight);
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -108,11 +118,19 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
     const onWorkspaceSwitch = () => {
       setMessages(getChatMessages());
     };
+    const onChatUpdated = () => {
+      setMessages(getChatMessages());
+      setIsLoading(chatRequestInFlight);
+      if (!chatRequestInFlight) setStreamingText(null);
+    };
     window.addEventListener('zuzu-workspace-switched', onWorkspaceSwitch);
+    window.addEventListener(CHAT_UPDATED_EVENT, onChatUpdated);
+    // coming back to the chat: show answers that finished while we were away
+    onChatUpdated();
     return () => {
       window.removeEventListener('zuzu-workspace-switched', onWorkspaceSwitch);
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
+      window.removeEventListener(CHAT_UPDATED_EVENT, onChatUpdated);
+      // do not abort: the request keeps running so the reply is saved even if the person leaves this screen
     };
   }, []);
 
@@ -178,7 +196,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
     pendingClarificationRef.current = null;
 
     // 3. Check Smart Notebook & Smart Reminder NL CRUD commands in text chat
-    const actionIntent = detectVoiceActionIntent(text);
+    const actionIntent = await detectVoiceActionIntentSmart(text, settings.customGeminiApiKey);
     if (
       actionIntent.hasActionIntent &&
       (actionIntent.intentType === 'save_note' ||
@@ -208,6 +226,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
 
     setStreamingText('');
     setIsLoading(true);
+    chatRequestInFlight = true;
 
     try {
       const activeMemories = settings.memoryEnabled ? getMemories() : [];
@@ -288,8 +307,10 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
+      chatRequestInFlight = false;
       setStreamingText(null);
       setIsLoading(false);
+      notifyChatUpdated();
     }
   };
 

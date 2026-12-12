@@ -1,6 +1,5 @@
 import { getNativeZuzuPlugin } from './permission';
 import { transcribeAudioWithGemini } from './apiConfig';
-import { releaseBackgroundMicForActiveSession } from './backgroundService';
 
 export interface VoiceCaptureOptions {
   language: 'auto' | 'en-US' | 'bn-BD';
@@ -19,6 +18,28 @@ export interface VoiceCaptureController {
 
 let activeCaptureCancelFn: (() => void) | null = null;
 let globalSpeechSeq = 0;
+
+/** Guarantees any active mic capture, SpeechRecognizer, or AudioRecord session is immediately torn down. */
+export function forceCancelAllVoiceCapture(): void {
+  globalSpeechSeq += 1;
+  if (activeCaptureCancelFn) {
+    const fn = activeCaptureCancelFn;
+    activeCaptureCancelFn = null;
+    try {
+      fn();
+    } catch {}
+  }
+  const nativePlugin = getNativeZuzuPlugin();
+  if (nativePlugin) {
+    try {
+      nativePlugin.cancelNativeSpeech?.().catch(() => {});
+    } catch {}
+    try {
+      nativePlugin.stopNativeAudioCapture?.().catch(() => {});
+    } catch {}
+  }
+  emitMicLevel(0);
+}
 
 function emitMicLevel(level: number) {
   if (typeof window === 'undefined') return;
@@ -112,6 +133,7 @@ async function startCloudAudioRecordingFallback(params: {
       let maxTimer: ReturnType<typeof setTimeout> | null = null;
       let vadTimer: ReturnType<typeof setInterval> | null = null;
       let audioCtx: AudioContext | null = null;
+      const transcribeAbort = new AbortController();
 
       const cleanupAudio = () => {
         emitMicLevel(0);
@@ -145,13 +167,15 @@ async function startCloudAudioRecordingFallback(params: {
           onFinish('');
           return;
         }
-        onPartial?.('Transcribing via Gemini Speech...');
+        onPartial?.('Transcribing...');
         try {
           const b64 = await blobToBase64(blob);
+          if (isCancelled()) return;
           const tx = await transcribeAudioWithGemini({
             audioBase64: b64,
             mimeType: finalMime.split(';')[0] || 'audio/webm',
-            language
+            language,
+            signal: transcribeAbort.signal
           });
           if (isCancelled()) return;
           if (tx.success) {
@@ -160,13 +184,12 @@ async function startCloudAudioRecordingFallback(params: {
             onError?.(tx.error || 'Cloud speech transcription failed.');
           }
         } catch (err: any) {
-          if (!isCancelled()) {
-            onError?.(err?.message || 'Cloud speech transcription failed.');
-          }
+          if (err?.name === 'AbortError' || isCancelled()) return;
+          onError?.(err?.message || 'Cloud speech transcription failed.');
         }
       };
 
-      // RMS silence detection to auto-stop once user finishes speaking
+      // RMS silence detection to auto-stop quickly once user finishes speaking (~950ms pause)
       try {
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioCtx) {
@@ -194,7 +217,7 @@ async function startCloudAudioRecordingFallback(params: {
               silentTicks = 0;
             } else if (heardSpeech) {
               silentTicks++;
-              if (silentTicks >= 11) {
+              if (silentTicks >= 8) {
                 stopRecording();
               }
             }
@@ -204,13 +227,14 @@ async function startCloudAudioRecordingFallback(params: {
 
       recorder.start(250);
       onListeningStarted?.();
-      onPartial?.('Listening (Cloud Speech mode)...');
-      maxTimer = setTimeout(() => stopRecording(), 8500);
+      onPartial?.('Listening...');
+      maxTimer = setTimeout(() => stopRecording(), 9000);
 
       return {
         stop: () => stopRecording(),
         cancel: () => {
           stopped = true;
+          try { transcribeAbort.abort(); } catch {}
           cleanupAudio();
           try {
             if (recorder.state !== 'inactive') recorder.stop();
@@ -227,15 +251,26 @@ async function startCloudAudioRecordingFallback(params: {
     }
   }
 
-  // Path B: Native Android AudioRecord WAV capture -> Gemini transcribe
+  // Path B: Native Android AudioRecord WAV capture -> Gemini transcribe (with VAD silence auto-stop)
   if (nativePlugin?.startNativeAudioCapture && nativePlugin?.stopNativeAudioCapture) {
     let stopped = false;
     let maxTimer: ReturnType<typeof setTimeout> | null = null;
+    const nativeHandles: Array<{ remove: () => Promise<void> | void }> = [];
+    const transcribeAbort = new AbortController();
+
+    const cleanupNativeCaptureListeners = () => {
+      emitMicLevel(0);
+      if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+      nativeHandles.forEach((h) => {
+        try { h?.remove?.(); } catch {}
+      });
+      nativeHandles.length = 0;
+    };
 
     const finishNativeCapture = async () => {
       if (stopped) return;
       stopped = true;
-      if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+      cleanupNativeCaptureListeners();
       try {
         const res = await nativePlugin.stopNativeAudioCapture();
         if (isCancelled()) return;
@@ -244,11 +279,12 @@ async function startCloudAudioRecordingFallback(params: {
           onFinish('');
           return;
         }
-        onPartial?.('Transcribing via Gemini Speech...');
+        onPartial?.('Transcribing...');
         const tx = await transcribeAudioWithGemini({
           audioBase64: b64,
           mimeType: String(res?.mimeType || 'audio/wav'),
-          language
+          language,
+          signal: transcribeAbort.signal
         });
         if (isCancelled()) return;
         if (tx.success) {
@@ -257,34 +293,53 @@ async function startCloudAudioRecordingFallback(params: {
           onError?.(tx.error || 'Cloud speech transcription failed.');
         }
       } catch (err: any) {
-        if (!isCancelled()) {
-          onError?.(err?.message || 'Native audio capture failed.');
-        }
+        if (err?.name === 'AbortError' || isCancelled()) return;
+        onError?.(err?.message || 'Native audio capture failed.');
       }
     };
 
     try {
+      if (nativePlugin.addListener) {
+        nativeHandles.push(
+          await nativePlugin.addListener('nativeSpeechRms', (data: any) => {
+            if (!stopped && !isCancelled()) {
+              emitMicLevel(Number(data?.level ?? 0));
+            }
+          })
+        );
+        nativeHandles.push(
+          await nativePlugin.addListener('nativeAudioSilenceDetected', () => {
+            if (!stopped && !isCancelled()) {
+              void finishNativeCapture();
+            }
+          })
+        );
+      }
+
       await nativePlugin.startNativeAudioCapture();
       if (isCancelled()) {
+        cleanupNativeCaptureListeners();
         nativePlugin.stopNativeAudioCapture().catch(() => {});
         return { stop: () => {}, cancel: () => {} };
       }
       onListeningStarted?.();
-      onPartial?.('Listening (Cloud Speech mode)...');
+      onPartial?.('Listening...');
       maxTimer = setTimeout(() => {
-        finishNativeCapture();
-      }, 6500);
+        void finishNativeCapture();
+      }, 9500);
       return {
         stop: () => {
-          finishNativeCapture();
+          void finishNativeCapture();
         },
         cancel: () => {
           stopped = true;
-          if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+          try { transcribeAbort.abort(); } catch {}
+          cleanupNativeCaptureListeners();
           nativePlugin.stopNativeAudioCapture().catch(() => {});
         }
       };
     } catch (err: any) {
+      cleanupNativeCaptureListeners();
       onError?.(err?.message || 'Could not capture audio for cloud transcription.');
       return { stop: () => {}, cancel: () => {} };
     }
@@ -296,11 +351,10 @@ async function startCloudAudioRecordingFallback(params: {
 
 /**
  * Starts multi-tier Speech-to-Text capture:
- * 1. Releases any active background wake/VAD mic cleanly first.
- * 2. On Capacitor Android APK: uses native android.speech.SpeechRecognizer with locale fallback chain
+ * 1. On Capacitor Android APK: uses native android.speech.SpeechRecognizer with locale fallback chain
  *    and fires onStart strictly when onReadyForSpeech (nativeSpeechReady) signals mic active.
- * 3. Automatic Error 12/13 fallback: switches cleanly to audio capture + Gemini Cloud Transcription.
- * 4. On Web / Desktop Chrome/Edge: uses Web SpeechRecognition or Cloud Transcription fallback.
+ * 2. Automatic Error 5/9/12/13 fallback: switches cleanly to audio capture + Gemini Cloud Transcription.
+ * 3. On Web / Desktop Chrome/Edge: uses Web SpeechRecognition or Cloud Transcription fallback.
  */
 export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<VoiceCaptureController> {
   const {
@@ -352,12 +406,6 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     }
   };
 
-  // Ensure background wake word / trigger AudioRecord is cleanly released before capturing mic
-  await releaseBackgroundMicForActiveSession();
-  if (isStale()) {
-    return { stop: () => {}, cancel: () => {} };
-  }
-
   // 1. Native Android Capacitor SpeechRecognizer path
   if (nativePlugin?.startNativeSpeech) {
     const handles: Array<{ remove: () => Promise<void> | void }> = [];
@@ -407,6 +455,41 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     };
     activeCaptureCancelFn = controller.cancel;
 
+    // When Android's own speech service is missing, broken or lacks microphone access
+    // (common on Xiaomi/MIUI), record the audio ourselves and transcribe it with Gemini.
+    const switchToCloudFallback = async () => {
+      if (switchedToFallback || completed || isStale()) return;
+      switchedToFallback = true;
+      cleanupNativeListeners();
+      try {
+        await nativePlugin.cancelNativeSpeech?.();
+      } catch {}
+      if (isStale()) return;
+      fallbackController = await startCloudAudioRecordingFallback({
+        language,
+        onListeningStarted: notifyStartedOnce,
+        onPartial,
+        onFinish: (txText) => finishOnce(txText),
+        onPermissionDenied: () => {
+          completed = true;
+          if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+          onPermissionDenied?.();
+        },
+        onError: (fbErr) => {
+          completed = true;
+          if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+          onError?.(fbErr);
+        },
+        isCancelled: isStale
+      });
+      if (!isStale()) {
+        activeCaptureCancelFn = () => {
+          cancelled = true;
+          fallbackController?.cancel();
+        };
+      }
+    };
+
     try {
       if (nativePlugin.addListener) {
         handles.push(
@@ -452,13 +535,15 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
           await nativePlugin.addListener('nativeSpeechEnd', () => {
             if (isStale() || switchedToFallback) return;
             if (endGraceTimer) clearTimeout(endGraceTimer);
+            // Process promptly once speech ends instead of stalling 3.5s
+            const waitMs = latestTranscript.trim().length > 0 ? 600 : 1200;
             endGraceTimer = setTimeout(() => {
               endGraceTimer = null;
               if (!completed && !isStale() && !switchedToFallback) {
                 cleanupNativeListeners();
                 finishOnce(latestTranscript);
               }
-            }, 3500);
+            }, waitMs);
           })
         );
         handles.push(
@@ -467,6 +552,12 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
             cleanupNativeListeners();
             const msg = String(err?.message || 'Speech recognition failed. Please try again.');
             const errCode = Number(err?.code || 0);
+
+            // 5 = client error, 9 = speech service has no mic access, 12/13 = language/service problem
+            if ([5, 9, 12, 13].includes(errCode) && latestTranscript.trim().length === 0) {
+              void switchToCloudFallback();
+              return;
+            }
 
             if (/permission/i.test(msg) || errCode === 9) {
               completed = true;
@@ -499,13 +590,9 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
       readyWatchdogTimer = setTimeout(() => {
         readyWatchdogTimer = null;
         if (!started && !completed && !isStale()) {
-          completed = true;
-          if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
-          cleanupNativeListeners();
-          nativePlugin.cancelNativeSpeech?.().catch(() => {});
-          onError?.('Microphone did not respond in time (timeout). Tap the orb to try again.');
+          void switchToCloudFallback();
         }
-      }, 6000);
+      }, 3500);
 
       await nativePlugin.startNativeSpeech({ language: resolvedLang });
       if (isStale()) {
@@ -524,10 +611,8 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
         return { stop: () => {}, cancel: () => {} };
       }
       if (/UNAVAILABLE/i.test(errCode)) {
-        completed = true;
-        if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
-        onError?.('Android SpeechRecognizer service is unavailable on this device. Please enable Google Speech Services.');
-        return { stop: () => {}, cancel: () => {} };
+        await switchToCloudFallback();
+        return controller;
       }
       completed = true;
       if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
@@ -560,10 +645,12 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
         },
         isCancelled: isStale
       });
-      activeCaptureCancelFn = () => {
-        cancelled = true;
-        fallbackController?.cancel();
-      };
+      if (!isStale()) {
+        activeCaptureCancelFn = () => {
+          cancelled = true;
+          fallbackController?.cancel();
+        };
+      }
       return fallbackController;
     }
     if (seq === globalSpeechSeq) activeCaptureCancelFn = null;

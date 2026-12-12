@@ -73,7 +73,7 @@ export const FirstLaunchPermissionModal: React.FC<FirstLaunchPermissionModalProp
             <div className="flex-1 text-left">
               <div className="text-xs font-bold text-slate-900">Notifications &amp; Alarms</div>
               <p className="text-[10px] text-slate-500 leading-snug mt-0.5">
-                Requested when you create scheduled reminders or enable background listening.
+                Requested when you create scheduled reminders.
               </p>
             </div>
           </div>

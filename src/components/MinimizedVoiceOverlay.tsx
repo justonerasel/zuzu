@@ -50,7 +50,11 @@ export const MinimizedVoiceOverlay: React.FC<MinimizedVoiceOverlayProps> = ({
 
       {/* Quick Close Button */}
       <button
-        onClick={onClose}
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
         className="w-7 h-7 rounded-full bg-white/90 hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-slate-500 hover:text-rose-600 flex items-center justify-center transition-colors shadow-md"
         title="Stop and Close Voice Assistant"
       >

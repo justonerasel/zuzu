@@ -138,7 +138,13 @@ export type OrbStyleId =
   | 'glass_iridescent_wave' // Style 1: Glass Iridescent Wave (Translucent glowing orb with fluid internal light waves)
   | 'blue_violet_matrix'     // Style 2: Blue-Violet Particle Matrix (Dense glowing blue-to-violet matrix dots with fluid wave motion)
   | 'magenta_cyan_mesh'      // Style 3: Magenta-Cyan Glowing Mesh (Intricate particle mesh with vibrant magenta, cyan, and blue neon glowing dot gradients)
-  | 'purple_spiral_globe';   // Style 4: Purple Spiral Dot Globe (Precise spherical grid with concentric purple and white glowing dot lines & orbit rings)
+  | 'purple_spiral_globe'    // Style 4: Purple Spiral Dot Globe (Precise spherical grid with concentric purple and white glowing dot lines & orbit rings)
+  | 'aurora_flow'            // Smart orb 1: flowing aurora light inside a glass sphere
+  | 'plasma_core'            // Smart orb 2: hot plasma core with orbiting rings and energy arcs
+  | 'galaxy_spiral'          // Smart orb 3: spiral galaxy of glowing stars
+  | 'pulse_ripple'           // Smart orb 4: sound-wave ripples and equalizer ring
+  | 'crystal_geo'            // Smart orb 5: rotating crystal geodesic sphere
+  | 'nebula_fluid';          // Smart orb 6: liquid morphing nebula
 
 export type OrbColorScheme = 'purple' | 'cyan' | 'rose' | 'mint' | 'amber';
 export type OrbRotationSpeed = 'slow' | 'normal' | 'fast';
@@ -205,13 +211,6 @@ export interface AppSettings {
   lastWeatherLon?: number;
   lastWeatherIsGPS?: boolean;
 
-  // Background Service & Always-On Wake Word & Custom Audio Triggers
-  foregroundServiceEnabled: boolean;
-  wakeWordEnabled: boolean;
-  wakeWordPhrase: string;
-  customTriggersEnabled: boolean;
-  customAudioTriggers: CustomAudioTrigger[];
-
   // Custom ZU-ID Account Persistence (Custom Username + Firebase Firestore)
   zuAccountId?: string;
   zuUsername?: string;
@@ -220,22 +219,6 @@ export interface AppSettings {
   zuToken?: string;
   zuVaultKey?: string;
   zuLastSyncedAt?: number;
-}
-
-export type CustomAudioTriggerKind = 'whistle' | 'snap' | 'custom';
-
-export interface CustomAudioTrigger {
-  id: string;
-  label: string;
-  kind: CustomAudioTriggerKind;
-  peakHz: number;
-  centroidHz: number;
-  tonalityRatio: number;
-  crestFactor: number;
-  rmsThreshold: number;
-  bandProfile: number[];
-  sensitivity: number;
-  createdAt: number;
 }
 
 export type ActiveTab = 'dashboard' | 'chat' | 'voice' | 'history' | 'settings' | 'updates' | 'image_creator';

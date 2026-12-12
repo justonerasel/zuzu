@@ -101,12 +101,10 @@ import {
   PermissionStatusState, 
   checkAllPermissions, 
   handlePermissionAction, 
-  openAndroidSettings,
-  openAndroidAppSettingsGuide, 
-  checkExactAlarmPermission,
-  openExactAlarmSettings
+  openAndroidAppSettingsGuide 
 } from '../utils/permission';
 import { ParticleOrb, OrbState } from './ParticleOrb';
+import AutomationPanel from './AutomationPanel';
 import { THEME_PRESETS, isValidHexColor, getThemeDetails } from '../utils/theme';
 import { User as FirebaseAuthUser } from 'firebase/auth';
 import {
@@ -121,14 +119,6 @@ import {
   pushActiveVaultToCloud,
   updateAuthenticatedUserProfile
 } from '../utils/userCloudVault';
-import {
-  syncBackgroundServicesWithSettings,
-  isForegroundServiceActive,
-  getForegroundServiceRestrictionReason,
-  setMicBusyForActiveSession
-} from '../utils/backgroundService';
-import { recordCustomAudioTrigger } from '../utils/audioTriggers';
-import type { CustomAudioTrigger, CustomAudioTriggerKind } from '../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -150,7 +140,6 @@ export type SettingsCategoryId =
   | 'orb_animation'
   | 'theme'
   | 'permissions'
-  | 'background_wake'
   | 'about_developer';
 
 interface CategoryCardInfo {
@@ -276,21 +265,6 @@ const CATEGORIES: CategoryCardInfo[] = [
     }
   },
   {
-    id: 'background_wake',
-    title: 'Background Service & Wake Word',
-    subtitle: 'Silent foreground service & Always-On "Wake up Zuzu" listener',
-    icon: Radio,
-    badge: 'Wake Word',
-    colorTheme: {
-      bg: 'bg-indigo-50/70 hover:bg-indigo-50',
-      border: 'border-indigo-200/80',
-      iconBg: 'bg-indigo-100 text-indigo-700',
-      iconColor: 'text-indigo-600',
-      pillBg: 'bg-indigo-100/80',
-      pillColor: 'text-indigo-700'
-    }
-  },
-  {
     id: 'about_developer',
     title: 'About & Developer',
     subtitle: `MD RASEL HOSSEN • Zuzu AI v${APP_VERSION} build info`,
@@ -314,6 +288,42 @@ const ORB_STYLES: Array<{
   desc: string;
   badge: string;
 }> = [
+  {
+    id: 'aurora_flow',
+    name: 'Aurora Flow',
+    desc: 'Glass sphere filled with flowing aurora light and soft ribbons',
+    badge: 'New'
+  },
+  {
+    id: 'plasma_core',
+    name: 'Plasma Core',
+    desc: 'Hot glowing core with orbiting rings and living energy arcs',
+    badge: 'New'
+  },
+  {
+    id: 'galaxy_spiral',
+    name: 'Galaxy',
+    desc: 'A spinning spiral galaxy of thousands of glowing stars',
+    badge: 'New'
+  },
+  {
+    id: 'pulse_ripple',
+    name: 'Pulse Ripple',
+    desc: 'Sound-wave ripples and a live equalizer ring around a bright sphere',
+    badge: 'New'
+  },
+  {
+    id: 'crystal_geo',
+    name: 'Crystal',
+    desc: 'Rotating crystal sphere made of glowing lines and light nodes',
+    badge: 'New'
+  },
+  {
+    id: 'nebula_fluid',
+    name: 'Nebula Fluid',
+    desc: 'Liquid layers of colour that morph and breathe like a nebula',
+    badge: 'New'
+  },
   {
     id: 'purple_spiral_globe',
     name: 'Purple Spiral Dot Globe',
@@ -339,6 +349,32 @@ const ORB_STYLES: Array<{
     badge: 'Wireframe Mesh'
   }
 ];
+
+function renderSmartOrbGlyph(styleId: OrbStyleId) {
+  const map: Record<string, [string, string, string]> = {
+    aurora_flow: ['#c4b5fd', '#7c3aed', '#1e1b4b'],
+    plasma_core: ['#fde68a', '#f472b6', '#4c1d95'],
+    galaxy_spiral: ['#ffffff', '#a855f7', '#1e1b4b'],
+    pulse_ripple: ['#ffffff', '#d946ef', '#312e81'],
+    crystal_geo: ['#e0f2fe', '#6366f1', '#1e1b4b'],
+    nebula_fluid: ['#fbcfe8', '#8b5cf6', '#2e1065']
+  };
+  const c = map[styleId] || map.aurora_flow;
+  const gid = `smartGlyph_${styleId}`;
+  return (
+    <svg viewBox="0 0 36 36" className="w-8 h-8" fill="none" aria-hidden="true">
+      <defs>
+        <radialGradient id={gid} cx="40%" cy="35%" r="75%">
+          <stop offset="0%" stopColor={c[0]} />
+          <stop offset="55%" stopColor={c[1]} />
+          <stop offset="100%" stopColor={c[2]} />
+        </radialGradient>
+      </defs>
+      <circle cx="18" cy="18" r="13" fill={`url(#${gid})`} />
+      <ellipse cx="18" cy="18" rx="16" ry="5.5" transform="rotate(-20 18 18)" stroke={c[0]} strokeOpacity="0.7" strokeWidth="1.1" />
+    </svg>
+  );
+}
 
 function renderOrbStyleGlyph(styleId: OrbStyleId, isSelected: boolean) {
   const strokeMain = isSelected ? '#4f46e5' : '#475569';
@@ -400,7 +436,7 @@ function renderOrbStyleGlyph(styleId: OrbStyleId, isSelected: boolean) {
         </svg>
       );
     default:
-      return <Disc className="w-7 h-7" style={{ color: strokeMain }} />;
+      return renderSmartOrbGlyph(styleId);
   }
 }
 
@@ -505,74 +541,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return () => window.removeEventListener('zuzu-workspace-switched', onWorkspaceSwitch);
   }, []);
 
-  // Background Service & Wake Word & Custom Audio Triggers State
-  const [wakeWordDraft, setWakeWordDraft] = useState(settings.wakeWordPhrase || 'wake up zuzu');
-  const [bgServiceStatus, setBgServiceStatus] = useState<string | null>(null);
-  const [fgsRestriction, setFgsRestriction] = useState<string | null>(() => getForegroundServiceRestrictionReason());
-  const [exactAlarmStatus, setExactAlarmStatus] = useState<{ canScheduleExactAlarms: boolean; requiresSetting: boolean } | null>(null);
-  const [recordingTriggerKind, setRecordingTriggerKind] = useState<CustomAudioTriggerKind | null>(null);
-  const [recordingProgress, setRecordingProgress] = useState(0);
-  const [customTriggerLabel, setCustomTriggerLabel] = useState('');
-
-  useEffect(() => {
-    if (activeCategory === 'background_wake') {
-      setFgsRestriction(getForegroundServiceRestrictionReason());
-      checkExactAlarmPermission().then(setExactAlarmStatus).catch(() => {});
-    }
-  }, [activeCategory, settings.foregroundServiceEnabled]);
-
-  const handleRecordAudioTrigger = async (kind: CustomAudioTriggerKind) => {
-    if (recordingTriggerKind) return;
-    setRecordingTriggerKind(kind);
-    setRecordingProgress(0);
-    setBgServiceStatus(
-      kind === 'whistle'
-        ? 'Listening (2.2s)... Please whistle clearly into your mic!'
-        : kind === 'snap'
-        ? 'Listening (2.2s)... Snap your fingers sharply near the mic!'
-        : 'Listening (2.2s)... Make your custom trigger sound now!'
-    );
-    playHapticSound('listen_start');
-    setMicBusyForActiveSession(true);
-
-    try {
-      const trigger = await recordCustomAudioTrigger(kind, customTriggerLabel, (pct) => {
-        setRecordingProgress(pct);
-      });
-      const existing = Array.isArray(settings.customAudioTriggers) ? settings.customAudioTriggers : [];
-      const nextTriggers: CustomAudioTrigger[] = [trigger, ...existing].slice(0, 8);
-      const updated = {
-        ...settings,
-        customTriggersEnabled: true,
-        customAudioTriggers: nextTriggers
-      };
-      onUpdateSettings({
-        customTriggersEnabled: true,
-        customAudioTriggers: nextTriggers
-      });
-      setCustomTriggerLabel('');
-      setBgServiceStatus(`Saved "${trigger.label}" (${trigger.peakHz} Hz) — active for silent background wake-up!`);
-      playHapticSound('message_sent');
-      await syncBackgroundServicesWithSettings(updated);
-    } catch (err: any) {
-      setBgServiceStatus(err?.message || 'Could not record audio trigger.');
-      playHapticSound('listen_stop');
-    } finally {
-      setRecordingTriggerKind(null);
-      setRecordingProgress(0);
-      setMicBusyForActiveSession(false);
-    }
-  };
-
-  const handleDeleteAudioTrigger = async (id: string) => {
-    const existing = Array.isArray(settings.customAudioTriggers) ? settings.customAudioTriggers : [];
-    const nextTriggers = existing.filter(t => t.id !== id);
-    const updated = { ...settings, customAudioTriggers: nextTriggers };
-    onUpdateSettings({ customAudioTriggers: nextTriggers });
-    setBgServiceStatus('Custom audio trigger removed.');
-    playHapticSound('listen_stop');
-    await syncBackgroundServicesWithSettings(updated);
-  };
 
   const refreshAllPermissions = async () => {
     setIsCheckingPermissions(true);
@@ -2256,7 +2224,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="flex items-center justify-between">
                     <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                       <Disc className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>Orb Visual Style (4 Styles)</span>
+                      <span>Orb Visual Style (10 Styles)</span>
                     </div>
                     <span className="text-[10px] font-mono text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-200 font-bold">
                       {ORB_STYLES.find(s => s.id === settings.orbStyle)?.badge}
@@ -2573,6 +2541,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </p>
                   </div>
 
+                  <AutomationPanel />
+
                   {/* Permissions Toolbar: On-demand re-check + App Settings */}
                   <div className="grid grid-cols-2 gap-2">
                     <button
@@ -2660,7 +2630,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           ? FileText
                           : def.category === 'alarms_reminders'
                           ? Clock
-                          : Radio;
+                          : Globe2;
 
                       return (
                         <div
@@ -2783,342 +2753,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             })()}
 
             {/* ----------------------------------------------------------- */}
-            {/* 8. BACKGROUND SERVICE & WAKE WORD SUB-PAGE                  */}
-            {/* ----------------------------------------------------------- */}
-            {activeCategory === 'background_wake' && (
-              <div className="space-y-3.5 animate-fade-in text-slate-800">
-                {/* 1. Silent Foreground Service & Battery Exemption */}
-                <div className="p-4 bg-white/95 border border-indigo-200 rounded-2xl shadow-xs space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <div className="w-8 h-8 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center">
-                        <Activity className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <div className="text-xs font-bold text-slate-800">Android Foreground Service</div>
-                        <div className="text-[10px] text-slate-500">100% silent persistent notification + WakeLock reliability</div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const nextVal = !settings.foregroundServiceEnabled;
-                        const updated = { ...settings, foregroundServiceEnabled: nextVal };
-                        onUpdateSettings({ foregroundServiceEnabled: nextVal });
-                        await syncBackgroundServicesWithSettings(updated);
-                        const restriction = getForegroundServiceRestrictionReason();
-                        setFgsRestriction(restriction);
-                        if (nextVal && restriction) {
-                          setBgServiceStatus(restriction);
-                        } else {
-                          setBgServiceStatus(
-                            nextVal
-                              ? isForegroundServiceActive()
-                                ? 'Silent background service active.'
-                                : 'Background service requested (standby).'
-                              : 'Background service paused.'
-                          );
-                        }
-                        playHapticSound('switch');
-                      }}
-                      className={`px-3 py-1 rounded-xl text-xs font-bold border transition-colors ${
-                        settings.foregroundServiceEnabled
-                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                          : 'bg-slate-100 text-slate-500 border-slate-200'
-                      }`}
-                    >
-                      {settings.foregroundServiceEnabled ? 'Active' : 'Off'}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-100 text-[11px]">
-                    <span className="text-slate-700 font-medium">
-                      Service Status:{' '}
-                      <strong className={fgsRestriction ? 'text-amber-700' : 'text-indigo-800'}>
-                        {isForegroundServiceActive()
-                          ? 'Running Silently'
-                          : fgsRestriction
-                          ? 'OS Restricted'
-                          : 'Standby'}
-                      </strong>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        openAndroidSettings('android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS');
-                        setBgServiceStatus('Opening Android Battery Optimization settings...');
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-700 font-bold text-[10px] hover:bg-indigo-100"
-                    >
-                      Ignore Battery Opt
-                    </button>
-                  </div>
-
-                  {fgsRestriction && (
-                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-bold">Background Service Notice</div>
-                        <p className="text-[10px] text-amber-800 leading-relaxed">{fgsRestriction}</p>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] gap-2">
-                    <div className="min-w-0">
-                      <div className="font-bold text-slate-800">Reminder Exact Alarms (Android 12+)</div>
-                      <div className="text-[10px] text-slate-500">
-                        {exactAlarmStatus?.requiresSetting
-                          ? 'Exact alarms restricted — reminders may fire slightly late unless allowed.'
-                          : 'Exact alarm scheduling enabled for reliable on-time reminders.'}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        openExactAlarmSettings();
-                        setBgServiceStatus('Opening Android Alarms & Reminders settings...');
-                        setTimeout(() => {
-                          checkExactAlarmPermission().then(setExactAlarmStatus).catch(() => {});
-                        }, 1500);
-                      }}
-                      className={`px-2.5 py-1 rounded-lg border font-bold text-[10px] flex-shrink-0 ${
-                        exactAlarmStatus?.requiresSetting
-                          ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      {exactAlarmStatus?.requiresSetting ? 'Allow Exact' : 'Check Alarms'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 2. Always-On Wake Word Listener */}
-                <div className="p-4 bg-white/95 border border-purple-200 rounded-2xl shadow-xs space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <div className="w-8 h-8 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center">
-                        <Mic className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <div className="text-xs font-bold text-slate-800">Always-On Wake Word</div>
-                        <div className="text-[10px] text-slate-500">Hands-free silent trigger even while using other tabs</div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const nextVal = !settings.wakeWordEnabled;
-                        const updated = { ...settings, wakeWordEnabled: nextVal };
-                        onUpdateSettings({ wakeWordEnabled: nextVal });
-                        await syncBackgroundServicesWithSettings(updated);
-                        setBgServiceStatus(nextVal ? 'Wake word listener started silently.' : 'Wake word listener stopped.');
-                        playHapticSound('switch');
-                      }}
-                      className={`px-3 py-1 rounded-xl text-xs font-bold border transition-colors ${
-                        settings.wakeWordEnabled
-                          ? 'bg-purple-600 text-white border-purple-600 shadow-xs'
-                          : 'bg-slate-100 text-slate-500 border-slate-200'
-                      }`}
-                    >
-                      {settings.wakeWordEnabled ? 'Listening' : 'Off'}
-                    </button>
-                  </div>
-
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={wakeWordDraft}
-                      onChange={(e) => setWakeWordDraft(e.target.value)}
-                      placeholder="Wake up Zuzu"
-                      className="flex-1 bg-slate-50 text-xs text-slate-800 px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:border-purple-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const clean = wakeWordDraft.trim() || 'wake up zuzu';
-                        setWakeWordDraft(clean);
-                        const updated = { ...settings, wakeWordPhrase: clean };
-                        onUpdateSettings({ wakeWordPhrase: clean });
-                        await syncBackgroundServicesWithSettings(updated);
-                        setBgServiceStatus(`Wake phrase updated to "${clean}"`);
-                        playHapticSound('message_sent');
-                      }}
-                      className="px-3 py-2 rounded-xl bg-purple-600 text-white text-xs font-bold hover:bg-purple-700"
-                    >
-                      Save
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      window.dispatchEvent(
-                        new CustomEvent('zuzu-wake-word-triggered', {
-                          detail: { triggerType: 'voice', transcript: settings.wakeWordPhrase || 'Wake up Zuzu', remainingCommand: '' }
-                        })
-                      );
-                    }}
-                    className="w-full py-2 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 text-[11px] font-bold"
-                  >
-                    Test Wake Word Trigger ("{settings.wakeWordPhrase || 'Wake up Zuzu'}")
-                  </button>
-
-                  <p className="text-[10px] text-slate-500 leading-relaxed">
-                    Say <strong>"{settings.wakeWordPhrase || 'Wake up Zuzu'}"</strong> or <strong>"Hey Zuzu"</strong> to activate, and <strong>"Bye Zuzu"</strong> / <strong>"Sleep Zuzu"</strong> to pause hands-free listening. On Android 14+, background microphone wake works while Zuzu AI is running in foreground/minimized mode (OS restricts auto-starting microphone services on cold boot). Offline Bangla speech errors automatically fall back to Gemini Cloud Transcription.
-                  </p>
-                </div>
-
-                {/* 3. Custom Audio Triggers (Mouth Whistle & Finger Snap Detection) */}
-                <div className="p-4 bg-white/95 border border-indigo-200 rounded-2xl shadow-xs space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <div className="w-8 h-8 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center">
-                        <Volume2 className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <div className="text-xs font-bold text-slate-800">Custom Audio Triggers (Whistle / Snap)</div>
-                        <div className="text-[10px] text-slate-500">Wake Zuzu silently with a mouth whistle (শিস) or finger snap</div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const nextVal = !(settings.customTriggersEnabled !== false);
-                        const updated = { ...settings, customTriggersEnabled: nextVal };
-                        onUpdateSettings({ customTriggersEnabled: nextVal });
-                        await syncBackgroundServicesWithSettings(updated);
-                        setBgServiceStatus(nextVal ? 'Custom whistle & snap detection active.' : 'Custom audio triggers paused.');
-                        playHapticSound('switch');
-                      }}
-                      className={`px-3 py-1 rounded-xl text-xs font-bold border transition-colors ${
-                        settings.customTriggersEnabled !== false
-                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                          : 'bg-slate-100 text-slate-500 border-slate-200'
-                      }`}
-                    >
-                      {settings.customTriggersEnabled !== false ? 'Active' : 'Off'}
-                    </button>
-                  </div>
-
-                  <input
-                    type="text"
-                    value={customTriggerLabel}
-                    onChange={(e) => setCustomTriggerLabel(e.target.value)}
-                    placeholder="Optional trigger name (e.g. My Whistle, Double Snap)"
-                    className="w-full bg-slate-50 text-xs text-slate-800 px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-400"
-                  />
-
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      disabled={Boolean(recordingTriggerKind)}
-                      onClick={() => handleRecordAudioTrigger('whistle')}
-                      className="py-2 px-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-900 border border-indigo-200 text-[11px] font-bold flex flex-col items-center gap-1 transition-colors"
-                    >
-                      <Mic className={`w-3.5 h-3.5 text-indigo-600 ${recordingTriggerKind === 'whistle' ? 'animate-ping' : ''}`} />
-                      <span>Whistle (শিস)</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(recordingTriggerKind)}
-                      onClick={() => handleRecordAudioTrigger('snap')}
-                      className="py-2 px-2 rounded-xl bg-purple-50 hover:bg-purple-100 disabled:opacity-50 text-purple-900 border border-purple-200 text-[11px] font-bold flex flex-col items-center gap-1 transition-colors"
-                    >
-                      <Zap className={`w-3.5 h-3.5 text-purple-600 ${recordingTriggerKind === 'snap' ? 'animate-ping' : ''}`} />
-                      <span>Finger Snap</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(recordingTriggerKind)}
-                      onClick={() => handleRecordAudioTrigger('custom')}
-                      className="py-2 px-2 rounded-xl bg-slate-50 hover:bg-slate-100 disabled:opacity-50 text-slate-800 border border-slate-200 text-[11px] font-bold flex flex-col items-center gap-1 transition-colors"
-                    >
-                      <Plus className={`w-3.5 h-3.5 text-slate-600 ${recordingTriggerKind === 'custom' ? 'animate-spin' : ''}`} />
-                      <span>Custom Sound</span>
-                    </button>
-                  </div>
-
-                  {recordingTriggerKind && (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[10px] font-bold text-indigo-700">
-                        <span>Recording {recordingTriggerKind} acoustic signature...</span>
-                        <span>{recordingProgress}%</span>
-                      </div>
-                      <div className="w-full h-2 rounded-full bg-indigo-100 overflow-hidden">
-                        <div
-                          className="h-full bg-gradient-to-r from-indigo-500 to-purple-600 transition-all duration-100"
-                          style={{ width: `${recordingProgress}%` }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {Array.isArray(settings.customAudioTriggers) && settings.customAudioTriggers.length > 0 ? (
-                    <div className="space-y-2 pt-1 border-t border-slate-100">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                        Saved Audio Triggers ({settings.customAudioTriggers.length})
-                      </div>
-                      {settings.customAudioTriggers.map(trig => (
-                        <div
-                          key={trig.id}
-                          className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-xs font-bold text-slate-800 truncate flex items-center gap-1.5">
-                              <span>{trig.label}</span>
-                              <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 uppercase">
-                                {trig.kind}
-                              </span>
-                            </div>
-                            <div className="text-[10px] text-slate-500 font-mono">
-                              Peak {trig.peakHz} Hz • Crest {trig.crestFactor}x
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 flex-shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                window.dispatchEvent(
-                                  new CustomEvent('zuzu-wake-word-triggered', {
-                                    detail: { triggerType: trig.kind, triggerLabel: trig.label, transcript: trig.label, remainingCommand: '' }
-                                  })
-                                );
-                              }}
-                              className="p-1.5 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-700 transition-colors"
-                              title="Test Trigger Response"
-                            >
-                              <Play className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteAudioTrigger(trig.id)}
-                              className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 transition-colors"
-                              title="Delete Trigger"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="p-2.5 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-[11px] text-slate-500 text-center">
-                      No custom sound triggers saved yet. Tap Whistle (শিস) or Finger Snap above to record yours!
-                    </div>
-                  )}
-
-                  {bgServiceStatus && (
-                    <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-900 font-medium">
-                      {bgServiceStatus}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* ----------------------------------------------------------- */}
-            {/* 9. ABOUT & DEVELOPER SUB-PAGE (Requirement 11)              */}
+            {/* 8. ABOUT & DEVELOPER SUB-PAGE (Requirement 11)              */}
             {/* ----------------------------------------------------------- */}
             {activeCategory === 'about_developer' && (
               <div className="space-y-4 animate-fade-in text-slate-800">

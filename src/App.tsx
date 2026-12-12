@@ -21,10 +21,15 @@ import { ImageCreatorView } from './components/ImageCreatorView';
 import { FirstLaunchPermissionModal } from './components/FirstLaunchPermissionModal';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { ForceUpdateOverlay, ForceUpdatePayload } from './components/ForceUpdateOverlay';
-import { stopSpeaking, playHapticSound, resumeAudioContextOnGesture } from './utils/audio';
+import {
+  stopSpeaking,
+  resumeAudioContextOnGesture,
+  setSpeakingMuted,
+  setVoiceModeQuiet
+} from './utils/audio';
 import { apiFetch, APP_VERSION, APP_VERSION_CODE } from './utils/apiConfig';
-import { syncBackgroundServicesWithSettings } from './utils/backgroundService';
-import { checkMicrophonePermission, getNativeZuzuPlugin } from './utils/permission';
+import { getNativeZuzuPlugin } from './utils/permission';
+import { forceCancelAllVoiceCapture } from './utils/speech';
 import {
   computeNextRecurringTriggerMs,
   getRemindersList,
@@ -90,19 +95,11 @@ export default function App() {
     onResume?: () => void;
   }>({ isOpen: false });
 
-  // Initialize, configure edge-to-edge StatusBar, sync native mic status, sync AlarmManager reminders, check Force Update & migrate history
+  // Initialize, configure edge-to-edge StatusBar, sync AlarmManager reminders, check Force Update & migrate history
   useEffect(() => {
     performHistoryMigration();
     updateCounts();
     syncRemindersToNative().catch(() => {});
-
-    checkMicrophonePermission()
-      .then((perm) => {
-        if (perm === 'granted') {
-          syncBackgroundServicesWithSettings(getAppSettings());
-        }
-      })
-      .catch(() => {});
 
     if (Capacitor.isNativePlatform()) {
       StatusBar.setOverlaysWebView({ overlay: true }).catch(() => {});
@@ -175,38 +172,6 @@ export default function App() {
     return () => window.removeEventListener('zuzu-workspace-switched', onWorkspaceSwitched);
   }, []);
 
-  // Sync Foreground Service, Always-On Wake Word & Custom Audio Triggers with Settings
-  useEffect(() => {
-    syncBackgroundServicesWithSettings(settings);
-  }, [
-    settings.foregroundServiceEnabled,
-    settings.wakeWordEnabled,
-    settings.wakeWordPhrase,
-    settings.customTriggersEnabled,
-    settings.customAudioTriggers,
-    settings.recognitionLanguage
-  ]);
-
-  // Listen for Always-On Wake Word, Mouth Whistle (শিস) & Finger Snap triggers — immediately open listening without greeting speech
-  useEffect(() => {
-    const onWakeTriggered = (e: Event) => {
-      const detail = (e as CustomEvent)?.detail || {};
-      const remaining = typeof detail.remainingCommand === 'string' ? detail.remainingCommand.trim() : '';
-
-      playHapticSound('listen_start');
-      setIsVoiceMinimized(false);
-      setActiveTab('voice');
-
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent('zuzu-auto-start-voice', {
-          detail: { remainingCommand: remaining }
-        }));
-      }, 90);
-    };
-
-    window.addEventListener('zuzu-wake-word-triggered', onWakeTriggered);
-    return () => window.removeEventListener('zuzu-wake-word-triggered', onWakeTriggered);
-  }, []);
 
   // Auto-sync authenticated user's private Firebase Cloud vault in background when local data changes
   useEffect(() => {
@@ -335,7 +300,11 @@ export default function App() {
   };
 
   const handleCloseMinimizedVoice = () => {
+    window.dispatchEvent(new CustomEvent('zuzu-voice-stop'));
+    forceCancelAllVoiceCapture();
     stopSpeaking();
+    setSpeakingMuted(false);
+    setVoiceModeQuiet('voiceview', false);
     setIsVoiceMinimized(false);
   };
 
@@ -399,16 +368,19 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'voice' && (
-          <VoiceView
-            settings={settings}
-            onUpdateSettings={handleUpdateSettings}
-            onMinimize={handleMinimizeVoice}
-            onOpenHistory={() => handleSelectTab('history')}
-            currentSession={currentVoiceSession}
-            setCurrentSession={setCurrentVoiceSession}
-            onRequestApiKeyModal={(actionName, onResume) => setApiKeyModalConfig({ isOpen: true, actionName, onResume })}
-          />
+        {(activeTab === 'voice' || isVoiceMinimized) && (
+          <div className={activeTab === 'voice' ? 'flex-1 flex flex-col overflow-hidden h-full' : 'hidden'}>
+            <VoiceView
+              settings={settings}
+              onUpdateSettings={handleUpdateSettings}
+              onMinimize={handleMinimizeVoice}
+              onCancelSession={() => setIsVoiceMinimized(false)}
+              onOpenHistory={() => handleSelectTab('history')}
+              currentSession={currentVoiceSession}
+              setCurrentSession={setCurrentVoiceSession}
+              onRequestApiKeyModal={(actionName, onResume) => setApiKeyModalConfig({ isOpen: true, actionName, onResume })}
+            />
+          </div>
         )}
 
         {activeTab === 'history' && (
@@ -475,6 +447,8 @@ export default function App() {
           resumeAudioContextOnGesture();
           if (activeTab === 'voice') {
             window.dispatchEvent(new CustomEvent('zuzu-voice-orb-toggle'));
+          } else if (isVoiceMinimized) {
+            handleMaximizeVoice();
           } else {
             handleSelectTab('voice');
             setTimeout(() => {
@@ -483,7 +457,11 @@ export default function App() {
           }
         }}
         onMicHoldCancel={() => {
+          window.dispatchEvent(new CustomEvent('zuzu-voice-stop'));
+          forceCancelAllVoiceCapture();
           stopSpeaking();
+          setSpeakingMuted(false);
+          setVoiceModeQuiet('voiceview', false);
           setIsVoiceMinimized(false);
           setCurrentVoiceSession(null);
         }}

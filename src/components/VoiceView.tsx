@@ -1,16 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { detectVoiceActionIntentSmart } from '../utils/smartIntent';
 import {
-  Mic,
-  Square,
+  Volume2,
+  VolumeX,
   Minimize2,
-  Repeat,
-  Radio,
   AlertCircle,
   X,
   History,
-  Send,
-  Globe2,
-  ExternalLink
+  Send
 } from 'lucide-react';
 import { AppSettings, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
@@ -22,31 +19,34 @@ import {
 import {
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
-  detectVoiceActionIntent,
   PendingReminderClarification,
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
-import { playHapticSound, resumeAudioContextOnGesture, speakText, stopSpeaking } from '../utils/audio';
+import {
+  resumeAudioContextOnGesture,
+  setSpeakingMuted,
+  setVoiceModeQuiet,
+  speakText,
+  stopSpeaking
+} from '../utils/audio';
 import { saveVoiceSession, getMemories, saveMemory } from '../utils/storage';
 import {
   checkMicrophonePermission,
   requestMicrophonePermission,
-  getNativeZuzuPlugin,
   MicrophonePermissionState,
   openAndroidAppSettingsGuide
 } from '../utils/permission';
 import { MicrophonePermissionModal } from './MicrophonePermissionModal';
 import { executeConfirmedMessageIntent } from './NotesRemindersModal';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
-import { startVoiceCapture, VoiceCaptureController } from '../utils/speech';
+import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { ParticleOrb, OrbState } from './ParticleOrb';
-import { setMicBusyForActiveSession } from '../utils/backgroundService';
-import { formatSourcePublicationTime } from '../utils/sourceFormat';
 
 interface VoiceViewProps {
   settings: AppSettings;
   onUpdateSettings: (settings: Partial<AppSettings>) => void;
   onMinimize: () => void;
+  onCancelSession?: () => void;
   onOpenHistory?: () => void;
   currentSession: VoiceSession | null;
   setCurrentSession: React.Dispatch<React.SetStateAction<VoiceSession | null>>;
@@ -57,6 +57,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   settings,
   onUpdateSettings,
   onMinimize,
+  onCancelSession,
   onOpenHistory,
   currentSession,
   setCurrentSession,
@@ -83,13 +84,18 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   const aiAbortControllerRef = useRef<AbortController | null>(null);
   const pendingClarificationRef = useRef<PendingReminderClarification | null>(null);
   const suppressContinuousOnceRef = useRef(false);
-  const isContinuousRef = useRef(settings.continuousListening);
+  const isContinuousRef = useRef(true); // the conversation always continues until the person stops it
+  const isMutedRef = useRef(false);
+  const [isMuted, setIsMuted] = useState(false);
   const activeIdentityRef = useRef(settings.activeIdentity);
   const settingsRef = useRef(settings);
   const sessionRef = useRef(currentSession);
   const isCancelledRef = useRef(false);
   const isStartingRef = useRef(false);
+  const isProcessingRef = useRef(false);
+  const emptyRetryCountRef = useRef(0);
   const continuousRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const emptyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleUserVoiceInputRef = useRef<(spokenText: string) => void>(() => {});
   const ensurePermissionAndStartRef = useRef<() => void>(() => {});
   const toggleOrbStateRef = useRef<() => void>(() => {});
@@ -97,7 +103,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   // Sync refs with latest props
   useEffect(() => {
     settingsRef.current = settings;
-    isContinuousRef.current = settings.continuousListening;
+    isContinuousRef.current = true;
     activeIdentityRef.current = settings.activeIdentity;
   }, [settings]);
 
@@ -105,18 +111,50 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     sessionRef.current = currentSession;
   }, [currentSession]);
 
+  // Respect Android background microphone restrictions when app enters background
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (continuousRestartTimerRef.current) {
+          clearTimeout(continuousRestartTimerRef.current);
+          continuousRestartTimerRef.current = null;
+        }
+        if (emptyRetryTimerRef.current) {
+          clearTimeout(emptyRetryTimerRef.current);
+          emptyRetryTimerRef.current = null;
+        }
+        if (captureControllerRef.current) {
+          captureControllerRef.current.cancel();
+          captureControllerRef.current = null;
+        }
+        forceCancelAllVoiceCapture();
+        setIsListening(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   // Cleanup active voice capture and in-flight requests on unmount
   useEffect(() => {
     return () => {
+      isCancelledRef.current = true;
       if (continuousRestartTimerRef.current) {
         clearTimeout(continuousRestartTimerRef.current);
         continuousRestartTimerRef.current = null;
+      }
+      if (emptyRetryTimerRef.current) {
+        clearTimeout(emptyRetryTimerRef.current);
+        emptyRetryTimerRef.current = null;
       }
       aiAbortControllerRef.current?.abort();
       aiAbortControllerRef.current = null;
       captureControllerRef.current?.cancel();
       captureControllerRef.current = null;
-      setMicBusyForActiveSession(false);
+      forceCancelAllVoiceCapture();
+      stopSpeaking();
+      setSpeakingMuted(false);
+      setVoiceModeQuiet('voiceview', false);
     };
   }, []);
 
@@ -165,6 +203,10 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
 
   // Start Speech Recognition via native Android SpeechRecognizer + Web Speech fallback
   const startListening = async () => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      setIsListening(false);
+      return;
+    }
     setHasError(false);
     setErrorNotice(null);
     isCancelledRef.current = false;
@@ -173,9 +215,14 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       clearTimeout(continuousRestartTimerRef.current);
       continuousRestartTimerRef.current = null;
     }
+    if (emptyRetryTimerRef.current) {
+      clearTimeout(emptyRetryTimerRef.current);
+      emptyRetryTimerRef.current = null;
+    }
     stopSpeaking();
     setIsSpeaking(false);
     setIsProcessing(false);
+    isProcessingRef.current = false;
 
     if (aiAbortControllerRef.current) {
       aiAbortControllerRef.current.abort();
@@ -192,7 +239,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     try {
       setStatusMessage('Preparing microphone...');
       setIsListening(true);
-      setMicBusyForActiveSession(true);
       const controller = await startVoiceCapture({
         language: latestSettings.recognitionLanguage || 'auto',
         onStart: () => {
@@ -211,11 +257,11 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         onResult: (finalText) => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setIsListening(false);
           setTranscript(finalText);
           if (!isCancelledRef.current && finalText.trim().length > 0) {
-            handleUserVoiceInput(finalText.trim());
+            emptyRetryCountRef.current = 0;
+            void handleUserVoiceInput(finalText.trim());
           } else {
             setHasError(false);
             setErrorNotice(null);
@@ -225,11 +271,32 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         onEmptyEnd: () => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setIsListening(false);
           setIsProcessing(false);
+          isProcessingRef.current = false;
           setIsSpeaking(false);
-          if (!isCancelledRef.current) {
+          if (
+            !isCancelledRef.current &&
+            !suppressContinuousOnceRef.current &&
+            !(typeof document !== 'undefined' && document.hidden) &&
+            emptyRetryCountRef.current < 2
+          ) {
+            emptyRetryCountRef.current += 1;
+            setHasError(false);
+            setErrorNotice(null);
+            setStatusMessage('Listening to your voice...');
+            emptyRetryTimerRef.current = setTimeout(() => {
+              emptyRetryTimerRef.current = null;
+              if (
+                !isCancelledRef.current &&
+                !suppressContinuousOnceRef.current &&
+                !(typeof document !== 'undefined' && document.hidden)
+              ) {
+                void startListening();
+              }
+            }, 650);
+          } else if (!isCancelledRef.current) {
+            emptyRetryCountRef.current = 0;
             setHasError(false);
             setErrorNotice(null);
             setStatusMessage("I didn't hear anything, tap to try again");
@@ -238,7 +305,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         onPermissionDenied: async () => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setIsListening(false);
           setHasError(true);
           try {
@@ -254,9 +320,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         onError: (msg) => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setIsListening(false);
           setIsProcessing(false);
+          isProcessingRef.current = false;
           setIsSpeaking(false);
           setHasError(true);
           setErrorNotice(msg || 'Speech recognition failed. Tap the orb to try again.');
@@ -272,9 +338,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     } catch (err: any) {
       sessionEnded = true;
       captureControllerRef.current = null;
-      setMicBusyForActiveSession(false);
       setIsListening(false);
       setIsProcessing(false);
+      isProcessingRef.current = false;
       setIsSpeaking(false);
       setHasError(true);
       setErrorNotice(err?.message || 'Microphone activation failed');
@@ -362,14 +428,20 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     };
   }, []);
 
-  // Stop/Cancel action: stops listening, speaking, and pending AI streams immediately
+  // Stop/Cancel action: stops listening, speaking, and pending AI/transcription/TTS immediately
   const handleCancel = () => {
     isCancelledRef.current = true;
     isStartingRef.current = false;
+    isProcessingRef.current = false;
     suppressContinuousOnceRef.current = true;
+    emptyRetryCountRef.current = 0;
     if (continuousRestartTimerRef.current) {
       clearTimeout(continuousRestartTimerRef.current);
       continuousRestartTimerRef.current = null;
+    }
+    if (emptyRetryTimerRef.current) {
+      clearTimeout(emptyRetryTimerRef.current);
+      emptyRetryTimerRef.current = null;
     }
     if (aiAbortControllerRef.current) {
       aiAbortControllerRef.current.abort();
@@ -379,23 +451,49 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       captureControllerRef.current.cancel();
       captureControllerRef.current = null;
     }
-    setMicBusyForActiveSession(false);
-    setIsListening(false);
+    forceCancelAllVoiceCapture();
     stopSpeaking();
+    setSpeakingMuted(false);
+    isMutedRef.current = false;
+    setIsMuted(false);
+    setIsListening(false);
     setIsSpeaking(false);
     setIsProcessing(false);
     setHasError(false);
     setErrorNotice(null);
+    setPendingMessageDraft(null);
+    setVoiceModeQuiet('voiceview', false);
     setStatusMessage('Voice interaction stopped.');
-    playHapticSound('listen_stop');
+    onCancelSession?.();
   };
 
-  // Speak response using free Android native TextToSpeech / browser SpeechSynthesis
+  // Hold on the bottom microphone button or closing minimized overlay ends the conversation
+  useEffect(() => {
+    const onStop = () => handleCancel();
+    window.addEventListener('zuzu-voice-stop', onStop);
+    return () => window.removeEventListener('zuzu-voice-stop', onStop);
+  }, []);
+
+  // Keep all app-generated UI/haptic/notification sounds muted while Voice Mode is active, and restore preference afterward
+  const isVoiceConversationActive = isListening || isProcessing || isSpeaking || isMuted;
+  useEffect(() => {
+    setVoiceModeQuiet('voiceview', isVoiceConversationActive);
+  }, [isVoiceConversationActive]);
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMutedRef.current;
+    isMutedRef.current = nextMuted;
+    setIsMuted(nextMuted);
+    setSpeakingMuted(nextMuted);
+  };
+
+  // Speak response using human Gemini TTS or free Android native TextToSpeech / browser SpeechSynthesis
   const speakZuzuResponse = (
     responseText: string,
     targetIdentity: VoiceIdentity,
     onFinishCallback?: () => void
   ) => {
+    if (isCancelledRef.current) return;
     const latestSettings = settingsRef.current;
     const resolved = resolveGeminiVoiceForSettings(latestSettings.geminiVoiceName, targetIdentity);
     const voiceName =
@@ -425,17 +523,22 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         if (
           isContinuousRef.current &&
           !isCancelledRef.current &&
-          !suppressContinuousOnceRef.current
+          !suppressContinuousOnceRef.current &&
+          !(typeof document !== 'undefined' && document.hidden)
         ) {
           if (continuousRestartTimerRef.current) {
             clearTimeout(continuousRestartTimerRef.current);
           }
           continuousRestartTimerRef.current = setTimeout(() => {
             continuousRestartTimerRef.current = null;
-            if (!isCancelledRef.current && !suppressContinuousOnceRef.current) {
+            if (
+              !isCancelledRef.current &&
+              !suppressContinuousOnceRef.current &&
+              !(typeof document !== 'undefined' && document.hidden)
+            ) {
               void startListening();
             }
-          }, 500);
+          }, 320);
         }
       },
       onError: (err) => {
@@ -458,8 +561,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
 
   // Core Voice Input Processing
   const handleUserVoiceInput = async (spokenText: string) => {
-    if (!spokenText.trim()) return;
+    if (!spokenText.trim() || isCancelledRef.current || isProcessingRef.current) return;
 
+    isProcessingRef.current = true;
     setHasError(false);
     setErrorNotice(null);
     setIsProcessing(true);
@@ -474,7 +578,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       const sleepIntent = detectSleepStopIntent(spokenText, latestSettings.assistantNickname || 'Zuzu');
       if (sleepIntent.isSleepCommand) {
         suppressContinuousOnceRef.current = true;
-        playHapticSound('listen_stop');
         appendVoiceMessage({
           sender: 'user',
           text: spokenText,
@@ -490,7 +593,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         setIsProcessing(false);
         setAiReplyText(sleepIntent.confirmationSpoken);
         speakZuzuResponse(sleepIntent.confirmationSpoken, currentId, () => {
-          setStatusMessage('Standby mode • Say "Wake up Zuzu" anytime');
+          setStatusMessage('Standby mode • Tap orb anytime');
         });
         return;
       }
@@ -505,7 +608,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           pendingClarificationRef.current
         );
         pendingClarificationRef.current = resolved.pendingClarification || null;
-        playHapticSound('message_sent');
         appendVoiceMessage({
           sender: 'user',
           text: spokenText,
@@ -531,7 +633,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       if (switchIntent.isSwitchCommand && switchIntent.targetIdentity) {
         const newIdentity = switchIntent.targetIdentity;
         const newVoice = getDefaultGeminiVoiceForIdentity(newIdentity).id;
-        playHapticSound('switch');
 
         onUpdateSettings({ activeIdentity: newIdentity, geminiVoiceName: newVoice });
         activeIdentityRef.current = newIdentity;
@@ -578,9 +679,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       }
 
       // 1.2 Natural Language Voice Command Action Intents (Apps, Notes CRUD, Reminders Lifecycle, Messages)
-      const actionIntent = detectVoiceActionIntent(spokenText);
+      const actionIntent = await detectVoiceActionIntentSmart(spokenText, settingsRef.current.customGeminiApiKey);
+      if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
-        playHapticSound('message_sent');
         if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
           pendingClarificationRef.current = actionIntent.pendingClarification;
         }
@@ -714,6 +815,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       setErrorNotice(err?.message || 'Failed to get AI voice response.');
       setStatusMessage('Error • Tap orb to retry');
     } finally {
+      isProcessingRef.current = false;
       aiAbortControllerRef.current = null;
     }
   };
@@ -725,35 +827,8 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     if (isListening || isSpeaking || isProcessing || isStartingRef.current || captureControllerRef.current !== null) {
       handleCancel();
     } else {
+      emptyRetryCountRef.current = 0;
       void ensurePermissionAndStart();
-    }
-  };
-
-  // Toggle Continuous Listening
-  const handleToggleContinuous = () => {
-    const updated = !settings.continuousListening;
-    onUpdateSettings({ continuousListening: updated });
-    playHapticSound('message_sent');
-  };
-
-  // Manual Identity Switch Button
-  const handleManualSwitch = () => {
-    const target: VoiceIdentity = settings.activeIdentity === 'male' ? 'female' : 'male';
-    const resolved = resolveGeminiVoiceForSettings(settings.geminiVoiceName, target);
-    const nextVoice =
-      resolved.gender === target ? resolved.id : getDefaultGeminiVoiceForIdentity(target).id;
-    playHapticSound('switch');
-    onUpdateSettings({ activeIdentity: target, geminiVoiceName: nextVoice });
-    setStatusMessage(`Switched to ${VOICE_IDENTITIES[target].name}.`);
-  };
-
-  const handleOpenSourceLink = (e: React.MouseEvent, url: string) => {
-    const nativePlugin = getNativeZuzuPlugin();
-    if (nativePlugin?.openExternalUrl) {
-      e.preventDefault();
-      nativePlugin.openExternalUrl({ url }).catch(() => {
-        window.open(url, '_blank', 'noopener,noreferrer');
-      });
     }
   };
 
@@ -769,54 +844,18 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
 
   return (
     <div className="flex-1 flex flex-col h-full bg-gradient-to-b from-[#eef0fc] via-[#f5f3ff] to-[#faf8ff] text-slate-800 relative overflow-hidden select-none">
-      {/* Top Controls bar within Voice View */}
-      <div className="px-5 py-3.5 flex items-center justify-between z-20 border-b border-white/60 bg-white/40 backdrop-blur-md">
-        <button
-          onClick={handleManualSwitch}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-all ${
-            settings.activeIdentity === 'female'
-              ? 'bg-purple-100/80 text-purple-700 border-purple-200 shadow-sm'
-              : 'bg-indigo-100/80 text-indigo-700 border-indigo-200 shadow-sm'
-          }`}
-          title="Tap to switch identity"
-        >
-          <span>{settings.activeIdentity === 'female' ? '♀ Female Zuzu' : '♂ Male Zuzu'}</span>
-          <Repeat className="w-3 h-3 ml-0.5 opacity-60" />
-        </button>
-
-        <div className="flex items-center gap-2">
+      {/* Top bar: only the history button */}
+      {onOpenHistory && (
+        <div className="absolute top-3 right-4 z-20">
           <button
-            onClick={handleToggleContinuous}
-            className={`px-3 py-1.5 rounded-full text-[11px] font-semibold border flex items-center gap-1.5 transition-all ${
-              settings.continuousListening
-                ? 'bg-emerald-100 text-emerald-800 border-emerald-300 shadow-sm'
-                : 'bg-white/80 text-slate-600 border-slate-200'
-            }`}
-            title="Toggle Continuous Listening"
+            onClick={onOpenHistory}
+            className="p-2 rounded-full bg-white/80 hover:bg-white text-slate-600 border border-slate-200/80 shadow-sm transition-colors"
+            title="History"
           >
-            <Radio className={`w-3 h-3 ${settings.continuousListening ? 'animate-pulse text-emerald-600' : 'text-slate-400'}`} />
-            <span>Continuous: {settings.continuousListening ? 'ON' : 'OFF'}</span>
-          </button>
-
-          {onOpenHistory && (
-            <button
-              onClick={onOpenHistory}
-              className="p-1.5 rounded-full bg-white/80 hover:bg-white text-slate-600 border border-slate-200/80 shadow-sm transition-colors"
-              title="Voice & Chat History"
-            >
-              <History className="w-4 h-4" />
-            </button>
-          )}
-
-          <button
-            onClick={onMinimize}
-            className="p-1.5 rounded-full bg-white/80 hover:bg-white text-slate-600 border border-slate-200/80 shadow-sm transition-colors"
-            title="Minimize to Floating Assistant"
-          >
-            <Minimize2 className="w-4 h-4" />
+            <History className="w-4 h-4" />
           </button>
         </div>
-      </div>
+      )}
 
       {/* Main Center Stage: 3D Holographic Particle Orb */}
       <div className="flex-1 flex flex-col items-center justify-center px-4 py-2 relative z-10 overflow-y-auto">
@@ -830,7 +869,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
             rotationSpeed={settings.orbRotationSpeed}
             glowIntensity={settings.orbGlowIntensity}
             particleDensity={settings.orbParticleDensity}
-            size={265}
+            size={320}
             onClick={() => {
               resumeAudioContextOnGesture();
               if (
@@ -842,132 +881,32 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
               ) {
                 handleCancel();
               } else {
+                emptyRetryCountRef.current = 0;
                 void ensurePermissionAndStart();
               }
             }}
           />
 
-          <div className={`mt-3 inline-flex items-center gap-2 px-4 py-1.5 rounded-full border shadow-sm text-xs font-semibold ${
-            currentOrbState === 'error'
-              ? 'bg-rose-50 border-rose-200 text-rose-800'
-              : 'bg-white/80 border-white text-slate-700'
-          }`}>
-            <span
-              className={`w-2 h-2 rounded-full ${
-                isListening
-                  ? 'bg-emerald-500 animate-ping'
-                  : isSpeaking
-                  ? 'bg-purple-600 animate-pulse'
-                  : isProcessing
-                  ? 'bg-amber-500 animate-spin'
-                  : hasError
-                  ? 'bg-rose-500 animate-pulse'
-                  : 'bg-slate-400'
-              }`}
-            />
-            <span className="tracking-wide">
-              {isListening
-                ? 'LISTENING... • TAP TO STOP'
-                : isSpeaking
-                ? 'SPEAKING... • TAP TO STOP'
-                : isProcessing
-                ? 'THINKING... • TAP TO STOP'
-                : hasError
-                ? 'ERROR • TAP ORB TO RETRY'
-                : statusMessage === "I didn't hear anything, tap to try again"
-                ? "I didn't hear anything, tap to try again"
-                : 'ZUZU AI ACTIVE • TAP ORB TO SPEAK'}
-            </span>
-          </div>
-
-          {/* Always-visible real state & error debug readout */}
-          <div
-            data-testid="voice-orb-debug-status"
-            className={`mt-1.5 px-3 py-1 rounded-lg text-[11px] font-mono text-center max-w-xs break-words ${
-              currentOrbState === 'error'
-                ? 'bg-rose-50/95 border border-rose-200 text-rose-700'
-                : 'text-slate-600'
+          <p
+            className={`mt-2 text-sm font-semibold tracking-wide ${
+              currentOrbState === 'error' ? 'text-rose-600' : 'text-slate-500'
             }`}
           >
-            <span className="font-bold">
-              State:{' '}
-              {currentOrbState === 'idle'
-                ? 'Idle'
-                : currentOrbState === 'listening'
-                ? 'Listening'
-                : currentOrbState === 'thinking'
-                ? 'Thinking'
-                : currentOrbState === 'speaking'
-                ? 'Speaking'
-                : 'Error'}
-            </span>
-            {currentOrbState === 'error' && errorNotice ? (
-              <span className="block text-[10px] text-rose-600 mt-0.5">{errorNotice}</span>
-            ) : null}
-          </div>
-
-          <div className="mt-1.5 text-center">
-            <p className="text-[11px] text-slate-500">
-              Personality: <span className="font-semibold text-slate-700">{currentPersonality.name}</span>
-            </p>
-          </div>
+            {isListening
+              ? 'শুনছি...'
+              : isSpeaking
+              ? isMuted
+                ? 'বলছি... (মিউট)'
+                : 'বলছি...'
+              : isProcessing
+              ? 'ভাবছি...'
+              : isMuted
+              ? 'মিউট করা আছে'
+              : hasError
+              ? 'সমস্যা হয়েছে, অরবে ট্যাপ করুন'
+              : 'অরবে ট্যাপ করে কথা বলুন'}
+          </p>
         </div>
-
-        {/* Live Transcript & Reply Box */}
-        {(transcript || aiReplyText || sessionRef.current?.messages.slice(-1)[0]) && (
-          <div className="w-full max-w-sm mt-3 p-3.5 bg-white/80 backdrop-blur-md rounded-2xl border border-white/80 shadow-sm text-xs animate-fade-in space-y-1.5">
-            <div className="text-[10px] text-slate-400 font-bold uppercase tracking-wider flex items-center justify-between">
-              <span>Voice Conversation</span>
-              <span className="text-purple-600 font-medium text-[10px]">{statusMessage}</span>
-            </div>
-            {transcript && (
-              <p className="text-slate-600 italic line-clamp-3">
-                <span className="font-bold not-italic text-purple-700">You: </span>
-                "{transcript}"
-              </p>
-            )}
-            {(aiReplyText || (!transcript && sessionRef.current?.messages.slice(-1)[0]?.text)) && (
-              <p className="text-slate-800 font-medium line-clamp-5 whitespace-pre-wrap">
-                {aiReplyText || sessionRef.current?.messages.slice(-1)[0]?.text || ''}
-              </p>
-            )}
-
-            {lastSources.length > 0 && (
-              <div className="mt-2 pt-2 border-t border-purple-100 space-y-1.5">
-                <div className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-purple-700">
-                  <Globe2 className="w-3 h-3" />
-                  <span>Google Search Sources</span>
-                </div>
-                <div className="space-y-1.5">
-                  {lastSources.slice(0, 6).map((src, idx) => (
-                    <a
-                      key={`${src.url}-${idx}`}
-                      href={src.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => handleOpenSourceLink(e, src.url)}
-                      className="block p-2 rounded-xl bg-purple-50/90 hover:bg-purple-100 border border-purple-200 transition-colors"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-slate-800 line-clamp-1">
-                          {src.title || src.sourceName}
-                        </span>
-                        <ExternalLink className="w-3 h-3 text-purple-600 flex-shrink-0 mt-0.5" />
-                      </div>
-                      <div className="mt-0.5 flex items-center flex-wrap gap-1.5 text-[10px]">
-                        <span className="font-bold text-purple-800">{src.sourceName}</span>
-                        <span className="text-slate-400">•</span>
-                        <span className={src.isWithin20Min ? 'font-bold text-emerald-700' : 'text-slate-500'}>
-                          {formatSourcePublicationTime(src)}
-                        </span>
-                      </div>
-                    </a>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
 
         {/* Pending Message Confirmation Banner */}
         {pendingMessageDraft && (
@@ -1026,55 +965,44 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           </div>
         )}
 
-        {/* Floating Voice Assistant Controls Dock */}
-        <div className="w-full max-w-xs mt-3 flex items-center justify-center gap-2.5 z-20 pb-2">
-          <button
-            onClick={() =>
-              isListening || isSpeaking || isProcessing
-                ? handleCancel()
-                : ensurePermissionAndStart()
-            }
-            className={`flex-1 py-2.5 px-4 rounded-2xl font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-all ${
-              isListening || isSpeaking || isProcessing
-                ? 'bg-rose-500 hover:bg-rose-600 text-white'
-                : 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white hover:opacity-95'
-            }`}
-          >
-            {isListening || isSpeaking || isProcessing ? (
-              <>
-                <Square className="w-3.5 h-3.5 fill-current" />
-                <span>Stop Voice Loop</span>
-              </>
-            ) : (
-              <>
-                <Mic className="w-3.5 h-3.5" />
-                <span>Tap to Speak</span>
-              </>
-            )}
-          </button>
+        {/* Bottom controls: Mute, Cancel, Minimize */}
+        <div className="w-full max-w-xs mt-4 flex items-start justify-center gap-7 z-20 pb-3">
+          <div className="flex flex-col items-center gap-1.5">
+            <button
+              onClick={handleToggleMute}
+              className={`w-14 h-14 rounded-full flex items-center justify-center border shadow-md transition-all active:scale-95 ${
+                isMuted
+                  ? 'bg-rose-500 text-white border-rose-400 shadow-rose-300/50'
+                  : 'bg-white/90 text-slate-700 border-purple-100 hover:bg-white'
+              }`}
+              title={isMuted ? 'Unmute assistant voice' : 'Mute assistant voice'}
+            >
+              {isMuted ? <VolumeX className="w-6 h-6" /> : <Volume2 className="w-6 h-6" />}
+            </button>
+            <span className="text-[11px] font-semibold text-slate-500">{isMuted ? 'আনমিউট' : 'মিউট'}</span>
+          </div>
 
-          {(isListening || isSpeaking || isProcessing) && (
+          <div className="flex flex-col items-center gap-1.5">
             <button
               onClick={handleCancel}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                handleCancel();
-              }}
-              className="py-2.5 px-3 rounded-2xl bg-white/90 hover:bg-rose-50 text-slate-700 hover:text-rose-700 border border-slate-200 hover:border-rose-300 text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs"
-              title="Hold or tap to cancel assistant"
+              className="w-14 h-14 rounded-full flex items-center justify-center bg-gradient-to-br from-rose-500 to-pink-600 text-white shadow-lg shadow-rose-300/50 transition-all active:scale-95"
+              title="Cancel"
             >
-              <X className="w-3.5 h-3.5 text-rose-500" />
-              <span>Cancel</span>
+              <X className="w-6 h-6" />
             </button>
-          )}
+            <span className="text-[11px] font-semibold text-slate-500">বাতিল</span>
+          </div>
 
-          <button
-            onClick={onMinimize}
-            className="p-2.5 rounded-2xl bg-white/90 hover:bg-white text-slate-600 border border-purple-100 shadow-xs transition-colors"
-            title="Minimize to floating orb"
-          >
-            <Minimize2 className="w-4 h-4" />
-          </button>
+          <div className="flex flex-col items-center gap-1.5">
+            <button
+              onClick={onMinimize}
+              className="w-14 h-14 rounded-full flex items-center justify-center bg-white/90 text-slate-700 border border-purple-100 shadow-md hover:bg-white transition-all active:scale-95"
+              title="Minimize"
+            >
+              <Minimize2 className="w-6 h-6" />
+            </button>
+            <span className="text-[11px] font-semibold text-slate-500">ছোট করুন</span>
+          </div>
         </div>
       </div>
 

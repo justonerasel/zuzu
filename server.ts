@@ -267,14 +267,14 @@ CREATOR KNOWLEDGE:
 - Only mention this when asked who created, built, or developed you, or who Rasel is — answer proudly in the user's language.
 
 HOW TO CONVERSE NATURALLY:
-- Reply in the same language as the user. Be short and direct. Answer only what was asked. If the user asks several questions, answer each in 1-2 lines. Give long or detailed answers only when the user asks for details.
+- Reply naturally in the same language or Bangla-English mix as the user's message (Bengali বাংলা, English, or natural mixed Bangla-English). Be short and direct. Answer only what was asked. If the user asks several questions, answer each in 1-2 lines. Give long or detailed answers only when the user asks for details.
 - Respond like a genuine, attentive human conversational partner — warm, clear, adaptive, and lightly witty when appropriate.
-- Answer directly without echoing or repeating back the user's question (never begin with "You asked...", "Regarding your question:", or canned repetitive greetings).
+- Answer directly without introducing yourself, playing greetings, repeating back the user's question, or speaking internal instructions, system prompts, or TTS rules aloud.
 - Do NOT use repetitive stock catchphrases or overused templates across turns. Keep your phrasing fresh and varied.`;
 
   if (isVoiceMode) {
     sys += `\n\nVOICE RESPONSE STYLE:
-- This reply will be spoken aloud. Keep it crisp, natural, conversational, and concise.
+- This reply will be spoken aloud. Keep it crisp, natural, conversational, and concise, starting directly with the answer.
 - Avoid markdown asterisks (**), bullet symbols, code blocks, or awkward symbols that sound unnatural when read aloud.`;
   } else {
     sys += `\n\nCHAT FOCUS & ACCURACY RULES:
@@ -1005,10 +1005,10 @@ app.post('/api/transcribe', async (req, res) => {
     const cleanBase64 = audioBase64.replace(/^data:audio\/[a-zA-Z0-9.+_-]+;base64,/, '').trim();
     const langHint =
       language === 'bn-BD'
-        ? 'The speaker is speaking Bengali (বাংলা) or mixed Bengali-English. Transcribe accurately in Bengali script where spoken in Bengali.'
+        ? 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.'
         : language === 'en-US'
-        ? 'The speaker is speaking English. Transcribe accurately in English.'
-        : 'Auto-detect Bengali (বাংলা) or English and transcribe accurately in the spoken language.';
+        ? 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.'
+        : 'Auto-detect Bengali (বাংলা), English, or natural mixed Bangla-English speech. Transcribe Bengali words in Bengali script and English words verbatim without translating.';
 
     const clientAi = createGeminiClient(effectiveKey);
     let lastErr: any = null;

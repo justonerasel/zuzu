@@ -22,7 +22,7 @@ export type PermissionCategoryId =
   | 'location'
   | 'camera'
   | 'files_media'
-  | 'background_services'
+  | 'system_network'
   | 'alarms_reminders';
 
 export type PermissionKind = 'runtime' | 'special' | 'manifest';
@@ -53,7 +53,7 @@ export const PERMISSION_CATEGORY_TABS: Array<{ id: PermissionCategoryId; label: 
   { id: 'location', label: 'Location' },
   { id: 'camera', label: 'Camera' },
   { id: 'files_media', label: 'Files & Media' },
-  { id: 'background_services', label: 'Background Services' },
+  { id: 'system_network', label: 'Network & System' },
   { id: 'alarms_reminders', label: 'Alarms & Reminders' }
 ];
 
@@ -93,8 +93,8 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     category: 'microphone',
     permissionType: 'runtime',
     nativeAlias: 'microphone',
-    whyNeeded: 'Captures live English & Bengali voice commands, Wake Word detection, and acoustic triggers.',
-    androidSecurityNote: 'Requested on demand when tapping the Voice Orb or enabling Wake Word.',
+    whyNeeded: 'Captures live English & Bengali voice commands during active Voice Mode conversations.',
+    androidSecurityNote: 'Requested on demand when tapping the Voice Orb.',
     isSpecialSystemSetting: false
   },
   {
@@ -117,8 +117,8 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     category: 'notifications',
     permissionType: 'runtime',
     nativeAlias: 'notifications',
-    whyNeeded: 'Delivers scheduled reminder alerts and anchors the silent Wake Word foreground notification.',
-    androidSecurityNote: 'Requested when creating reminders or enabling background service.',
+    whyNeeded: 'Delivers scheduled reminder alerts on time.',
+    androidSecurityNote: 'Requested when creating scheduled reminders.',
     isSpecialSystemSetting: false
   },
   {
@@ -184,12 +184,12 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     androidOnly: true
   },
 
-  // ---- Background Services & Network ----
+  // ---- Network & System ----
   {
     id: 'internet',
     name: 'Internet Access',
     androidManifestName: 'android.permission.INTERNET',
-    category: 'background_services',
+    category: 'system_network',
     permissionType: 'manifest',
     whyNeeded: 'Connects to Google Gemini AI, Google Search Grounding, Open-Meteo Weather, and Firebase Sync.',
     androidSecurityNote: 'Normal manifest permission.',
@@ -199,52 +199,19 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     id: 'access_network',
     name: 'Network Connectivity State',
     androidManifestName: 'android.permission.ACCESS_NETWORK_STATE',
-    category: 'background_services',
+    category: 'system_network',
     permissionType: 'manifest',
     whyNeeded: 'Checks online status before running AI requests or live Google Search.',
     androidSecurityNote: 'Normal manifest permission.',
     isSpecialSystemSetting: false
   },
   {
-    id: 'foreground_service',
-    name: 'Foreground Service Execution',
-    androidManifestName: 'android.permission.FOREGROUND_SERVICE',
-    category: 'background_services',
-    permissionType: 'manifest',
-    whyNeeded: 'Allows opt-in Always-On Wake Word monitoring to remain active in the background.',
-    androidSecurityNote: 'Normal manifest permission for Android 9+.',
-    isSpecialSystemSetting: false,
-    androidOnly: true
-  },
-  {
-    id: 'fg_microphone',
-    name: 'Foreground Microphone Type',
-    androidManifestName: 'android.permission.FOREGROUND_SERVICE_MICROPHONE',
-    category: 'background_services',
-    permissionType: 'manifest',
-    whyNeeded: 'Required by Android 14+ when Wake Word foreground service is enabled.',
-    androidSecurityNote: 'Android 14+ typed FGS manifest permission.',
-    isSpecialSystemSetting: false,
-    androidOnly: true
-  },
-  {
-    id: 'wake_lock',
-    name: 'CPU WakeLock (Background Wake)',
-    androidManifestName: 'android.permission.WAKE_LOCK',
-    category: 'background_services',
-    permissionType: 'manifest',
-    whyNeeded: 'Keeps background Wake Word audio processing uninterrupted when enabled.',
-    androidSecurityNote: 'Lightweight partial wakelock via PowerManager.',
-    isSpecialSystemSetting: false,
-    androidOnly: true
-  },
-  {
     id: 'boot_completed',
     name: 'Restore Alarms After Reboot',
     androidManifestName: 'android.permission.RECEIVE_BOOT_COMPLETED',
-    category: 'background_services',
+    category: 'alarms_reminders',
     permissionType: 'manifest',
-    whyNeeded: 'Re-schedules saved reminders and background service automatically after phone restart.',
+    whyNeeded: 'Re-schedules saved reminders automatically after phone restart.',
     androidSecurityNote: 'Broadcast receiver restore on BOOT_COMPLETED.',
     isSpecialSystemSetting: false,
     androidOnly: true
@@ -253,9 +220,9 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     id: 'battery_opt',
     name: 'Battery Optimization Exemption',
     androidManifestName: 'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
-    category: 'background_services',
+    category: 'alarms_reminders',
     permissionType: 'special',
-    whyNeeded: 'Prevents Android OEM battery savers from stopping scheduled reminders or background wake listening.',
+    whyNeeded: 'Prevents Android OEM battery savers from delaying scheduled reminders.',
     androidSecurityNote: 'Optional special system setting.',
     isSpecialSystemSetting: true,
     settingsAction: 'android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS',

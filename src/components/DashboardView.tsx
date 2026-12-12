@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { detectVoiceActionIntentSmart } from '../utils/smartIntent';
 import {
   Sparkles,
   Monitor,
@@ -19,13 +20,18 @@ import {
 } from '../constants/personalities';
 import { ParticleOrb, OrbState } from './ParticleOrb';
 import { WeatherCard } from './WeatherCard';
-import { playHapticSound, resumeAudioContextOnGesture, speakText, stopSpeaking } from '../utils/audio';
+import {
+  playHapticSound,
+  resumeAudioContextOnGesture,
+  setVoiceModeQuiet,
+  speakText,
+  stopSpeaking
+} from '../utils/audio';
 import { checkMicrophonePermission, requestMicrophonePermission, getNativeZuzuPlugin, MicrophonePermissionState } from '../utils/permission';
 import { MicrophonePermissionModal } from './MicrophonePermissionModal';
 import {
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
-  detectVoiceActionIntent,
   PendingReminderClarification,
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
@@ -35,8 +41,7 @@ import { ScreenAssistantModal } from './ScreenAssistantModal';
 import { NotesRemindersModal, getNotes, getReminders, executeConfirmedMessageIntent } from './NotesRemindersModal';
 import { getReminderCategory } from '../utils/assistantStore';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
-import { startVoiceCapture, VoiceCaptureController } from '../utils/speech';
-import { setMicBusyForActiveSession } from '../utils/backgroundService';
+import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { formatSourcePublicationTime } from '../utils/sourceFormat';
 
 interface DashboardViewProps {
@@ -99,12 +104,38 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const currentSessionRef = useRef<VoiceSession | null>(null);
   const isCancelledRef = useRef<boolean>(false);
   const isStartingVoiceRef = useRef<boolean>(false);
+  const isProcessingSpeechRef = useRef<boolean>(false);
   const continuousRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
 
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  // Suppress all UI/tap/notification sounds while Dashboard voice mode is active, restore user preference when idle/unmounted
+  useEffect(() => {
+    setVoiceModeQuiet('dashboard_voice', isVoiceActive);
+  }, [isVoiceActive]);
+
+  // Respect Android background microphone restrictions when app enters background
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (continuousRestartTimerRef.current) {
+          clearTimeout(continuousRestartTimerRef.current);
+          continuousRestartTimerRef.current = null;
+        }
+        if (captureControllerRef.current) {
+          captureControllerRef.current.cancel();
+          captureControllerRef.current = null;
+        }
+        forceCancelAllVoiceCapture();
+        setOrbState((prev) => (prev === 'listening' ? 'idle' : prev));
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   useEffect(() => {
     const syncCounts = () => {
@@ -129,7 +160,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       aiAbortControllerRef.current = null;
       captureControllerRef.current?.cancel();
       captureControllerRef.current = null;
-      setMicBusyForActiveSession(false);
+      forceCancelAllVoiceCapture();
+      stopSpeaking();
+      setVoiceModeQuiet('dashboard_voice', false);
     };
   }, []);
 
@@ -170,6 +203,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // Begin live microphone speech capture cleanly
   const beginMicCapture = async () => {
     if (isCancelledRef.current) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     suppressContinuousOnceRef.current = false;
     if (continuousRestartTimerRef.current) {
       clearTimeout(continuousRestartTimerRef.current);
@@ -195,7 +229,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setStatusText('OPENING MIC...');
       setOrbState('listening');
       setIsVoiceActive(true);
-      setMicBusyForActiveSession(true);
+      setVoiceModeQuiet('dashboard_voice', true);
 
       const controller = await startVoiceCapture({
         language: latestSettings.recognitionLanguage || 'auto',
@@ -213,10 +247,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onResult: (finalText) => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setTranscriptText(finalText);
           if (!isCancelledRef.current && finalText.trim().length > 0) {
-            handleProcessSpeech(finalText.trim());
+            void handleProcessSpeech(finalText.trim());
           } else {
             setOrbState('idle');
             setIsVoiceActive(false);
@@ -226,7 +259,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onEmptyEnd: () => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setIsVoiceActive(false);
           setOrbState('idle');
           setDebugError(null);
@@ -235,7 +267,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onPermissionDenied: async () => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setIsVoiceActive(false);
           try {
             const latestPerm = await checkMicrophonePermission();
@@ -251,7 +282,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onError: (msg) => {
           sessionEnded = true;
           captureControllerRef.current = null;
-          setMicBusyForActiveSession(false);
           setIsVoiceActive(false);
           const exactMsg = msg || 'Speech recognition failed. Tap the orb to try again.';
           setOrbState('error');
@@ -268,7 +298,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     } catch (err: any) {
       sessionEnded = true;
       captureControllerRef.current = null;
-      setMicBusyForActiveSession(false);
       setIsVoiceActive(false);
       const exactMsg = err?.message || 'Could not start voice capture. Tap the Orb to retry.';
       setOrbState('error');
@@ -361,12 +390,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const stopVoiceInteraction = () => {
     isCancelledRef.current = true;
     isStartingVoiceRef.current = false;
+    isProcessingSpeechRef.current = false;
     suppressContinuousOnceRef.current = true;
     if (continuousRestartTimerRef.current) {
       clearTimeout(continuousRestartTimerRef.current);
       continuousRestartTimerRef.current = null;
     }
-    setMicBusyForActiveSession(false);
     if (aiAbortControllerRef.current) {
       aiAbortControllerRef.current.abort();
       aiAbortControllerRef.current = null;
@@ -375,12 +404,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       captureControllerRef.current.cancel();
       captureControllerRef.current = null;
     }
+    forceCancelAllVoiceCapture();
     stopSpeaking();
     setOrbState('idle');
     setDebugError(null);
     setStatusText('ZUZU AI OFF • TAP TO START');
     setIsVoiceActive(false);
-    playHapticSound('listen_stop');
+    setVoiceModeQuiet('dashboard_voice', false);
   };
 
   // Tapping the Orb stops an active loop or starts a new voice loop
@@ -402,12 +432,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // Process User Speech
   const handleProcessSpeech = async (spoken: string) => {
+    if (!spoken.trim() || isCancelledRef.current || isProcessingSpeechRef.current) return;
+    isProcessingSpeechRef.current = true;
     const latestSettings = settingsRef.current;
     setDebugError(null);
     setOrbState('thinking');
     setStatusText('THINKING...');
     setLastSources([]);
-    playHapticSound('message_sent');
 
     try {
       const currentId = latestSettings.activeIdentity;
@@ -470,7 +501,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           activeIdentity: newIdentity,
           geminiVoiceName: getDefaultGeminiVoiceForIdentity(newIdentity).id
         });
-        playHapticSound('switch');
 
         const confirmation = switchIntent.confirmationSpoken;
         setLastAiResponse(confirmation);
@@ -479,9 +509,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
 
       // 1.1 Check Natural Language Voice Action Intents (Apps, Notes CRUD, Reminders Lifecycle, Messages)
-      const actionIntent = detectVoiceActionIntent(cleanedSpoken);
+      const actionIntent = await detectVoiceActionIntentSmart(cleanedSpoken, settingsRef.current.customGeminiApiKey);
+      if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
-        playHapticSound('message_sent');
         if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
           pendingClarificationRef.current = actionIntent.pendingClarification;
         }
@@ -614,6 +644,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setLastAiResponse(exactMsg);
       setIsVoiceActive(false);
     } finally {
+      isProcessingSpeechRef.current = false;
       aiAbortControllerRef.current = null;
     }
   };
@@ -647,7 +678,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         if (
           settingsRef.current.continuousListening &&
           !isCancelledRef.current &&
-          !suppressContinuousOnceRef.current
+          !suppressContinuousOnceRef.current &&
+          !(typeof document !== 'undefined' && document.hidden)
         ) {
           setStatusText('LISTENING AGAIN...');
           if (continuousRestartTimerRef.current) {
@@ -655,10 +687,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           }
           continuousRestartTimerRef.current = setTimeout(() => {
             continuousRestartTimerRef.current = null;
-            if (!isCancelledRef.current && !suppressContinuousOnceRef.current) {
+            if (
+              !isCancelledRef.current &&
+              !suppressContinuousOnceRef.current &&
+              !(typeof document !== 'undefined' && document.hidden)
+            ) {
               void beginMicCapture();
             }
-          }, 500);
+          }, 320);
         } else {
           setIsVoiceActive(false);
           setStatusText('ZUZU AI OFF • TAP TO START');

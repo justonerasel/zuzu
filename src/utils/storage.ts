@@ -31,11 +31,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Voice Calibration & Speech Preferences
   speechRate: 1.0,
   soundEffects: true,
-  recognitionLanguage: 'auto',
+  recognitionLanguage: 'bn-BD',
   viewMode: 'android_frame',
 
   // 4-Style Custom Dot/Particle Orb Defaults
-  orbStyle: 'purple_spiral_globe',
+  orbStyle: 'aurora_flow',
   orbColor: 'purple',
   orbRotationSpeed: 'normal',
   orbGlowIntensity: 'medium',
@@ -67,13 +67,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lastWeatherLat: 23.8103,
   lastWeatherLon: 90.4125,
   lastWeatherIsGPS: false,
-
-  // Background Service & Always-On Wake Word & Custom Audio Triggers
-  foregroundServiceEnabled: true,
-  wakeWordEnabled: true,
-  wakeWordPhrase: 'wake up zuzu',
-  customTriggersEnabled: true,
-  customAudioTriggers: [],
 
   // ZU-ID Account Persistence
   zuAccountId: undefined,
@@ -352,6 +345,30 @@ export function getAppSettings(): AppSettings {
 
     // Migrate legacy voice styles / ElevenLabs IDs cleanly to Gemini prebuilt voices
     let needsResave = false;
+
+    // One-time: speech language 'auto' often mixes up languages, so Bengali becomes the default
+    try {
+      if (!localStorage.getItem('zuzu_lang_v2_migrated')) {
+        if (!parsed.recognitionLanguage || parsed.recognitionLanguage === 'auto') {
+          combined.recognitionLanguage = 'bn-BD';
+          needsResave = true;
+        }
+        localStorage.setItem('zuzu_lang_v2_migrated', '1');
+      }
+    } catch {}
+
+    // One-time switch from the four old orbs to the new smart orbs (the person can change it again in Settings)
+    try {
+      if (!localStorage.getItem('zuzu_orb_v2_migrated')) {
+        const oldOrbs = ['glass_iridescent_wave', 'blue_violet_matrix', 'magenta_cyan_mesh', 'purple_spiral_globe'];
+        if (oldOrbs.includes(String(parsed.orbStyle))) {
+          combined.orbStyle = 'aurora_flow';
+          needsResave = true;
+        }
+        localStorage.setItem('zuzu_orb_v2_migrated', '1');
+      }
+    } catch {}
+
     const legacyStyleId = parsed.selectedVoiceStyleId || parsed.selectedVoiceOptionId;
     if (!parsed.geminiVoiceName && legacyStyleId) {
       const legacyMap: Record<string, string> = {
@@ -390,7 +407,12 @@ export function getAppSettings(): AppSettings {
       'selectedVoiceModelId',
       'aiModel',
       'stability',
-      'similarityBoost'
+      'similarityBoost',
+      'foregroundServiceEnabled',
+      'wakeWordEnabled',
+      'wakeWordPhrase',
+      'customTriggersEnabled',
+      'customAudioTriggers'
     ];
     for (const k of retiredKeys) {
       if (k in (combined as any)) {

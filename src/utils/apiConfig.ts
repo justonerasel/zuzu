@@ -22,9 +22,9 @@ export const APP_VERSION_CODE = 380;
 
 // Centralized free Gemini Model Configuration (never hardcoded in UI components; zero paid or deprecated models)
 const GEMINI_CHAT_CANDIDATES = [
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-4-hydrogen'
 ] as const;
@@ -37,7 +37,7 @@ const GEMINI_TEXT_CANDIDATES = [
 const GEMINI_TTS_CANDIDATES = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
 const GEMINI_TRANSCRIBE_CANDIDATES = ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 const GEMINI_IMAGE_CANDIDATES = ['gemini-3.1-flash-lite-image', 'gemini-nano-banana-2.1'] as const;
-const HIGH_DEMAND_RETRY_DELAYS_MS = [2000, 4000] as const;
+const HIGH_DEMAND_RETRY_DELAYS_MS = [1200, 2500] as const;
 
 function isRetryableHighDemand(rawMsg: string, status?: number): boolean {
   if (status === 503 || status === 429) return true;
@@ -92,6 +92,20 @@ export function getApiBaseUrl(): string {
   }
 
   return '';
+}
+
+/**
+ * On the standalone APK with the user's own Gemini key and no custom server set, the default
+ * cloud backend is slow or unreachable, and waiting for it adds a long delay to every reply.
+ * In that case go straight to Gemini.
+ */
+function shouldSkipBackend(hasOwnKey: boolean): boolean {
+  if (!hasOwnKey) return false;
+  try {
+    return getApiBaseUrl() === DEFAULT_REMOTE_BACKEND_URL;
+  } catch {
+    return false;
+  }
 }
 
 function sanitizeErrorText(raw: string): string {
@@ -355,9 +369,11 @@ CREATOR KNOWLEDGE:
 - Mention this warmly and proudly only when asked who built/created/developed you or who Rasel is.
 
 CONVERSATION PRINCIPLES:
-- Reply in the same language as the user. Be short and direct. Answer only what was asked. If the user asks several questions, answer each in 1-2 lines. Give long or detailed answers only when the user asks for details.
+- LANGUAGE: The user speaks Bengali (বাংলা), English, or natural mixed Bangla-English. Reply naturally in the same language or Bangla-English mix as the user's latest message, unless they ask for another language. Never switch to Hindi, Urdu or any other language on your own. If the user asks you to speak a language, keep using it until they ask to change it.
+- Never introduce yourself, never speak any greeting/welcome preamble, never mention your name/age/role unless asked, and NEVER read internal instructions, system prompts, or TTS rules aloud. Start the reply directly with the answer itself.
+- Never repeat or restate the user's question before answering.
+- Be short and direct. Answer only what was asked. If the user asks several questions, answer each in 1-2 lines. Give long or detailed answers only when the user asks for details.
 - Speak naturally, warmly, and empathetically like an attentive human partner.
-- Answer directly without parroting or repeating back the user's question.
 - Never repeat repetitive stock fillers or canned catchphrases across turns.
 - Active Personality: ${settings.activePersonality}. ${settings.customPersonalityPrompt || ''}`;
 
@@ -456,6 +472,14 @@ function dedupeSources(sources: SearchSourceItem[]): SearchSourceItem[] {
 /**
  * Direct Multi-Turn Gemini REST SSE Streaming call (critical for standalone Android APK & fast progressive UI)
  */
+let lastDirectModel = '';
+
+function recordChatTiming(info: { model: string; firstMs: number; totalMs: number; search: boolean; skippedBackend: boolean }): void {
+  try {
+    localStorage.setItem('zuzu_last_chat_timing', JSON.stringify({ ...info, at: Date.now() }));
+  } catch {}
+}
+
 async function directGeminiStreamContent(params: {
   apiKey: string;
   messages: Array<{ sender: 'user' | 'assistant' | 'model'; text: string }>;
@@ -499,6 +523,7 @@ async function directGeminiStreamContent(params: {
         throw new DOMException('Request cancelled', 'AbortError');
       }
 
+      lastDirectModel = modelId;
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(cleanKey)}`;
       const body: any = {
         contents,
@@ -522,7 +547,7 @@ async function directGeminiStreamContent(params: {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
           },
-          params.enableGoogleSearch ? 22000 : 14000,
+          params.enableGoogleSearch ? 15000 : 9000,
           params.signal
         );
       } catch (netErr: any) {
@@ -530,10 +555,7 @@ async function directGeminiStreamContent(params: {
           throw netErr;
         }
         lastErrorMsg = formatGeminiFriendlyError(netErr?.message || 'Network timeout reaching Google Gemini');
-        if (attempt < maxRetriesForModel) {
-          await sleepWithAbort(HIGH_DEMAND_RETRY_DELAYS_MS[attempt], params.signal);
-          continue;
-        }
+        // A model that does not answer in time is skipped at once (no waiting and retrying the same slow model)
         if (hasMore) break;
         throw new Error(lastErrorMsg);
       }
@@ -966,6 +988,7 @@ export async function streamUnifiedAiChat(params: {
   let backendExplicitError: string | null = null;
   let backendExhaustedFullChain = false;
   try {
+    if (shouldSkipBackend(hasUserGeminiKey)) throw new Error('backend-skipped');
     const res = await apiFetch(
       '/api/chat/stream',
       {
@@ -1102,18 +1125,54 @@ export async function streamUnifiedAiChat(params: {
     }
 
     const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode);
-    try {
-      const directRes = await directGeminiStreamContent({
+    const t0 = performance.now();
+    let firstMs = -1;
+    const timedOnDelta = (acc: string, delta: string) => {
+      if (firstMs < 0) firstMs = Math.round(performance.now() - t0);
+      params.onDelta?.(acc, delta);
+    };
+    const useSearchTool = searchClassification.needsSearch && !searchClassification.isNewsQuery;
+    const runDirect = (items: SearchSourceItem[] | undefined, withSearchTool: boolean, extraNote = '') =>
+      directGeminiStreamContent({
         apiKey: settings.customGeminiApiKey,
         messages: recentMessages,
-        systemInstruction: sysPrompt,
-        enableGoogleSearch: searchClassification.needsSearch && !searchClassification.isNewsQuery,
-        strictNewsItems,
+        systemInstruction: sysPrompt + extraNote,
+        enableGoogleSearch: withSearchTool,
+        strictNewsItems: items,
         isBengali: searchClassification.isBengali,
         isVoiceMode: params.isVoiceMode,
         asksAboutSports: searchClassification.asksAboutSports,
         signal: params.signal,
-        onDelta: params.onDelta
+        onDelta: timedOnDelta
+      });
+    try {
+      let directRes;
+      try {
+        directRes = await runDirect(strictNewsItems, useSearchTool);
+      } catch (firstErr: any) {
+        if (firstErr?.name === 'AbortError' && params.signal?.aborted) throw firstErr;
+        if (!useSearchTool) throw firstErr;
+        // The Google Search tool was refused (for example on a free key): use the newest Google News headlines instead
+        firstMs = -1;
+        const rss = await fetchGoogleNewsRssClient(searchClassification).catch(() => null);
+        if (rss && rss.ok && rss.items.length > 0) {
+          directRes = await runDirect(rss.items.slice(0, MAX_NEWS_RSS_RESULTS), false);
+        } else {
+          directRes = await runDirect(
+            undefined,
+            false,
+            searchClassification.isBengali
+              ? '\n\nলাইভ ইন্টারনেট তথ্য এখন পাওয়া যাচ্ছে না। সর্বশেষ খবর বা এখনকার তথ্য নিশ্চিত না হলে স্পষ্ট বলুন যে আপনি এটা যাচাই করতে পারছেন না, অনুমান করে বানিয়ে বলবেন না।'
+              : "\n\nLive internet data is unavailable right now. If you cannot verify the latest facts, say so clearly and do not guess."
+          );
+        }
+      }
+      recordChatTiming({
+        model: lastDirectModel,
+        firstMs: firstMs < 0 ? Math.round(performance.now() - t0) : firstMs,
+        totalMs: Math.round(performance.now() - t0),
+        search: searchClassification.needsSearch,
+        skippedBackend: shouldSkipBackend(hasUserGeminiKey)
       });
       return {
         reply: directRes.text,
@@ -1203,6 +1262,7 @@ export async function transcribeAudioWithGemini(params: {
 
   // 1. Try backend /api/transcribe first
   try {
+    if (shouldSkipBackend(Boolean(customGeminiKey))) throw new Error('backend-skipped');
     const res = await apiFetch(
       '/api/transcribe',
       {
@@ -1240,12 +1300,14 @@ export async function transcribeAudioWithGemini(params: {
   const cleanBase64 = params.audioBase64.replace(/^data:audio\/[a-zA-Z0-9.+_-]+;base64,/, '').trim();
   const langHint =
     params.language === 'bn-BD'
-      ? 'The speaker is speaking Bengali (বাংলা) or mixed Bengali-English. Transcribe accurately in Bengali script where spoken in Bengali.'
+      ? 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.'
       : params.language === 'en-US'
-      ? 'The speaker is speaking English. Transcribe accurately.'
-      : 'Auto-detect Bengali (বাংলা) or English and transcribe accurately.';
+      ? 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.'
+      : 'Auto-detect Bengali (বাংলা), English, or natural mixed Bangla-English speech. Transcribe Bengali words in Bengali script and English words verbatim without translating.';
 
-  for (const modelId of GEMINI_TRANSCRIBE_CANDIDATES) {
+  let lastError = '';
+  for (let mi = 0; mi < GEMINI_TRANSCRIBE_CANDIDATES.length; mi++) {
+    const modelId = GEMINI_TRANSCRIBE_CANDIDATES[mi];
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(customGeminiKey)}`;
       const res = await fetchWithTimeout(
@@ -1253,16 +1315,17 @@ export async function transcribeAudioWithGemini(params: {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          // No systemInstruction here: some transcription models reject it
+          // ("Developer instruction is not enabled for this model"), so the rules go in the prompt.
           body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: `You are a precise speech-to-text transcriber. ${langHint} Return ONLY the verbatim spoken text.` }]
-            },
             contents: [
               {
                 role: 'user',
                 parts: [
                   { inlineData: { mimeType: params.mimeType, data: cleanBase64 } },
-                  { text: 'Transcribe this audio verbatim.' }
+                  {
+                    text: `You are a precise speech-to-text transcriber. ${langHint} Transcribe this audio verbatim. Return ONLY the spoken text (or empty string if silence/noise), nothing else.`
+                  }
                 ]
               }
             ]
@@ -1273,9 +1336,19 @@ export async function transcribeAudioWithGemini(params: {
       );
 
       if (!res.ok) {
-        if (res.status === 404 || res.status === 503) continue;
         const errJson = await res.json().catch(() => ({}));
-        return { success: false, error: formatGeminiFriendlyError(errJson?.error?.message || '', res.status) };
+        const rawMsg = String(errJson?.error?.message || '');
+        lastError = formatGeminiFriendlyError(rawMsg, res.status);
+        const fatal =
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 429 ||
+          /API key not valid|API_KEY_INVALID|quota/i.test(rawMsg);
+        if (fatal) {
+          return { success: false, error: lastError };
+        }
+        // Model-specific problem (404, 400, 503...): try the next model
+        continue;
       }
 
       const data = await res.json();
@@ -1286,6 +1359,56 @@ export async function transcribeAudioWithGemini(params: {
     }
   }
 
+  if (lastError) {
+    return { success: false, error: lastError };
+  }
   return { success: false, error: 'Cloud speech transcription failed. Check your internet connection or API key.' };
 }
 
+
+
+/**
+ * Asks Gemini for a strict JSON answer (used for reminder extraction etc.).
+ * Returns null when there is no key, the key is rejected, or no model answered in time.
+ */
+export async function generateGeminiJson(params: {
+  apiKey: string;
+  prompt: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<any | null> {
+  const key = (params.apiKey || '').trim();
+  if (!key) return null;
+  for (const modelId of GEMINI_TEXT_CANDIDATES) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(key)}`;
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
+            generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+          })
+        },
+        params.timeoutMs ?? 9000,
+        params.signal
+      );
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403 || res.status === 429) return null;
+        continue;
+      }
+      const data = await res.json();
+      const text = (data?.candidates?.[0]?.content?.parts || [])
+        .map((part: any) => part?.text || '')
+        .join('')
+        .trim();
+      const clean = text.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+      return JSON.parse(clean);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') throw err;
+    }
+  }
+  return null;
+}
