@@ -24,6 +24,7 @@ import {
   detectExplicitLanguageSwitch,
   detectMessageLanguage,
   parseEmotionTaggedResponse,
+  resolveSupportedLanguageInfo,
   resolveTtsStylePrompt,
   setSessionLanguageOverride,
   stripSpeechControlArtifacts
@@ -689,6 +690,8 @@ app.post('/api/chat/stream', async (req, res) => {
         };
 
         let streamedAny = false;
+        let rawAccumulated = '';
+        let emittedCleanLength = 0;
         const groundingSources: SearchSourceItem[] = [];
         try {
           resetTimeout();
@@ -707,8 +710,16 @@ app.post('/api/chat/stream', async (req, res) => {
             resetTimeout();
             const delta = chunk?.text || '';
             if (delta) {
-              streamedAny = true;
-              sendEvent({ delta });
+              rawAccumulated += delta;
+              const cleanSoFar = parseEmotionTaggedResponse(rawAccumulated, true).cleanText;
+              if (cleanSoFar.length > emittedCleanLength) {
+                const nextCleanDelta = cleanSoFar.slice(emittedCleanLength);
+                emittedCleanLength = cleanSoFar.length;
+                if (nextCleanDelta) {
+                  streamedAny = true;
+                  sendEvent({ delta: nextCleanDelta });
+                }
+              }
             }
             if (enableGoogleSearchTool) {
               const chunkSources = extractGroundingSourcesFromResponse(chunk);
@@ -721,6 +732,17 @@ app.post('/api/chat/stream', async (req, res) => {
           if (timeoutHandle) clearTimeout(timeoutHandle);
 
           if (clientClosed) return res.end();
+
+          if (rawAccumulated && !streamedAny) {
+            const finalClean = parseEmotionTaggedResponse(rawAccumulated, false).cleanText;
+            if (finalClean.length > emittedCleanLength) {
+              const tail = finalClean.slice(emittedCleanLength);
+              if (tail) {
+                streamedAny = true;
+                sendEvent({ delta: tail });
+              }
+            }
+          }
 
           if (streamedAny) {
             const sources = isVoiceMode && searchClass.needsSearch
@@ -979,15 +1001,11 @@ app.post('/api/transcribe', async (req, res) => {
     }
 
     const cleanBase64 = audioBase64.replace(/^data:audio\/[a-zA-Z0-9.+_-]+;base64,/, '').trim();
-    const langHintMap: Record<string, string> = {
-      'bn-BD': 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.',
-      'en-US': 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.',
-      'hi-IN': 'The speaker may speak Hindi (हिन्दी) or natural mixed Hindi-English. Preserve Hindi words in Devanagari script and English words verbatim without translating.',
-      'ur-PK': 'The speaker may speak Urdu (اردو) or natural mixed Urdu-English. Preserve Urdu words in Urdu script and English words verbatim without translating.',
-      'ne-NP': 'The speaker may speak Nepali (नेपाली) or natural mixed Nepali-English. Preserve Nepali words in Devanagari script and English words verbatim without translating.',
-      auto: 'Auto-detect Bengali (বাংলা), English, Hindi (हिन्दी), Urdu (اردو), Nepali (नेपाली), or natural code-switching mixes. Preserve each language accurately in its natural script without translating.'
-    };
-    const langHint = langHintMap[String(language)] || langHintMap.auto;
+    const langInfo = resolveSupportedLanguageInfo(String(language || 'auto'));
+    const langHint =
+      langInfo.code === 'auto'
+        ? 'Auto-detect any spoken language (including Bengali/বাংলা, English, Hindi, Urdu, Nepali, Arabic, Spanish, French, or natural mixed code-switching). Preserve each language accurately in its native script without translating.'
+        : `The speaker may speak ${langInfo.label} (${langInfo.nativeLabel}) or natural mixed ${langInfo.label}-English code-switching. Preserve ${langInfo.label} words in their native script and English words verbatim without translating either.`;
 
     const clientAi = createGeminiClient(effectiveKey);
     let lastErr: any = null;
@@ -1166,19 +1184,27 @@ app.post('/api/analyze-screen', async (req, res) => {
     }
 
     const base64Data = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-    const userPrompt = query || (language === 'bn-BD'
+    const screenLangInfo = resolveSupportedLanguageInfo(String(language || 'en-US'));
+    const isBengaliScreen =
+      screenLangInfo.ttsLocale.toLowerCase().startsWith('bn') ||
+      screenLangInfo.code.toLowerCase().startsWith('bn');
+    const userPrompt = query || (isBengaliScreen
       ? 'এই স্ক্রিনের দিকে তাকিয়ে বলুন কি দেখা যাচ্ছে, গুরুত্বপূর্ণ টেক্সট এবং ব্যবহারকারীকে কি পরামর্শ দিবেন।'
       : 'Analyze this full device screen. Read and summarize the on-screen contents, key buttons, and provide helpful guidance.');
 
     if (effectiveGeminiKey) {
       try {
         const client = createGeminiClient(effectiveGeminiKey);
+        const targetLangLabel =
+          screenLangInfo.code === 'auto'
+            ? 'the primary language visible on screen or the user query language'
+            : `natural, conversational ${screenLangInfo.label} (${screenLangInfo.nativeLabel})`;
         const systemPrompt = `You are Zuzu AI, an Android assistant with real-time Multimodal Screen Reading.
 Analyze the user's screen screenshot and provide a clear, warm explanation of:
 1. What app or content is visible.
 2. Key text, buttons, and important details.
 3. Helpful next steps.
-Respond in ${language === 'bn-BD' ? 'warm natural Bengali' : 'warm conversational English'}.`;
+Respond in ${targetLangLabel}.`;
 
         const { response } = await generateWithGeminiResilience(client, {
           contents: [
@@ -1203,7 +1229,7 @@ Respond in ${language === 'bn-BD' ? 'warm natural Bengali' : 'warm conversationa
       }
     }
 
-    const fallbackAnalysis = language === 'bn-BD'
+    const fallbackAnalysis = isBengaliScreen
       ? `স্ক্রিন স্ক্যান করা হয়েছে। ডিসপ্লেতে অ্যাপ ইন্টারফেস এবং সক্রিয় কন্টেন্ট সনাক্ত হয়েছে। বিস্তারিত বিশ্লেষণের জন্য Settings থেকে Gemini API Key সংযুক্ত করুন।`
       : `Screen snapshot scanned. Configure your Google Gemini API key in Settings for live multimodal screen analysis.`;
 
@@ -1216,6 +1242,9 @@ Respond in ${language === 'bn-BD' ? 'warm natural Bengali' : 'warm conversationa
     res.status(500).json({ error: 'Failed to analyze screen.' });
   }
 });
+
+// Cache whether speechMetadata.style is rejected by the Gemini TTS endpoint
+let serverSpeechMetadataUnsupported = false;
 
 // Endpoint: Unified Google Gemini Neural TTS (v1beta expressive style delivery)
 app.post('/api/tts', async (req, res) => {
@@ -1265,7 +1294,10 @@ app.post('/api/tts', async (req, res) => {
 
     let lastErr: any = null;
     for (const ttsModel of GEMINI_MODELS.ttsFallbacks) {
-      const attemptStyles = ttsModel === 'gemini-3.8-flash-tts' && stylePrompt ? [stylePrompt, ''] : [''];
+      const attemptStyles =
+        ttsModel === 'gemini-3.8-flash-tts' && stylePrompt && !serverSpeechMetadataUnsupported
+          ? [stylePrompt, '']
+          : [''];
 
       for (const activeStyle of attemptStyles) {
         let timeoutHandle: NodeJS.Timeout | null = null;
@@ -1329,9 +1361,10 @@ app.post('/api/tts', async (req, res) => {
           lastErr = err;
           const msg = err?.message || '';
           if (activeStyle && (err?.status === 400 || /INVALID_ARGUMENT|speechMetadata/i.test(msg))) {
+            serverSpeechMetadataUnsupported = true;
             continue;
           }
-          if (/404|NOT_FOUND|not found/i.test(msg)) {
+          if (err?.status === 401 || err?.status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) {
             break;
           }
           break;

@@ -19,6 +19,7 @@ import { parseEmotionTaggedResponse, validateVoiceTranscript } from '../utils/co
 import {
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
+  executeAppLaunchIntent,
   PendingReminderClarification,
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
@@ -118,6 +119,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   useEffect(() => {
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.hidden) {
+        const hadCapture = Boolean(captureControllerRef.current || continuousRestartTimerRef.current);
         if (continuousRestartTimerRef.current) {
           clearTimeout(continuousRestartTimerRef.current);
           continuousRestartTimerRef.current = null;
@@ -128,6 +130,10 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         }
         forceCancelAllVoiceCapture();
         setIsListening(false);
+        if (hadCapture) {
+          setIsSessionActive(false);
+          setStatusMessage('Paused in background • Tap orb to resume');
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -720,6 +726,15 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       const actionIntent = await detectVoiceActionIntentSmart(cleanSpokenText, settingsRef.current.customGeminiApiKey);
       if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
+        let finalSpoken = actionIntent.spokenConfirmation;
+        if (actionIntent.intentType === 'open_app') {
+          const launchOutcome = await executeAppLaunchIntent(
+            actionIntent,
+            /[\u0980-\u09FF]/.test(cleanSpokenText)
+          );
+          if (isCancelledRef.current) return;
+          finalSpoken = launchOutcome.message;
+        }
         if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
           pendingClarificationRef.current = actionIntent.pendingClarification;
         }
@@ -743,15 +758,15 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
 
         appendVoiceMessage({
           sender: 'assistant',
-          text: actionIntent.spokenConfirmation,
+          text: finalSpoken,
           timestamp: Date.now() + 100,
           voiceIdentity: currentId,
           audioDuration: 3
         });
 
         setIsProcessing(false);
-        setAiReplyText(actionIntent.spokenConfirmation);
-        speakZuzuResponse(actionIntent.spokenConfirmation, currentId);
+        setAiReplyText(finalSpoken);
+        speakZuzuResponse(finalSpoken, currentId);
         return;
       }
 

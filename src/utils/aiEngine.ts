@@ -141,11 +141,11 @@ export function generateIntelligentAnswer(options: GenerateResponseOptions): str
     if (personality === 'GF Mode') {
       return `I'm ${identityName}! I'm always right here by your side whenever you need someone to talk to, laugh with, or help you through your day ❤️.`;
     }
-    if (personality === 'Developer') {
-      return `I am ${identityName}. System architecture: Dual-identity neural conversational assistant running on Android with Gemini neural voice, unified Gemini intelligence, and isolated message storage.`;
+    if (personality === 'Zen G') {
+      return `আমি ${identityName} রে ভাই—তোর অল-টাইম চিল দোস্ত আর জেন-জি অ্যাসিস্ট্যান্ট! বল, আজ কোন প্যারা সলভ করবো?`;
     }
 
-    return `My name is ${identityName} (Zuzu AI, formerly STONIC AI). I am your intelligent Android assistant equipped with dual voice identities, 10 personalities, and continuous listening. How can I help you today?`;
+    return `My name is ${identityName} (Zuzu AI). I am your intelligent Android assistant with dual voice identities, 7 personalities, and multilingual voice support. How can I help you today?`;
   }
 
   // 2. Explaining Artificial Intelligence
@@ -167,30 +167,6 @@ export function generateIntelligentAnswer(options: GenerateResponseOptions): str
 ৪. কম্পিউটার ভিশন: ছবি ও ভিডিও বিশ্লেষণ করার ক্ষমতা।
 
 আজকের দিনে স্বাস্থ্যসেবা, মহাকাশ গবেষণা, রোবোটিক্স, প্রোগ্রামিং এবং আমাদের দৈনন্দিন স্মার্টফোনে AI অত্যন্ত গুরুত্বপূর্ণ ভূমিকা পালন করছে।`;
-    }
-
-    if (personality === 'Teacher') {
-      return `Think of Artificial Intelligence (AI) like teaching a computer to observe the world and learn from experience, just like a curious student!
-
-Here is how it works step-by-step:
-1. The Foundation: Traditional computer programs follow strict recipes ("if this, do that"). AI, by contrast, is given vast libraries of examples and figures out the underlying patterns on its own.
-2. Machine Learning: Instead of coding every rule by hand, algorithms (like statistical learners) adjust their internal parameters as they see more data.
-3. Neural Networks: Inspired by biological neurons in the human brain, artificial neural networks pass information through interconnected mathematical layers to detect subtle nuances.
-4. Generative AI: Modern models (like large language models) predict the most logical, creative next sequence of concepts to converse, write code, or solve complex challenges.
-
-In short, AI isn't magic—it is advanced pattern recognition operating at superhuman speed!`;
-    }
-
-    if (personality === 'Developer') {
-      return `Artificial Intelligence (AI) encompasses systems capable of synthesizing cognition, inference, and optimization.
-
-Core Architectural Paradigms:
-• Machine Learning (ML): Supervised (loss minimization via gradient descent), unsupervised (clustering, dimensionality reduction), and reinforcement learning (Markov decision processes, Q-learning).
-• Deep Neural Networks: Multi-layer perceptrons, Transformers with self-attention mechanisms (calculating Query-Key-Value matrices), CNNs for spatial convolutions, and RNN/LSTMs for sequential temporal tokens.
-• Generative Models: Autoregressive token generation (e.g. Decoder-only Transformers), Diffusion models (denoising score-matching), and GANs.
-• Latent Spaces: High-dimensional vector embeddings where semantic proximity corresponds to geometric cosine distance.
-
-Today, AI powers autonomous systems, automated compiler optimizations, natural language interfaces, and accelerated scientific discovery.`;
     }
 
     return `Artificial Intelligence (AI) refers to computer systems designed to perform tasks that typically require human intelligence. These tasks include pattern recognition, learning from experience, language comprehension, visual perception, and logical decision-making.
@@ -279,33 +255,14 @@ console.log(reverseString("Zuzu AI")); // Output: "IA uzuZ"
 
   // 7. General Context-Rich Response based on personality
   if (isBengali) {
+    if (personality === 'Zen G') {
+      return `আরে ব্যাটা, একদম প্যারা নিস না—আমি তো আছিই! তোর আসল প্রশ্ন বা কাজটা বল, এক্ষুনি সলভ করে দিচ্ছি।`;
+    }
     return `${identityName} হিসেবে আমি আপনাকে বাংলা ও ইংরেজি উভয় ভাষায় সরাসরি সহায়তা করতে প্রস্তুত। আপনি যদি কোনো নির্দিষ্ট কোড, প্রযুক্তিগত তথ্য, ব্যাখ্যা বা ভয়েস কমান্ড সম্পর্কে জানতে চান, আমাকে বলুন!`;
   }
 
-  if (personality === 'Teacher') {
-    return `To understand this clearly, let's break it down into core principles:
-
-1. Core Concept: Everything begins with understanding the essential fundamentals.
-2. Practical Application: When applied in real-world scenarios, this allows us to solve concrete challenges reliably.
-3. Key Takeaway: Focus on the foundation first, and the deeper nuances connect naturally.
-
-Would you like me to walk through a practical example or deep-dive into any part?`;
-  }
-
-  if (personality === 'Developer') {
-    return `Here is a technical analysis and recommended architectural approach:
-
-• Implementation: Prioritize modular components, predictable state flow, and clean separation of concerns.
-• Performance: Maintain sub-millisecond execution with O(1) or O(log N) algorithms wherever feasible.
-• Resiliency: Handle edge cases, network partitioning, and race conditions gracefully.
-
-Let me know if you would like production-ready code examples, schema definitions, or benchmarks.`;
-  }
-
-  if (personality === 'Hungry') {
-    return `Now that is something we can really sink our teeth into! Just thinking about it gives me a craving for a warm, fragrant plate of Biryani with crispy fried onions, or fresh wood-fired pizza with bubbling mozzarella! 🍕
-
-I'm energized and ready to dive into every detail with you. What specific angle would you like to explore first?`;
+  if (personality === 'Zen G') {
+    return `Yo, zero stress—drop whatever you actually need and I got your back right away. No cap, let's get it sorted!`;
   }
 
   if (personality === 'Funny') {

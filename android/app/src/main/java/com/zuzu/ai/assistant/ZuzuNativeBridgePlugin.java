@@ -10,8 +10,10 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.MediaScannerConnection;
@@ -106,6 +108,10 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     private final Queue<String> pendingSpeechLocales = new ArrayDeque<>();
     private final AtomicBoolean isSpeechSessionActive = new AtomicBoolean(false);
     private final AtomicLong speechSessionCounter = new AtomicLong(0L);
+    private volatile boolean recognizerListeningActive = false;
+    private boolean systemBeepMutedForSpeech = false;
+    private boolean prevNotificationMuted = false;
+    private boolean prevSystemMuted = false;
 
     private final AtomicBoolean isNativeAudioCaptureActive = new AtomicBoolean(false);
     private Thread nativeAudioCaptureThread;
@@ -334,6 +340,51 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         call.resolve(buildPermissionSnapshot());
     }
 
+    private final Runnable restoreSpeechMuteRunnable = this::restoreSystemChimeMuteIfNeeded;
+
+    private void muteSystemChimeBriefly() {
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            mainHandler.removeCallbacks(restoreSpeechMuteRunnable);
+            if (!systemBeepMutedForSpeech) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    prevNotificationMuted = am.isStreamMute(AudioManager.STREAM_NOTIFICATION);
+                    prevSystemMuted = am.isStreamMute(AudioManager.STREAM_SYSTEM);
+                } else {
+                    prevNotificationMuted = false;
+                    prevSystemMuted = false;
+                }
+                if (!prevNotificationMuted) {
+                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0);
+                }
+                if (!prevSystemMuted) {
+                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0);
+                }
+                systemBeepMutedForSpeech = true;
+            }
+            mainHandler.postDelayed(restoreSpeechMuteRunnable, 450);
+        } catch (Exception ignored) {}
+    }
+
+    private void restoreSystemChimeMuteIfNeeded() {
+        if (!systemBeepMutedForSpeech) return;
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                if (!prevNotificationMuted) {
+                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0);
+                }
+                if (!prevSystemMuted) {
+                    am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0);
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            systemBeepMutedForSpeech = false;
+        }
+    }
+
     private List<String> buildLocaleCandidates(String langTag) {
         Set<String> ordered = new LinkedHashSet<>();
         String clean = langTag != null ? langTag.trim() : "en-US";
@@ -355,8 +406,6 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             ordered.add("ne-NP");
             ordered.add("ne");
         } else if ("auto".equalsIgnoreCase(clean) || clean.isEmpty()) {
-            // Prioritize Bengali/Banglish primary recognition so mixed Bangla-English isn't forced into en-US,
-            // while EXTRA_ADDITIONAL_LANGUAGES keeps en-US active simultaneously.
             ordered.add("bn-BD");
             ordered.add("en-US");
             if (sysTag != null && !sysTag.trim().isEmpty()) {
@@ -364,11 +413,14 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             }
         } else {
             ordered.add(clean);
+            int dashIdx = clean.indexOf('-');
+            if (dashIdx > 0) {
+                ordered.add(clean.substring(0, dashIdx));
+            }
             if (sysTag != null && !sysTag.trim().isEmpty()) {
                 ordered.add(sysTag);
             }
             ordered.add("en-US");
-            ordered.add("en-GB");
         }
         return new ArrayList<>(ordered);
     }
@@ -378,8 +430,11 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     }
 
     private void destroySpeechRecognizerInternal(boolean cancelFirst) {
+        boolean wasListening = recognizerListeningActive;
+        recognizerListeningActive = false;
         if (speechRecognizer != null) {
-            if (cancelFirst) {
+            if (cancelFirst && wasListening) {
+                muteSystemChimeBriefly();
                 try {
                     speechRecognizer.cancel();
                 } catch (Exception ignored) {}
@@ -482,6 +537,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 @Override
                 public void onEndOfSpeech() {
                     if (sessionId != speechSessionCounter.get()) return;
+                    recognizerListeningActive = false;
                     mainHandler.post(() -> {
                         if (sessionId == speechSessionCounter.get()) {
                             notifyListeners("nativeSpeechEnd", new JSObject());
@@ -492,6 +548,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 @Override
                 public void onError(int error) {
                     if (sessionId != speechSessionCounter.get()) return;
+                    recognizerListeningActive = false;
                     // Recognizer already terminated on error; destroy without redundant cancel() chime
                     destroySpeechRecognizerInternal(false);
 
@@ -530,6 +587,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 @Override
                 public void onResults(Bundle results) {
                     if (sessionId != speechSessionCounter.get()) return;
+                    recognizerListeningActive = false;
                     isSpeechSessionActive.set(false);
                     pendingSpeechLocales.clear();
                     // Session completed normally; destroy without calling cancel() to prevent duplicate OEM end-chime
@@ -574,11 +632,19 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, resolvedLang);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, resolvedLang);
-            intent.putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", new String[]{"bn-BD", "en-US", "hi-IN", "ur-PK", "ne-NP"});
+            Set<String> extraLangs = new LinkedHashSet<>();
+            extraLangs.add(resolvedLang);
+            String sysTag = Locale.getDefault() != null ? Locale.getDefault().toLanguageTag() : "";
+            if (!sysTag.isEmpty()) extraLangs.add(sysTag);
+            extraLangs.add("bn-BD");
+            extraLangs.add("en-US");
+            intent.putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", extraLangs.toArray(new String[0]));
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
 
+            muteSystemChimeBriefly();
+            recognizerListeningActive = true;
             speechRecognizer.startListening(intent);
 
             if (initialCall != null) {
@@ -588,9 +654,10 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 initialCall.resolve(ret);
             }
         } catch (Exception e) {
+            recognizerListeningActive = false;
             isSpeechSessionActive.set(false);
             pendingSpeechLocales.clear();
-            destroySpeechRecognizerInternal();
+            destroySpeechRecognizerInternal(false);
             if (initialCall != null) {
                 initialCall.reject("Could not start speech recognizer: " + e.getMessage());
             } else {
@@ -606,9 +673,12 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     @PluginMethod
     public void stopNativeSpeech(PluginCall call) {
         mainHandler.post(() -> {
+            boolean wasActive = recognizerListeningActive;
+            recognizerListeningActive = false;
             isSpeechSessionActive.set(false);
             pendingSpeechLocales.clear();
-            if (speechRecognizer != null) {
+            if (speechRecognizer != null && wasActive) {
+                muteSystemChimeBriefly();
                 try {
                     speechRecognizer.stopListening();
                 } catch (Exception ignored) {}
@@ -722,7 +792,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                             }
                         }
 
-                        if (heardSpeech && silentMs >= 650L) {
+                        if (heardSpeech && silentMs >= 1250L) {
                             isNativeAudioCaptureActive.set(false);
                             mainHandler.post(() -> notifyListeners("nativeAudioSilenceDetected", new JSObject()));
                             break;
@@ -858,7 +928,8 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     }
 
     private Locale resolveBestTtsLocale(String lang) {
-        String lower = lang != null ? lang.trim().toLowerCase(Locale.US) : "en-us";
+        String clean = lang != null ? lang.trim() : "en-US";
+        String lower = clean.toLowerCase(Locale.US);
         if (lower.startsWith("bn")) {
             Locale[] bnCandidates = new Locale[]{
                     new Locale("bn", "BD"),
@@ -870,25 +941,16 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                     return loc;
                 }
             }
-        } else if (lower.startsWith("hi")) {
-            Locale[] hiCandidates = new Locale[]{new Locale("hi", "IN"), new Locale("hi")};
-            for (Locale loc : hiCandidates) {
-                if (textToSpeech.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
-                    return loc;
+        }
+        if (!clean.isEmpty() && !"auto".equals(lower)) {
+            Locale requested = Locale.forLanguageTag(clean.replace('_', '-'));
+            if (requested != null && !requested.getLanguage().isEmpty()) {
+                if (textToSpeech.isLanguageAvailable(requested) >= TextToSpeech.LANG_AVAILABLE) {
+                    return requested;
                 }
-            }
-        } else if (lower.startsWith("ur")) {
-            Locale[] urCandidates = new Locale[]{new Locale("ur", "PK"), new Locale("ur", "IN"), new Locale("ur")};
-            for (Locale loc : urCandidates) {
-                if (textToSpeech.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
-                    return loc;
-                }
-            }
-        } else if (lower.startsWith("ne")) {
-            Locale[] neCandidates = new Locale[]{new Locale("ne", "NP"), new Locale("ne")};
-            for (Locale loc : neCandidates) {
-                if (textToSpeech.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
-                    return loc;
+                Locale baseLoc = new Locale(requested.getLanguage());
+                if (textToSpeech.isLanguageAvailable(baseLoc) >= TextToSpeech.LANG_AVAILABLE) {
+                    return baseLoc;
                 }
             }
         }
@@ -1001,58 +1063,96 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         String appName = call.getString("appName", "").trim();
         String explicitPackage = call.getString("packageName", "").trim();
         String fallbackUrl = call.getString("fallbackUrl", "").trim();
+        boolean allowWebFallback = Boolean.TRUE.equals(call.getBoolean("allowWebFallback", false));
         Context ctx = getContext();
         PackageManager pm = ctx.getPackageManager();
 
         try {
-            String targetPkg = explicitPackage;
-            if (targetPkg.isEmpty() && !appName.isEmpty()) {
-                targetPkg = resolveKnownPackageName(appName.toLowerCase(Locale.US));
+            List<String> candidatePackages = new ArrayList<>();
+            if (!explicitPackage.isEmpty()) {
+                candidatePackages.add(explicitPackage);
+            }
+            if (!appName.isEmpty()) {
+                candidatePackages.addAll(resolveKnownPackageCandidates(appName.toLowerCase(Locale.US)));
             }
 
-            if (!targetPkg.isEmpty()) {
+            for (String targetPkg : candidatePackages) {
+                if (targetPkg == null || targetPkg.isEmpty()) continue;
                 Intent launchIntent = pm.getLaunchIntentForPackage(targetPkg);
                 if (launchIntent != null) {
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     ctx.startActivity(launchIntent);
                     JSObject ret = new JSObject();
                     ret.put("launched", true);
+                    ret.put("installed", true);
                     ret.put("packageName", targetPkg);
-                    ret.put("matchedLabel", appName);
+                    ret.put("matchedLabel", appName.isEmpty() ? targetPkg : appName);
                     call.resolve(ret);
                     return;
                 }
             }
 
             if (!appName.isEmpty()) {
-                String needle = appName.toLowerCase(Locale.US);
-                List<ApplicationInfo> apps = pm.getInstalledApplications(PackageManager.GET_META_DATA);
-                for (ApplicationInfo info : apps) {
-                    CharSequence labelSeq = pm.getApplicationLabel(info);
-                    if (labelSeq == null) continue;
-                    String label = labelSeq.toString().toLowerCase(Locale.US);
-                    if (label.equals(needle) || label.contains(needle)) {
-                        Intent launchIntent = pm.getLaunchIntentForPackage(info.packageName);
-                        if (launchIntent != null) {
-                            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            ctx.startActivity(launchIntent);
-                            JSObject ret = new JSObject();
-                            ret.put("launched", true);
-                            ret.put("packageName", info.packageName);
-                            ret.put("matchedLabel", labelSeq.toString());
-                            call.resolve(ret);
-                            return;
+                String needle = normalizeAppLabel(appName);
+                Intent mainIntent = new Intent(Intent.ACTION_MAIN);
+                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> launcherActivities = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL);
+
+                ResolveInfo bestMatch = null;
+                String bestLabel = "";
+                int bestScore = 0;
+
+                for (ResolveInfo ri : launcherActivities) {
+                    if (ri.activityInfo == null) continue;
+                    CharSequence labelSeq = ri.loadLabel(pm);
+                    String rawLabel = labelSeq != null ? labelSeq.toString() : "";
+                    String normLabel = normalizeAppLabel(rawLabel);
+                    String normPkg = ri.activityInfo.packageName != null ? ri.activityInfo.packageName.toLowerCase(Locale.US) : "";
+
+                    int score = 0;
+                    if (!normLabel.isEmpty()) {
+                        if (normLabel.equals(needle)) {
+                            score = 100;
+                        } else if (normLabel.startsWith(needle) || needle.startsWith(normLabel)) {
+                            score = 80;
+                        } else if (normLabel.contains(needle)) {
+                            score = 60;
                         }
                     }
+                    if (score == 0 && !needle.isEmpty() && normPkg.contains(needle.replace(" ", ""))) {
+                        score = 40;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestMatch = ri;
+                        bestLabel = rawLabel.isEmpty() ? ri.activityInfo.packageName : rawLabel;
+                        if (score == 100) break;
+                    }
+                }
+
+                if (bestMatch != null && bestMatch.activityInfo != null) {
+                    Intent explicitLaunch = new Intent(Intent.ACTION_MAIN);
+                    explicitLaunch.addCategory(Intent.CATEGORY_LAUNCHER);
+                    explicitLaunch.setClassName(bestMatch.activityInfo.packageName, bestMatch.activityInfo.name);
+                    explicitLaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(explicitLaunch);
+                    JSObject ret = new JSObject();
+                    ret.put("launched", true);
+                    ret.put("installed", true);
+                    ret.put("packageName", bestMatch.activityInfo.packageName);
+                    ret.put("matchedLabel", bestLabel);
+                    call.resolve(ret);
+                    return;
                 }
             }
 
-            if (!fallbackUrl.isEmpty()) {
+            if (allowWebFallback && !fallbackUrl.isEmpty()) {
                 Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl));
                 viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 ctx.startActivity(viewIntent);
                 JSObject ret = new JSObject();
                 ret.put("launched", true);
+                ret.put("installed", false);
                 ret.put("fallbackUrl", fallbackUrl);
                 call.resolve(ret);
                 return;
@@ -1060,41 +1160,83 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
             JSObject ret = new JSObject();
             ret.put("launched", false);
-            ret.put("reason", "App not installed on device.");
+            ret.put("installed", false);
+            ret.put("reason", (appName.isEmpty() ? "App" : appName) + " is not installed on this device.");
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Could not launch app: " + e.getMessage());
         }
     }
 
-    private String resolveKnownPackageName(String lowerName) {
-        Map<String, String> known = new HashMap<>();
-        known.put("youtube", "com.google.android.youtube");
-        known.put("whatsapp", "com.whatsapp");
-        known.put("facebook", "com.facebook.katana");
-        known.put("messenger", "com.facebook.orca");
-        known.put("chrome", "com.android.chrome");
-        known.put("browser", "com.android.chrome");
-        known.put("instagram", "com.instagram.android");
-        known.put("telegram", "org.telegram.messenger");
-        known.put("spotify", "com.spotify.music");
-        known.put("gmail", "com.google.android.gm");
-        known.put("maps", "com.google.android.apps.maps");
-        known.put("google maps", "com.google.android.apps.maps");
-        known.put("calendar", "com.google.android.calendar");
-        known.put("calculator", "com.google.android.calculator");
-        known.put("clock", "com.google.android.deskclock");
-        known.put("play store", "com.android.vending");
-        known.put("photos", "com.google.android.apps.photos");
-        known.put("gallery", "com.google.android.apps.photos");
-        known.put("tiktok", "com.zhiliaoapp.musically");
+    private String normalizeAppLabel(String raw) {
+        return raw == null ? "" : raw.toLowerCase(Locale.US).replaceAll("[^\\p{L}\\p{N}\\s]", " ").replaceAll("\\s+", " ").trim();
+    }
 
-        for (Map.Entry<String, String> entry : known.entrySet()) {
-            if (lowerName.contains(entry.getKey())) {
-                return entry.getValue();
+    private List<String> resolveKnownPackageCandidates(String lowerName) {
+        String clean = lowerName.trim();
+        Map<String, String[]> known = new HashMap<>();
+        known.put("facebook", new String[]{"com.facebook.katana", "com.facebook.lite"});
+        known.put("fb", new String[]{"com.facebook.katana", "com.facebook.lite"});
+        known.put("facebook lite", new String[]{"com.facebook.lite", "com.facebook.katana"});
+        known.put("youtube", new String[]{"com.google.android.youtube"});
+        known.put("yt", new String[]{"com.google.android.youtube"});
+        known.put("whatsapp", new String[]{"com.whatsapp", "com.whatsapp.w4b"});
+        known.put("whatsapp business", new String[]{"com.whatsapp.w4b", "com.whatsapp"});
+        known.put("messenger", new String[]{"com.facebook.orca", "com.facebook.mlite"});
+        known.put("messenger lite", new String[]{"com.facebook.mlite", "com.facebook.orca"});
+        known.put("chrome", new String[]{"com.android.chrome"});
+        known.put("browser", new String[]{"com.android.chrome"});
+        known.put("instagram", new String[]{"com.instagram.android"});
+        known.put("telegram", new String[]{"org.telegram.messenger"});
+        known.put("snapchat", new String[]{"com.snapchat.android"});
+        known.put("twitter", new String[]{"com.twitter.android"});
+        known.put("discord", new String[]{"com.discord"});
+        known.put("spotify", new String[]{"com.spotify.music"});
+        known.put("netflix", new String[]{"com.netflix.mediaclient"});
+        known.put("zoom", new String[]{"us.zoom.videomeetings"});
+        known.put("google meet", new String[]{"com.google.android.apps.meetings"});
+        known.put("meet", new String[]{"com.google.android.apps.meetings"});
+        known.put("gmail", new String[]{"com.google.android.gm"});
+        known.put("google maps", new String[]{"com.google.android.apps.maps"});
+        known.put("maps", new String[]{"com.google.android.apps.maps"});
+        known.put("calendar", new String[]{"com.google.android.calendar"});
+        known.put("calculator", new String[]{"com.google.android.calculator"});
+        known.put("clock", new String[]{"com.google.android.deskclock"});
+        known.put("play store", new String[]{"com.android.vending"});
+        known.put("photos", new String[]{"com.google.android.apps.photos"});
+        known.put("gallery", new String[]{"com.google.android.apps.photos"});
+        known.put("phone", new String[]{"com.google.android.dialer"});
+        known.put("dialer", new String[]{"com.google.android.dialer"});
+        known.put("messages", new String[]{"com.google.android.apps.messaging"});
+        known.put("files", new String[]{"com.google.android.apps.nbu.files"});
+        known.put("tiktok", new String[]{"com.zhiliaoapp.musically"});
+        known.put("bkash", new String[]{"com.bKash.customerapp"});
+        known.put("nagad", new String[]{"com.konasl.nagad"});
+        known.put("rocket", new String[]{"com.dbbl.mbs.apps.main"});
+        known.put("pathao", new String[]{"com.pathao.user"});
+        known.put("foodpanda", new String[]{"com.global.foodpanda.android"});
+        known.put("daraz", new String[]{"com.daraz.android"});
+        known.put("uber", new String[]{"com.ubercab"});
+
+        List<String> out = new ArrayList<>();
+        if ("x".equals(clean)) {
+            out.add("com.twitter.android");
+            return out;
+        }
+        if (known.containsKey(clean)) {
+            for (String pkg : known.get(clean)) out.add(pkg);
+            return out;
+        }
+        String bestKey = "";
+        for (String key : known.keySet()) {
+            if (clean.contains(key) && key.length() > bestKey.length()) {
+                bestKey = key;
             }
         }
-        return "";
+        if (!bestKey.isEmpty()) {
+            for (String pkg : known.get(bestKey)) out.add(pkg);
+        }
+        return out;
     }
 
     @PluginMethod
@@ -1750,9 +1892,11 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         stopNativeAudioCaptureThreadInternal();
         mainHandler.post(() -> {
             clearPendingTts();
+            recognizerListeningActive = false;
             isSpeechSessionActive.set(false);
             pendingSpeechLocales.clear();
-            destroySpeechRecognizerInternal();
+            destroySpeechRecognizerInternal(false);
+            restoreSystemChimeMuteIfNeeded();
             if (textToSpeech != null) {
                 try {
                     textToSpeech.shutdown();

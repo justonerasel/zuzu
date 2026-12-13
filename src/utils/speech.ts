@@ -56,11 +56,16 @@ function resolveRecognitionLanguage(lang: RecognitionLanguage): string {
 function resolveWebSpeechLanguage(lang: RecognitionLanguage): string {
   if (lang && lang !== 'auto') return lang;
   if (typeof navigator !== 'undefined') {
-    const navLang = (navigator.language || '').toLowerCase();
-    if (navLang.startsWith('bn')) return 'bn-BD';
-    if (navLang.startsWith('hi')) return 'hi-IN';
-    if (navLang.startsWith('ur')) return 'ur-PK';
-    if (navLang.startsWith('ne')) return 'ne-NP';
+    const navLang = (navigator.language || '').trim();
+    if (navLang) {
+      const lower = navLang.toLowerCase();
+      if (lower === 'bn') return 'bn-BD';
+      if (lower === 'en') return 'en-US';
+      if (lower === 'hi') return 'hi-IN';
+      if (lower === 'ur') return 'ur-PK';
+      if (lower === 'ne') return 'ne-NP';
+      return navLang;
+    }
   }
   return 'en-US';
 }
@@ -226,7 +231,7 @@ async function startCloudAudioRecordingFallback(params: {
               silentTicks = 0;
             } else if (heardSpeech) {
               silentTicks++;
-              if (silentTicks >= 5) {
+              if (silentTicks >= 11) {
                 stopRecording();
               }
             }
@@ -237,7 +242,7 @@ async function startCloudAudioRecordingFallback(params: {
       recorder.start(250);
       onListeningStarted?.();
       onPartial?.('Listening...');
-      maxTimer = setTimeout(() => stopRecording(), 9000);
+      maxTimer = setTimeout(() => stopRecording(), 14000);
 
       return {
         stop: () => stopRecording(),
@@ -335,7 +340,7 @@ async function startCloudAudioRecordingFallback(params: {
       onPartial?.('Listening...');
       maxTimer = setTimeout(() => {
         void finishNativeCapture();
-      }, 9500);
+      }, 14000);
       return {
         stop: () => {
           void finishNativeCapture();
@@ -544,8 +549,8 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
           await nativePlugin.addListener('nativeSpeechEnd', () => {
             if (isStale() || switchedToFallback) return;
             if (endGraceTimer) clearTimeout(endGraceTimer);
-            // Process promptly once speech ends instead of stalling
-            const waitMs = latestTranscript.trim().length > 0 ? 180 : 650;
+            // Allow slower OEM onResults final callback after Bangla pauses
+            const waitMs = latestTranscript.trim().length > 0 ? 420 : 900;
             endGraceTimer = setTimeout(() => {
               endGraceTimer = null;
               if (!completed && !isStale() && !switchedToFallback) {

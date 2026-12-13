@@ -16,6 +16,7 @@ import {
   detectExplicitLanguageSwitch,
   detectMessageLanguage,
   parseEmotionTaggedResponse,
+  resolveSupportedLanguageInfo,
   setSessionLanguageOverride
 } from './conversationEngine';
 
@@ -786,6 +787,8 @@ function wrapPcm16MonoAsWavBytes(pcmBytes: Uint8Array, sampleRate = 24000): Uint
 /**
  * Direct Gemini TTS REST call (used in standalone Android APK when backend proxy isn't available)
  */
+let speechMetadataUnsupported = false;
+
 export async function directGeminiSpeechGenerate(params: {
   apiKey: string;
   text: string;
@@ -802,7 +805,7 @@ export async function directGeminiSpeechGenerate(params: {
   for (const ttsModel of GEMINI_TTS_CANDIDATES) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
     const attemptPayloads: Array<Record<string, any>> = [];
-    if (styleText && ttsModel === 'gemini-3.8-flash-tts') {
+    if (styleText && ttsModel === 'gemini-3.8-flash-tts' && !speechMetadataUnsupported) {
       attemptPayloads.push({
         contents: [{ parts: [{ text: trimmedText, speechMetadata: { style: styleText } }] }],
         generationConfig: {
@@ -845,15 +848,17 @@ export async function directGeminiSpeechGenerate(params: {
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
-        const rawMsg = errJson?.error?.message || '';
+        const rawMsg = String(errJson?.error?.message || '');
         if (res.status === 400 && payload.contents?.[0]?.parts?.[0]?.speechMetadata) {
-          // Retry same model cleanly without speechMetadata if rejected
+          // Cache rejection so subsequent chunks skip the wasted 400 roundtrip
+          speechMetadataUnsupported = true;
           continue;
         }
-        if (res.status === 404 || /NOT_FOUND|not found/i.test(rawMsg)) {
-          break;
+        if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
+          return null;
         }
-        return null;
+        // Try fallback TTS candidate model (e.g. gemini-3.8-flash-lite-tts) on 404/503/429/etc.
+        break;
       }
 
       const data = await res.json();
@@ -1334,15 +1339,11 @@ export async function transcribeAudioWithGemini(params: {
   }
 
   const cleanBase64 = params.audioBase64.replace(/^data:audio\/[a-zA-Z0-9.+_-]+;base64,/, '').trim();
-  const langHintMap: Record<RecognitionLanguage, string> = {
-    'bn-BD': 'The speaker may speak Bengali (বাংলা), English, or natural mixed Bangla-English (code-switching). Preserve Bengali words in Bengali script and English words verbatim without translating either.',
-    'en-US': 'The speaker may speak English or natural mixed English-Bengali. Preserve English verbatim and any Bengali words in Bengali script without translating.',
-    'hi-IN': 'The speaker may speak Hindi (हिन्दी) or natural mixed Hindi-English. Preserve Hindi words in Devanagari script and English words verbatim without translating.',
-    'ur-PK': 'The speaker may speak Urdu (اردو) or natural mixed Urdu-English. Preserve Urdu words in Urdu script and English words verbatim without translating.',
-    'ne-NP': 'The speaker may speak Nepali (नेपाली) or natural mixed Nepali-English. Preserve Nepali words in Devanagari script and English words verbatim without translating.',
-    auto: 'Auto-detect Bengali (বাংলা), English, Hindi (हिन्दी), Urdu (اردو), Nepali (नेपाली), or natural code-switching mixes. Preserve each language accurately in its natural script without translating.'
-  };
-  const langHint = langHintMap[params.language] || langHintMap.auto;
+  const langInfo = resolveSupportedLanguageInfo(params.language);
+  const langHint =
+    langInfo.code === 'auto'
+      ? 'Auto-detect any spoken language (including Bengali/বাংলা, English, Hindi, Urdu, Nepali, Arabic, Spanish, French, or natural mixed code-switching). Preserve each language accurately in its native script without translating.'
+      : `The speaker may speak ${langInfo.label} (${langInfo.nativeLabel}) or natural mixed ${langInfo.label}-English code-switching. Preserve ${langInfo.label} words in their native script and English words verbatim without translating either.`;
 
   let lastError = '';
   for (let mi = 0; mi < GEMINI_TRANSCRIBE_CANDIDATES.length; mi++) {

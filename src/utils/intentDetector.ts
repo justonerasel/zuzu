@@ -265,6 +265,12 @@ export interface VoiceActionIntentResult {
   intentType: VoiceActionIntentType;
   spokenConfirmation: string;
   appTarget?: string;
+  appLaunchPayload?: {
+    appName: string;
+    packageName?: string;
+    fallbackUrl?: string;
+    specialAction?: string;
+  };
   url?: string;
   noteContent?: string;
   reminderContent?: string;
@@ -294,27 +300,90 @@ function triggerExternalUrl(url: string): void {
   }
 }
 
-function triggerAppLaunch(appName: string, fallbackUrl: string, specialAction?: string): void {
+export async function executeAppLaunchIntent(
+  intent: VoiceActionIntentResult,
+  isBengali: boolean
+): Promise<{ executed: boolean; installed: boolean; message: string }> {
+  const payload = intent.appLaunchPayload || {
+    appName: intent.appTarget || 'App',
+    fallbackUrl: intent.url || ''
+  };
+  const displayApp = payload.appName === 'main' ? 'Settings' : payload.appName;
   const nativePlugin = getNativeZuzuPlugin();
-  if (nativePlugin) {
-    if (specialAction === 'camera' && nativePlugin.openSystemCamera) {
-      nativePlugin.openSystemCamera().catch(() => {});
-      return;
+
+  if (!nativePlugin) {
+    return {
+      executed: false,
+      installed: false,
+      message: isBengali
+        ? `অ্যাপ ওপেন ফিচারটি কেবল Zuzu Android অ্যাপের ভেতরে কাজ করে—এখান থেকে সরাসরি ${displayApp} চালু করা যাচ্ছে না।`
+        : `App launching works inside the Zuzu Android app, so ${displayApp} cannot be launched directly from a web browser.`
+    };
+  }
+
+  try {
+    if (payload.specialAction === 'camera' && nativePlugin.openSystemCamera) {
+      const res = await nativePlugin.openSystemCamera();
+      if (res?.opened) {
+        return {
+          executed: true,
+          installed: true,
+          message: isBengali ? 'ঠিক আছে, ক্যামেরা ওপেন করা হয়েছে।' : 'Opening Camera for you right away.'
+        };
+      }
     }
-    if (specialAction === 'settings' && nativePlugin.openDeviceSettingsSection) {
-      nativePlugin.openDeviceSettingsSection({ target: appName.toLowerCase() }).catch(() => {});
-      return;
+
+    if (payload.specialAction === 'settings' && nativePlugin.openDeviceSettingsSection) {
+      const res = await nativePlugin.openDeviceSettingsSection({ target: payload.appName.toLowerCase() });
+      if (res?.opened) {
+        return {
+          executed: true,
+          installed: true,
+          message: isBengali ? `ঠিক আছে, ${displayApp} সেটিংস ওপেন করা হয়েছে।` : `Opening ${displayApp} settings.`
+        };
+      }
     }
+
     if (nativePlugin.launchApp) {
-      nativePlugin.launchApp({ appName, fallbackUrl }).catch(() => {
-        if (fallbackUrl) triggerExternalUrl(fallbackUrl);
+      const res = await nativePlugin.launchApp({
+        appName: payload.appName,
+        packageName: payload.packageName || '',
+        fallbackUrl: payload.fallbackUrl || '',
+        allowWebFallback: false
       });
-      return;
+      if (res?.launched) {
+        const matched = String(res.matchedLabel || displayApp);
+        return {
+          executed: true,
+          installed: true,
+          message: isBengali ? `ঠিক আছে, ${matched} ওপেন করছি।` : `Opening ${matched} for you.`
+        };
+      }
+      return {
+        executed: false,
+        installed: false,
+        message: isBengali
+          ? `আপনার ফোনে ${displayApp} অ্যাপটি ইনস্টল করা নেই।`
+          : `${displayApp} is not installed on your device.`
+      };
     }
+  } catch (err: any) {
+    return {
+      executed: false,
+      installed: false,
+      message: isBengali
+        ? `${displayApp} ওপেন করা যায়নি: ${String(err?.message || 'অ্যাপ চালু করতে সমস্যা হয়েছে')}`
+        : `Could not open ${displayApp}: ${String(err?.message || 'Unable to launch app.')}`
+    };
   }
-  if (fallbackUrl && !fallbackUrl.startsWith('#')) {
-    triggerExternalUrl(fallbackUrl);
-  }
+
+  return {
+    executed: false,
+    installed: false,
+    message: isBengali
+      ? `${displayApp} ওপেন করা সম্ভব হয়নি।`
+      : `Could not launch ${displayApp} on this device.`
+  };
 }
 
 function formatReminderWhen(
@@ -575,38 +644,55 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
   }
 
   // =========================================================================
-  // 1. Open App / Device Settings Intent
+  // 1. Open App / Device Settings Intent (supports Facebook, YouTube & any installed app)
   // =========================================================================
-  const openAppMatch =
-    lower.match(
-      /^(?:please\s+)?(?:open|launch|start)\s+(whatsapp|messenger|chrome|browser|camera|settings|wifi|wi-fi|bluetooth|calculator|spotify|google maps|maps|calendar|gmail|instagram|telegram|phone|dialer|photos|gallery|play store|tiktok)\b/i
-    ) ||
-    (isBengali &&
-      text.match(
-        /(হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ|মেসেঞ্জার|ক্রোম|ক্যামেরা|সেটিংস|ওয়াইফাই|ব্লুটুথ|ক্যালকুলেটর|ম্যাপ|ইনস্টাগ্রাম|টেলিগ্রাম|জিমেইল)\s*(?:ওপেন|চালু|খুলো|খোলো)/i
-      ));
+  const enOpenMatch = text.match(/^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+app)?[.!?]*$/i);
+  const bnOpenMatch = isBengali
+    ? text.match(/^(?:দয়া করে\s+|একটু\s+|প্লিজ\s+)?(.+?)\s*(?:অ্যাপ(?:টি|টা)?\s*)?(?:ওপেন\s*করো|ওপেন|চালু\s*করো|খোলো|খুলো)[.!?।]*$/i)
+    : null;
 
-  if (openAppMatch) {
-    const rawApp = (openAppMatch[1] || '').toLowerCase();
-    let appName = 'App';
+  const openCandidate = (enOpenMatch?.[1] || bnOpenMatch?.[1] || '').trim();
+  const nonAppTargets =
+    /^(?:a\s+chat|new\s+chat|chat|conversation|voice\s+mode|a\s+link|this|that|it|the\s+door|the\s+window|my\s+eyes|your\s+eyes|google\s+(?:and|to)\s+search|browser\s+(?:and|to)\s+search|notes?|reminders?|history)$/i;
+
+  if (openCandidate && openCandidate.length <= 40 && !nonAppTargets.test(openCandidate)) {
+    const rawApp = openCandidate.toLowerCase();
+    let appName = openCandidate;
+    let packageName = '';
     let url = '';
     let special: string | undefined;
 
-    if (rawApp.includes('whatsapp') || rawApp.includes('হোয়াটসঅ্যাপ') || rawApp.includes('হোয়াটসঅ্যাপ')) {
+    if (/\b(?:facebook|fb)\b|ফেসবুক/i.test(rawApp)) {
+      appName = 'Facebook';
+      packageName = 'com.facebook.katana';
+      url = 'https://www.facebook.com';
+    } else if (/\b(?:youtube|yt)\b|ইউটিউব/i.test(rawApp)) {
+      appName = 'YouTube';
+      packageName = 'com.google.android.youtube';
+      url = 'https://www.youtube.com';
+    } else if (rawApp.includes('whatsapp') || /হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ/.test(rawApp)) {
       appName = 'WhatsApp';
+      packageName = 'com.whatsapp';
       url = 'https://wa.me';
     } else if (rawApp.includes('messenger') || rawApp.includes('মেসেঞ্জার')) {
       appName = 'Messenger';
+      packageName = 'com.facebook.orca';
       url = 'https://www.messenger.com';
     } else if (rawApp.includes('instagram') || rawApp.includes('ইনস্টাগ্রাম')) {
       appName = 'Instagram';
+      packageName = 'com.instagram.android';
       url = 'https://www.instagram.com';
     } else if (rawApp.includes('telegram') || rawApp.includes('টেলিগ্রাম')) {
       appName = 'Telegram';
+      packageName = 'org.telegram.messenger';
       url = 'https://t.me';
     } else if (rawApp.includes('gmail') || rawApp.includes('জিমেইল')) {
       appName = 'Gmail';
+      packageName = 'com.google.android.gm';
       url = 'https://mail.google.com';
+    } else if (rawApp.includes('chrome') || rawApp.includes('ক্রোম') || rawApp === 'browser') {
+      appName = 'Chrome';
+      packageName = 'com.android.chrome';
     } else if (rawApp.includes('camera') || rawApp.includes('ক্যামেরা')) {
       appName = 'Camera';
       special = 'camera';
@@ -616,31 +702,64 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
     } else if (rawApp.includes('bluetooth') || rawApp.includes('ব্লুটুথ')) {
       appName = 'Bluetooth';
       special = 'settings';
-    } else if (rawApp.includes('settings') || rawApp.includes('সেটিংস')) {
+    } else if (rawApp === 'settings' || rawApp.includes('device settings') || rawApp.includes('সেটিংস')) {
       appName = 'main';
       special = 'settings';
     } else if (rawApp.includes('maps') || rawApp.includes('ম্যাপ')) {
       appName = 'Google Maps';
+      packageName = 'com.google.android.apps.maps';
       url = 'https://maps.google.com';
-    } else if (rawApp.includes('phone') || rawApp.includes('dialer')) {
+    } else if (rawApp === 'phone' || rawApp === 'dialer') {
       appName = 'Phone';
+      packageName = 'com.google.android.dialer';
       url = 'tel:';
+    } else if (rawApp.includes('বিকাশ') || rawApp.includes('bkash')) {
+      appName = 'bKash';
+      packageName = 'com.bKash.customerapp';
+    } else if (rawApp.includes('নগদ') || rawApp.includes('nagad')) {
+      appName = 'Nagad';
+      packageName = 'com.konasl.nagad';
+    } else if (rawApp.includes('টিকটক') || rawApp.includes('tiktok')) {
+      appName = 'TikTok';
+      packageName = 'com.zhiliaoapp.musically';
+    } else if (rawApp.includes('স্পটিফাই') || rawApp.includes('spotify')) {
+      appName = 'Spotify';
+      packageName = 'com.spotify.music';
     } else {
-      appName = rawApp.charAt(0).toUpperCase() + rawApp.slice(1);
-      url = `https://www.google.com/search?q=${encodeURIComponent(appName)}`;
+      const bnAppAliases: Array<[RegExp, string]> = [
+        [/ক্যালকুলেটর/, 'Calculator'],
+        [/গ্যালারি|ফটোজ/, 'Gallery'],
+        [/প্লে স্টোর/, 'Play Store'],
+        [/ক্লক|ঘড়ি/, 'Clock'],
+        [/ক্যালেন্ডার/, 'Calendar'],
+        [/ডিসকর্ড/, 'Discord'],
+        [/নেটফ্লিক্স/, 'Netflix']
+      ];
+      let matchedBn = '';
+      for (const [rx, enName] of bnAppAliases) {
+        if (rx.test(rawApp)) {
+          matchedBn = enName;
+          break;
+        }
+      }
+      appName = matchedBn || openCandidate.charAt(0).toUpperCase() + openCandidate.slice(1);
     }
 
     const displayApp = appName === 'main' ? 'Settings' : appName;
     const spoken = isBengali
-      ? `ঠিক আছে, আমি ${displayApp} ওপেন করছি।`
-      : `Opening ${displayApp} for you right away.`;
-
-    triggerAppLaunch(appName, url, special);
+      ? `${displayApp} ওপেন করার চেষ্টা করছি।`
+      : `Checking ${displayApp} on your device...`;
 
     return {
       hasActionIntent: true,
       intentType: 'open_app',
       appTarget: displayApp,
+      appLaunchPayload: {
+        appName,
+        packageName: packageName || undefined,
+        fallbackUrl: url || undefined,
+        specialAction: special
+      },
       url,
       spokenConfirmation: spoken
     };

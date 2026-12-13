@@ -13,14 +13,13 @@ import {
   Volume2,
   VolumeX
 } from 'lucide-react';
-import { ActiveTab, AppSettings, EmotionStyleId, RecognitionLanguage, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
+import { ActiveTab, AppSettings, EmotionStyleId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
   VOICE_IDENTITIES,
   getDefaultGeminiVoiceForIdentity,
   resolveGeminiVoiceForSettings
 } from '../constants/personalities';
 import { ParticleOrb, OrbState } from './ParticleOrb';
-import { WeatherCard } from './WeatherCard';
 import {
   createStreamingTtsSession,
   playHapticSound,
@@ -36,6 +35,7 @@ import { MicrophonePermissionModal } from './MicrophonePermissionModal';
 import {
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
+  executeAppLaunchIntent,
   PendingReminderClarification,
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
@@ -47,7 +47,12 @@ import { getReminderCategory } from '../utils/assistantStore';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { formatSourcePublicationTime } from '../utils/sourceFormat';
-import { SUPPORTED_LANGUAGES, parseEmotionTaggedResponse, validateVoiceTranscript } from '../utils/conversationEngine';
+import {
+  SUPPORTED_LANGUAGES,
+  parseEmotionTaggedResponse,
+  resolveSupportedLanguageInfo,
+  validateVoiceTranscript
+} from '../utils/conversationEngine';
 import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
 import { SmartActionBanner } from './SmartActionBanner';
 import { beginVoiceTurnDiagnostics, markVoiceTurnStage } from '../utils/voiceDiagnostics';
@@ -155,6 +160,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         }
         forceCancelAllVoiceCapture();
         setOrbState((prev) => (prev === 'listening' ? 'idle' : prev));
+        if (captureControllerRef.current === null) {
+          setStatusText('PAUSED IN BACKGROUND • TAP TO RESUME');
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -497,11 +505,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setIsMuted(nextMuted);
     setSpeakingMuted(nextMuted);
     if (nextMuted) {
-      stopSpeaking();
-      if (orbState === 'speaking') {
-        setOrbState('idle');
-      }
       setStatusText('MUTED • TAP TO UNMUTE');
+    } else if (orbState === 'speaking') {
+      setStatusText('SPEAKING...');
+    } else if (orbState === 'thinking') {
+      setStatusText('THINKING...');
+    } else if (orbState === 'listening') {
+      setStatusText('LISTENING...');
     } else {
       setStatusText(isVoiceActive ? 'LISTENING...' : 'ZUZU AI OFF • TAP TO START');
     }
@@ -647,6 +657,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const actionIntent = await detectVoiceActionIntentSmart(cleanedSpoken, settingsRef.current.customGeminiApiKey);
       if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
+        let finalSpoken = actionIntent.spokenConfirmation;
+        if (actionIntent.intentType === 'open_app') {
+          const launchOutcome = await executeAppLaunchIntent(
+            actionIntent,
+            /[\u0980-\u09FF]/.test(cleanedSpoken)
+          );
+          if (isCancelledRef.current) return;
+          finalSpoken = launchOutcome.message;
+        }
         if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
           pendingClarificationRef.current = actionIntent.pendingClarification;
         }
@@ -659,8 +678,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         } else {
           setPendingAction(null);
         }
-        setLastAiResponse(actionIntent.spokenConfirmation);
-        speakSpokenReply(actionIntent.spokenConfirmation, currentId);
+        setLastAiResponse(finalSpoken);
+        speakSpokenReply(finalSpoken, currentId);
         setStatusText(actionIntent.requiresConfirmation ? 'CONFIRM ACTION' : 'COMMAND EXECUTED');
         return;
       }
@@ -924,11 +943,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  // Cycle Language across Auto, Bengali, English, Hindi, Urdu, Nepali
+  // Cycle Language smoothly across configured primary & regional recognition locales
   const handleToggleLanguage = () => {
-    const order: RecognitionLanguage[] = ['auto', 'bn-BD', 'en-US', 'hi-IN', 'ur-PK', 'ne-NP'];
-    const idx = order.indexOf(settings.recognitionLanguage);
-    const nextLang = order[(idx + 1) % order.length];
+    const idx = SUPPORTED_LANGUAGES.findIndex((l) => l.code === settings.recognitionLanguage);
+    const nextLang = SUPPORTED_LANGUAGES[(idx + 1) % SUPPORTED_LANGUAGES.length].code;
     playHapticSound('switch');
     onUpdateSettings({ recognitionLanguage: nextLang });
   };
@@ -1166,10 +1184,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {/* 4. Large Rounded Weather Card */}
-      <WeatherCard />
-
-      {/* 5. Three Compact Quick Action Cards */}
+      {/* 4. Three Compact Quick Action Cards */}
       <div className="grid grid-cols-3 gap-2.5">
         <button
           onClick={handleToggleScreenShare}
@@ -1218,7 +1233,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div>
             <div className="text-xs font-bold text-slate-800">Language</div>
             <div className="text-[10px] text-sky-700 font-semibold truncate">
-              {SUPPORTED_LANGUAGES.find((l) => l.code === settings.recognitionLanguage)?.shortLabel || 'Auto'}
+              {resolveSupportedLanguageInfo(settings.recognitionLanguage).shortLabel}
             </div>
           </div>
         </button>

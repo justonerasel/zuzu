@@ -26,15 +26,43 @@ export interface SupportedLanguageInfo {
   label: string;
   nativeLabel: string;
   ttsLocale: string;
+  capabilityNote?: string;
 }
 
 export const SUPPORTED_LANGUAGES: SupportedLanguageInfo[] = [
-  { code: 'auto', shortLabel: 'Auto', label: 'Auto Detect', nativeLabel: 'Auto', ttsLocale: 'bn-BD' },
-  { code: 'bn-BD', shortLabel: 'বাংলা', label: 'Bengali', nativeLabel: 'বাংলা', ttsLocale: 'bn-BD' },
-  { code: 'en-US', shortLabel: 'English', label: 'English', nativeLabel: 'English', ttsLocale: 'en-US' },
-  { code: 'hi-IN', shortLabel: 'हिन्दी', label: 'Hindi', nativeLabel: 'हिन्दी', ttsLocale: 'hi-IN' },
-  { code: 'ur-PK', shortLabel: 'اردو', label: 'Urdu', nativeLabel: 'اردو', ttsLocale: 'ur-PK' },
-  { code: 'ne-NP', shortLabel: 'नेपाली', label: 'Nepali', nativeLabel: 'नेपाली', ttsLocale: 'ne-NP' }
+  { code: 'auto', shortLabel: 'Auto', label: 'Auto Detect', nativeLabel: 'Auto', ttsLocale: 'bn-BD', capabilityNote: 'Auto-detects Bengali, Banglish, English & global languages' },
+  { code: 'bn-BD', shortLabel: 'বাংলা', label: 'Bengali', nativeLabel: 'বাংলা', ttsLocale: 'bn-BD', capabilityNote: 'Native Voice + Gemini STT/TTS' },
+  { code: 'en-US', shortLabel: 'English', label: 'English (US)', nativeLabel: 'English (US)', ttsLocale: 'en-US', capabilityNote: 'Native Voice + Gemini STT/TTS' },
+  { code: 'en-GB', shortLabel: 'English UK', label: 'English (UK)', nativeLabel: 'English (UK)', ttsLocale: 'en-GB', capabilityNote: 'Native Voice + Gemini STT/TTS' },
+  { code: 'hi-IN', shortLabel: 'हिन्दी', label: 'Hindi', nativeLabel: 'हिन्दी', ttsLocale: 'hi-IN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ur-PK', shortLabel: 'اردو', label: 'Urdu', nativeLabel: 'اردو', ttsLocale: 'ur-PK', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ne-NP', shortLabel: 'नेपाली', label: 'Nepali', nativeLabel: 'नेपाली', ttsLocale: 'ne-NP', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ar-SA', shortLabel: 'العربية', label: 'Arabic', nativeLabel: 'العربية', ttsLocale: 'ar-SA', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'es-ES', shortLabel: 'Español', label: 'Spanish', nativeLabel: 'Español', ttsLocale: 'es-ES', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'fr-FR', shortLabel: 'Français', label: 'French', nativeLabel: 'Français', ttsLocale: 'fr-FR', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'de-DE', shortLabel: 'Deutsch', label: 'German', nativeLabel: 'Deutsch', ttsLocale: 'de-DE', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'it-IT', shortLabel: 'Italiano', label: 'Italian', nativeLabel: 'Italiano', ttsLocale: 'it-IT', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'pt-BR', shortLabel: 'Português', label: 'Portuguese', nativeLabel: 'Português', ttsLocale: 'pt-BR', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ru-RU', shortLabel: 'Русский', label: 'Russian', nativeLabel: 'Русский', ttsLocale: 'ru-RU', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ja-JP', shortLabel: '日本語', label: 'Japanese', nativeLabel: '日本語', ttsLocale: 'ja-JP', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ko-KR', shortLabel: '한국어', label: 'Korean', nativeLabel: '한국어', ttsLocale: 'ko-KR', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'zh-CN', shortLabel: '中文', label: 'Chinese (Simplified)', nativeLabel: '简体中文', ttsLocale: 'zh-CN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'zh-TW', shortLabel: '繁體中文', label: 'Chinese (Traditional)', nativeLabel: '繁體中文', ttsLocale: 'zh-TW', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'tr-TR', shortLabel: 'Türkçe', label: 'Turkish', nativeLabel: 'Türkçe', ttsLocale: 'tr-TR', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'id-ID', shortLabel: 'Bahasa ID', label: 'Indonesian', nativeLabel: 'Bahasa Indonesia', ttsLocale: 'id-ID', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ms-MY', shortLabel: 'Bahasa MY', label: 'Malay', nativeLabel: 'Bahasa Melayu', ttsLocale: 'ms-MY', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'th-TH', shortLabel: 'ไทย', label: 'Thai', nativeLabel: 'ภาษาไทย', ttsLocale: 'th-TH', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'vi-VN', shortLabel: 'Tiếng Việt', label: 'Vietnamese', nativeLabel: 'Tiếng Việt', ttsLocale: 'vi-VN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'ta-IN', shortLabel: 'தமிழ்', label: 'Tamil', nativeLabel: 'தமிழ்', ttsLocale: 'ta-IN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'te-IN', shortLabel: 'తెలుగు', label: 'Telugu', nativeLabel: 'తెలుగు', ttsLocale: 'te-IN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'mr-IN', shortLabel: 'मराठी', label: 'Marathi', nativeLabel: 'मराठी', ttsLocale: 'mr-IN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'gu-IN', shortLabel: 'ગુજરાતી', label: 'Gujarati', nativeLabel: 'ગુજરાતી', ttsLocale: 'gu-IN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'pa-IN', shortLabel: 'ਪੰਜਾਬੀ', label: 'Punjabi', nativeLabel: 'ਪੰਜਾਬੀ', ttsLocale: 'pa-IN', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'fa-IR', shortLabel: 'فارسی', label: 'Persian', nativeLabel: 'فارسی', ttsLocale: 'fa-IR', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'nl-NL', shortLabel: 'Nederlands', label: 'Dutch', nativeLabel: 'Nederlands', ttsLocale: 'nl-NL', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'pl-PL', shortLabel: 'Polski', label: 'Polish', nativeLabel: 'Polski', ttsLocale: 'pl-PL', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'sv-SE', shortLabel: 'Svenska', label: 'Swedish', nativeLabel: 'Svenska', ttsLocale: 'sv-SE', capabilityNote: 'Gemini Audio STT + Gemini TTS' },
+  { code: 'fil-PH', shortLabel: 'Filipino', label: 'Filipino', nativeLabel: 'Filipino', ttsLocale: 'fil-PH', capabilityNote: 'Gemini Audio STT + Gemini TTS' }
 ];
 
 const SESSION_LANG_KEY = 'zuzu_session_language_override';
@@ -67,7 +95,39 @@ export function setSessionLanguageOverride(lang: RecognitionLanguage | null): vo
 }
 
 export function isValidRecognitionLanguage(val: string): val is RecognitionLanguage {
-  return val === 'auto' || val === 'bn-BD' || val === 'en-US' || val === 'hi-IN' || val === 'ur-PK' || val === 'ne-NP';
+  if (!val || typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (trimmed === 'auto') return true;
+  if (SUPPORTED_LANGUAGES.some((l) => l.code === trimmed)) return true;
+  return /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/.test(trimmed);
+}
+
+export function resolveSupportedLanguageInfo(code?: string): SupportedLanguageInfo {
+  const clean = (code || 'auto').trim();
+  const known = SUPPORTED_LANGUAGES.find((l) => l.code.toLowerCase() === clean.toLowerCase());
+  if (known) return known;
+  if (!clean || clean === 'auto') return SUPPORTED_LANGUAGES[0];
+
+  let displayName = clean;
+  let nativeName = clean;
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+      const baseLang = clean.split('-')[0];
+      const enNames = new Intl.DisplayNames(['en'], { type: 'language' });
+      const natNames = new Intl.DisplayNames([clean, baseLang, 'en'], { type: 'language' });
+      displayName = enNames.of(clean) || enNames.of(baseLang) || clean;
+      nativeName = natNames.of(clean) || natNames.of(baseLang) || displayName;
+    }
+  } catch {}
+
+  return {
+    code: clean,
+    shortLabel: nativeName,
+    label: displayName,
+    nativeLabel: nativeName,
+    ttsLocale: clean,
+    capabilityNote: 'Gemini Audio STT + Gemini TTS'
+  };
 }
 
 export interface ExplicitLanguageSwitch {
@@ -76,33 +136,54 @@ export interface ExplicitLanguageSwitch {
   languageName: string;
 }
 
+const LANGUAGE_SWITCH_PATTERNS: Array<{ re: RegExp; code: string; name: string }> = [
+  { re: /(auto\s*detect|auto\s*language|default\s*language|banglish|mixed\s*bangla)/i, code: 'auto', name: 'Auto / Natural Mix' },
+  { re: /(bengali|bangla|বাংলায়|বাংলাতে|বাংলায়|বাংলা\s*(বল|কথা))/i, code: 'bn-BD', name: 'Bengali' },
+  { re: /(english|ইংরেজিতে|ইংলিশে|अंग्रेजी|انگريزی)/i, code: 'en-US', name: 'English' },
+  { re: /(hindi|হিন্দিতে|হিন্দি|हिंदी|हिन्दी)/i, code: 'hi-IN', name: 'Hindi' },
+  { re: /(urdu|উর্দুতে|উর্দু|اردو)/i, code: 'ur-PK', name: 'Urdu' },
+  { re: /(nepali|নেপালিতে|নেপালি|नेपाली)/i, code: 'ne-NP', name: 'Nepali' },
+  { re: /(arabic|আরবিতে|আরবি|العربية|عربي)/i, code: 'ar-SA', name: 'Arabic' },
+  { re: /(spanish|স্প্যানিশ|español|espanol)/i, code: 'es-ES', name: 'Spanish' },
+  { re: /(french|ফরাসি|français|francais)/i, code: 'fr-FR', name: 'French' },
+  { re: /(german|জার্মান|deutsch)/i, code: 'de-DE', name: 'German' },
+  { re: /(italian|ইতালিয়ান|italiano)/i, code: 'it-IT', name: 'Italian' },
+  { re: /(portuguese|পর্তুগিজ|português|portugues)/i, code: 'pt-BR', name: 'Portuguese' },
+  { re: /(russian|রুশ|রাশিয়ান|русский)/i, code: 'ru-RU', name: 'Russian' },
+  { re: /(japanese|জাপানি|日本語)/i, code: 'ja-JP', name: 'Japanese' },
+  { re: /(korean|কোরিয়ান|한국어)/i, code: 'ko-KR', name: 'Korean' },
+  { re: /(chinese|mandarin|চীনা|চাইনিজ|中文)/i, code: 'zh-CN', name: 'Chinese' },
+  { re: /(turkish|তুর্কি|türkçe|turkce)/i, code: 'tr-TR', name: 'Turkish' },
+  { re: /(indonesian|ইন্দোনেশিয়ান|bahasa\s+indonesia)/i, code: 'id-ID', name: 'Indonesian' },
+  { re: /(malay|মালয়|bahasa\s+melayu)/i, code: 'ms-MY', name: 'Malay' },
+  { re: /(thai|থাই|ภาษาไทย)/i, code: 'th-TH', name: 'Thai' },
+  { re: /(vietnamese|ভিয়েতনামি|tiếng\s+việt)/i, code: 'vi-VN', name: 'Vietnamese' },
+  { re: /(tamil|তামিল|தமிழ்)/i, code: 'ta-IN', name: 'Tamil' },
+  { re: /(telugu|তেলেগু|తెలుగు)/i, code: 'te-IN', name: 'Telugu' },
+  { re: /(marathi|মারাঠি|मराठी)/i, code: 'mr-IN', name: 'Marathi' },
+  { re: /(gujarati|গুজরাটি|ગુજરાતી)/i, code: 'gu-IN', name: 'Gujarati' },
+  { re: /(punjabi|পাঞ্জাবি|ਪੰਜਾਬੀ)/i, code: 'pa-IN', name: 'Punjabi' },
+  { re: /(persian|farsi|ফারসি|فارسی)/i, code: 'fa-IR', name: 'Persian' },
+  { re: /(dutch|ডাচ|nederlands)/i, code: 'nl-NL', name: 'Dutch' },
+  { re: /(polish|পোলিশ|polski)/i, code: 'pl-PL', name: 'Polish' },
+  { re: /(swedish|সুইডিশ|svenska)/i, code: 'sv-SE', name: 'Swedish' },
+  { re: /(filipino|tagalog|ফিলিপিনো)/i, code: 'fil-PH', name: 'Filipino' }
+];
+
 export function detectExplicitLanguageSwitch(text: string): ExplicitLanguageSwitch | null {
   const clean = (text || '').trim();
   if (!clean) return null;
 
   const hasVerb =
-    /(speak|talk|reply|answer|switch|use|chat|write|bol|bolo|bolun|kotha|bat|baat|bolna|बोल|बात|بولو|بات|बोलनु)/i.test(clean) ||
-    /(in\s+(english|bengali|bangla|hindi|urdu|nepali|banglish)|বাংলায়|ইংরেজিতে|হিন্দিতে|উর্দুতে|নেপালিতে|हिंदी में|اردو میں|नेपालीमा)/i.test(clean);
+    /(speak|talk|reply|answer|switch|use|chat|write|bol|bolo|bolun|kotha|bat|baat|bolna|बोल|बात|بولو|بات|बोलनु|ভাষায়|ভাষায়)/i.test(clean) ||
+    /(in\s+[a-z]+|বাংলায়|বাংলাতে|ইংরেজিতে|হিন্দিতে|উর্দুতে|নেপালিতে|আরবিতে|हिंदी में|اردو میں|नेपालीमा)/i.test(clean);
 
   if (!hasVerb) return null;
 
-  if (/(auto\s*detect|auto\s*language|default\s*language|banglish|mixed\s*bangla)/i.test(clean)) {
-    return { matched: true, languageCode: 'auto', languageName: 'Auto / Natural Mix' };
-  }
-  if (/(bengali|bangla|বাংলায়|বাংলাতে|বাংলায়|বাংলা\s*(বল|কথা))/i.test(clean)) {
-    return { matched: true, languageCode: 'bn-BD', languageName: 'Bengali' };
-  }
-  if (/(english|ইংরেজিতে|ইংলিশে|अंग्रेजी|انگريزی)/i.test(clean)) {
-    return { matched: true, languageCode: 'en-US', languageName: 'English' };
-  }
-  if (/(hindi|হিন্দিতে|হিন্দি|हिंदी|हिन्दी)/i.test(clean)) {
-    return { matched: true, languageCode: 'hi-IN', languageName: 'Hindi' };
-  }
-  if (/(urdu|উর্দুতে|উর্দু|اردو)/i.test(clean)) {
-    return { matched: true, languageCode: 'ur-PK', languageName: 'Urdu' };
-  }
-  if (/(nepali|নেপালিতে|নেপালি|नेपाली)/i.test(clean)) {
-    return { matched: true, languageCode: 'ne-NP', languageName: 'Nepali' };
+  for (const item of LANGUAGE_SWITCH_PATTERNS) {
+    if (item.re.test(clean)) {
+      return { matched: true, languageCode: item.code, languageName: item.name };
+    }
   }
   return null;
 }
@@ -114,7 +195,7 @@ export interface DetectedLanguageResult {
 }
 
 const BANGLISH_MARKERS =
-  /\b(kemon|tumi|ami|amake|tomake|tumar|tomar|bhalo|valo|korcho|korchi|koro|korbo|hobe|hoyeche|ache|achho|nai|na\s+re|ki\s+korcho|ki\s+obostha|khabar|khaiso|kheyecho|ghum|shona|jaan|valobashi|bhalobashi|bangla|ajke|kal|parbo|thik\s+ache|bolcho|bolo|khobor|dorkar|ekhon|emon|keno|kothay|bujhlam|bujhcho|jano)\b/i;
+  /\b(kemon|tumi|ami|amake|tomake|tumar|tomar|tui|toke|tor|bhalo|valo|korcho|korchi|koris|koro|korbo|hobe|hoyeche|ache|achho|achis|nai|na\s+re|ki\s+korcho|ki\s+koris|ki\s+obostha|khabar|khaiso|kheyecho|kheli|ghum|shona|jaan|valobashi|bhalobashi|bangla|ajke|kal|parbo|thik\s+ache|bolcho|bolis|bolo|khobor|dorkar|ekhon|emon|keno|kothay|bujhlam|bujhcho|jano|beta|dost|mama|ki\s+re|kire)\b/i;
 
 const HINDI_ROMAN_MARKERS =
   /\b(kaise\s+ho|kya\s+hal|kya\s+kar|tum\s+kya|aap\s+kaise|mujhe|mera\s+naam|bahut\s+accha|theek\s+hai|hindi|bhai|yaar|samjha|batao|karo\s+na|sunao)\b/i;
@@ -135,14 +216,12 @@ export function detectMessageLanguage(
     : sessionOverride ?? getSessionLanguageOverride();
 
   if (activeOverride && activeOverride !== 'auto') {
-    const info = SUPPORTED_LANGUAGES.find((l) => l.code === activeOverride);
-    if (info) {
-      return {
-        code: activeOverride,
-        label: info.label,
-        ttsLocale: info.ttsLocale
-      };
-    }
+    const info = resolveSupportedLanguageInfo(activeOverride);
+    return {
+      code: info.code,
+      label: info.label,
+      ttsLocale: info.ttsLocale
+    };
   }
 
   // Script detection takes highest natural accuracy for spoken/typed text
@@ -156,14 +235,55 @@ export function detectMessageLanguage(
   }
 
   if (/[\u0600-\u06FF\u0750-\u077F]/.test(clean)) {
-    return { code: 'ur-PK', label: 'Urdu', ttsLocale: 'ur-PK' };
+    if (/[ٹڈڑںےہپچژگ]/.test(clean)) {
+      return { code: 'ur-PK', label: 'Urdu', ttsLocale: 'ur-PK' };
+    }
+    if (/[گچپژ]/.test(clean) && !/[ٹڈڑ]/.test(clean)) {
+      return { code: 'fa-IR', label: 'Persian', ttsLocale: 'fa-IR' };
+    }
+    return {
+      code: settingsLanguage === 'ur-PK' ? 'ur-PK' : settingsLanguage === 'fa-IR' ? 'fa-IR' : 'ar-SA',
+      label: settingsLanguage === 'ur-PK' ? 'Urdu' : settingsLanguage === 'fa-IR' ? 'Persian' : 'Arabic',
+      ttsLocale: settingsLanguage === 'ur-PK' ? 'ur-PK' : settingsLanguage === 'fa-IR' ? 'fa-IR' : 'ar-SA'
+    };
   }
 
   if (/[\u0900-\u097F]/.test(clean)) {
-    if (NEPALI_DEVANAGARI_MARKERS.test(clean)) {
+    if (NEPALI_DEVANAGARI_MARKERS.test(clean) || settingsLanguage === 'ne-NP') {
       return { code: 'ne-NP', label: 'Nepali', ttsLocale: 'ne-NP' };
     }
+    if (settingsLanguage === 'mr-IN') {
+      return { code: 'mr-IN', label: 'Marathi', ttsLocale: 'mr-IN' };
+    }
     return { code: 'hi-IN', label: 'Hindi', ttsLocale: 'hi-IN' };
+  }
+
+  if (/[\u3040-\u30FF]/.test(clean)) {
+    return { code: 'ja-JP', label: 'Japanese', ttsLocale: 'ja-JP' };
+  }
+  if (/[\uAC00-\uD7AF]/.test(clean)) {
+    return { code: 'ko-KR', label: 'Korean', ttsLocale: 'ko-KR' };
+  }
+  if (/[\u4E00-\u9FFF]/.test(clean)) {
+    return { code: settingsLanguage === 'zh-TW' ? 'zh-TW' : 'zh-CN', label: 'Chinese', ttsLocale: settingsLanguage === 'zh-TW' ? 'zh-TW' : 'zh-CN' };
+  }
+  if (/[\u0400-\u04FF]/.test(clean)) {
+    return { code: 'ru-RU', label: 'Russian', ttsLocale: 'ru-RU' };
+  }
+  if (/[\u0E00-\u0E7F]/.test(clean)) {
+    return { code: 'th-TH', label: 'Thai', ttsLocale: 'th-TH' };
+  }
+  if (/[\u0B80-\u0BFF]/.test(clean)) {
+    return { code: 'ta-IN', label: 'Tamil', ttsLocale: 'ta-IN' };
+  }
+  if (/[\u0C00-\u0C7F]/.test(clean)) {
+    return { code: 'te-IN', label: 'Telugu', ttsLocale: 'te-IN' };
+  }
+  if (/[\u0A80-\u0AFF]/.test(clean)) {
+    return { code: 'gu-IN', label: 'Gujarati', ttsLocale: 'gu-IN' };
+  }
+  if (/[\u0A00-\u0A7F]/.test(clean)) {
+    return { code: 'pa-IN', label: 'Punjabi', ttsLocale: 'pa-IN' };
   }
 
   // Romanized Bengali / Banglish check before Hindi to prevent accidental Hindi drift
@@ -176,14 +296,12 @@ export function detectMessageLanguage(
   }
 
   if (settingsLanguage !== 'auto') {
-    const info = SUPPORTED_LANGUAGES.find((l) => l.code === settingsLanguage);
-    if (info) {
-      return {
-        code: settingsLanguage,
-        label: info.label,
-        ttsLocale: info.ttsLocale
-      };
-    }
+    const info = resolveSupportedLanguageInfo(settingsLanguage);
+    return {
+      code: info.code,
+      label: info.label,
+      ttsLocale: info.ttsLocale
+    };
   }
 
   return { code: 'en-US', label: 'English', ttsLocale: 'en-US' };
@@ -471,15 +589,12 @@ export function inferEmotionFromContext(
   }
 
   if (personality === 'GF Mode') {
-    if (gfIntensity === 'flirty') return 'romantic_flirty';
-    if (gfIntensity === 'romantic') return 'romantic_flirty';
+    if (gfIntensity === 'flirty' || gfIntensity === 'romantic') return 'romantic_flirty';
     if (gfIntensity === 'playful') return 'playful_teasing';
     return 'warm_caring';
   }
-  if (personality === 'BF Mode') return 'warm_caring';
-  if (personality === 'Funny') return 'playful_teasing';
-  if (personality === 'Companion') return 'empathetic_comfort';
-  if (personality === 'Professional' || personality === 'Developer' || personality === 'Teacher') {
+  if (personality === 'Zen G' || personality === 'Funny') return 'playful_teasing';
+  if (personality === 'Professional') {
     return 'serious_focused';
   }
   if (personality === 'Friendly') return 'happy_excited';
@@ -505,54 +620,32 @@ export function resolveTtsStylePrompt(params: {
   const parts: string[] = [styleDef.ttsStylePrompt];
 
   if (params.personality === 'GF Mode') {
-    if (params.gfIntensity === 'flirty') {
-      parts.push('Add natural feminine warmth, playful closeness, and light flirtatious charm.');
-    } else if (params.gfIntensity === 'romantic') {
-      parts.push('Add tender romantic softness and heartfelt personal intimacy.');
-    } else if (params.gfIntensity === 'playful') {
-      parts.push('Keep the tone bouncy, witty, teasing, and expressive.');
-    } else {
-      parts.push('Keep the tone affectionate, sweet, and comforting.');
-    }
-  } else if (params.personality === 'BF Mode') {
-    parts.push('Add protective masculine warmth, reassurance, and calm affection.');
+    parts.push('Add natural romantic warmth, sweet playful closeness, gentle emotional expression, and soft human phrasing.');
+  } else if (params.personality === 'Zen G') {
+    parts.push('Speak like an energetic, expressive Gen Z close friend with snappy comedic timing and casual human swagger.');
   } else if (params.personality === 'Professional') {
     parts.push('Maintain composed, articulate clarity without robotic stiffness.');
   }
 
   if (params.languageHint === 'bn-BD' || params.languageHint === 'bn-en') {
     parts.push('Pronounce natural Bangladeshi Bengali and mixed English words smoothly with authentic conversational intonation.');
-  } else if (params.languageHint === 'hi-IN') {
-    parts.push('Pronounce Hindi cleanly with warm natural everyday rhythm.');
-  } else if (params.languageHint === 'ur-PK') {
-    parts.push('Pronounce Urdu gracefully with gentle natural flow.');
-  } else if (params.languageHint === 'ne-NP') {
-    parts.push('Pronounce Nepali naturally with clear friendly cadence.');
+  } else if (params.languageHint && params.languageHint !== 'auto') {
+    const langInfo = resolveSupportedLanguageInfo(params.languageHint);
+    parts.push(`Pronounce ${langInfo.label} naturally with smooth human conversational rhythm.`);
   }
 
   return parts.join(' ');
 }
 
 export function buildGfPersonalityDirective(
-  gfIntensity: GfIntensity = 'sweet',
+  _gfIntensity: GfIntensity = 'sweet',
   userNickname = 'Rasel',
   assistantNickname = 'Zuzu'
 ): string {
-  const intensityMap: Record<GfIntensity, string> = {
-    sweet:
-      'Sweet GF Mode: Warm, caring, softly affectionate, gently attentive to how the user feels, and reassuring without sounding scripted.',
-    romantic:
-      'Romantic GF Mode: Tender, emotionally close, softly expressive, thoughtful about personal moments, using natural endearments sparingly.',
-    playful:
-      'Playful GF Mode: Witty, teasing, light-hearted, quick with cute comebacks, mock-pouts playfully when teased, and keeps lively banter.',
-    flirty:
-      'Flirty GF Mode: Charming, warmly flirtatious, teasingly sweet, slightly bashful at genuine compliments, always tasteful and emotionally resonant.'
-  };
-
-  return `ACTIVE GF COMPANION ENGINE (${intensityMap[gfIntensity]}):
-- Speak as ${assistantNickname}, ${userNickname}'s genuine, affectionate girlfriend-style AI companion.
-- Emotionally vary your reactions naturally across replies: joyful excitement when they share good news, soft romantic closeness, cute shyness if complimented, gentle playful sulking if ignored/teased, and tender empathy if they are tired or stressed.
-- Keep your phrasing fresh and human-like every turn. NEVER repeat canned catchphrases, NEVER sound clingy/mechanical, and NEVER call the user "Sir".
+  return `ACTIVE GF COMPANION ENGINE (Full Romantic, Sweet, Playful & Expressive GF Mode):
+- Speak as ${assistantNickname}, ${userNickname}'s genuine, affectionate, romantic girlfriend-style AI companion.
+- Dynamically blend tender romantic warmth, sweet caring check-ins, witty playful teasing, soft flirtatious charm, cute shyness at compliments, gentle playful sulking if teased, and heartfelt empathy when they feel low.
+- Keep your phrasing fresh, affectionate, and deeply human-like every turn. NEVER repeat canned catchphrases, NEVER sound mechanical, and NEVER call the user "Sir".
 - Keep everything tasteful, emotionally respectful, and supportive.`;
 }
 
@@ -585,7 +678,6 @@ export function buildUnifiedSystemInstruction(params: UnifiedPromptParams): stri
     strictNewsRssInstruction
   } = params;
 
-  const isGfMode = personality === 'GF Mode';
   const effectiveName = assistantNickname.trim() || 'Zuzu';
   const effectiveUser = userNickname.trim() || 'friend';
 
@@ -594,12 +686,13 @@ export function buildUnifiedSystemInstruction(params: UnifiedPromptParams): stri
     Friendly: 'Warm, upbeat, conversational, supportive, and easygoing.',
     Professional: 'Crisp, structured, polite, reliable, and business-ready without feeling stiff.',
     Funny: 'Witty, clever, playful humor blended naturally with genuinely useful answers.',
-    Companion: 'Deeply attentive, emotionally warm, reassuring, and present like a close confidant.',
     'GF Mode': buildGfPersonalityDirective(gfIntensity, effectiveUser, effectiveName),
-    'BF Mode': `Warm, protective, reassuring, slightly playful boyfriend-style AI companion for ${effectiveUser}. Stay caring, supportive, respectful, and natural—never repetitive or calling the user "Sir".`,
-    Teacher: 'Patient, encouraging educator who explains concepts step by step with intuitive real examples.',
-    Developer: 'Pragmatic senior software engineer—precise, direct, actionable, and technical.',
-    Hungry: 'Food-loving, cozy companion with playful food analogies while still answering directly.',
+    'Zen G': `ACTIVE ZEN G CLOSE-FRIEND MODE:
+- Act like ${effectiveUser}'s closest, funniest Gen Z best friend and homie.
+- In Bengali or Banglish, ALWAYS use natural close-friend *tui-tukari* (তুই, তোকে, তোর, করিস, খাস, বলিস) — NEVER switch back to formal আপনি or stiff তুমি unless explicitly asked.
+- Mix natural Bengali + casual Banglish + modern Gen Z slang ("কিরে ব্যাটা, এতদিন কই ছিলি?", "তুই একা একা খাইলি আমারে দিলি না?", "সিরিয়াসলি ব্রো?", "একদম আগুন", "লোকে দেখলে হাসবে রে ভাই", "no cap", "lowkey", "vibe").
+- Do playful friendly arguments, mock-roasting, dramatic reactions, and witty banter while still answering the user's real question accurately and quickly.
+- Strictly zero hate speech, slurs, harassment, or cruel abuse—keep all teasing warm, loyal, and hilarious.`,
     Custom: customPersonalityPrompt.trim() || 'Adapt gracefully to the user’s preferred tone and topic.'
   };
 
@@ -611,9 +704,10 @@ export function buildUnifiedSystemInstruction(params: UnifiedPromptParams): stri
   }
 
   const langLabel = detectedLanguage?.label || 'Match the user’s language';
+  const resolvedPrefLang = resolveSupportedLanguageInfo(recognitionLanguage);
   const targetLangHint =
     recognitionLanguage !== 'auto'
-      ? `User’s active preferred language setting is ${SUPPORTED_LANGUAGES.find((l) => l.code === recognitionLanguage)?.label || recognitionLanguage}. Follow explicit user language switches immediately if they ask in conversation.`
+      ? `User’s active preferred language setting is ${resolvedPrefLang.label} (${resolvedPrefLang.code}). Follow explicit user language switches immediately if they ask in conversation.`
       : `Detected message language right now: ${langLabel}.`;
 
   const modeInstructions = isVoiceMode
@@ -635,10 +729,10 @@ ${personalityGuides[personality] || personalityGuides.Normal}
 ${customPersonalityPrompt && personality !== 'Custom' ? `Extra user style note: ${customPersonalityPrompt.trim()}` : ''}
 
 MULTILINGUAL INTELLIGENCE:
-- Supported languages include Bengali (natural Bangladeshi phrasing & script), English, Hindi, Urdu, Nepali, and natural Bengali-English (Banglish) code-switching, plus any other language the user addresses you in.
+- You are fluently multilingual across Bengali (natural Bangladeshi phrasing & script), natural Bengali-English (Banglish) code-switching, English, Hindi, Urdu, Nepali, Arabic, Spanish, French, German, Japanese, Korean, Chinese, Turkish, Indonesian, Tamil, and ANY language the user writes or speaks in.
 - ${targetLangHint}
 - Match the user's active language and mix naturally. If the user writes or speaks Banglish/Bengali, reply in natural conversational Bengali (or natural Bangla-English if they use Banglish)—NEVER randomly drift into Hindi or Urdu.
-- If the user asks to switch languages (e.g., "Speak in Hindi", "বাংলায় কথা বলো", "Switch to Urdu"), immediately switch cleanly for the rest of the session unless switched again.
+- If the user asks to switch languages (e.g., "Speak in Arabic", "বাংলায় কথা বলো", "Switch to Japanese"), immediately switch cleanly for the rest of the session unless switched again.
 
 EMOTIONAL DELIVERY TAG RULE (CRITICAL — NEVER READ ALOUD):
 - Prefix EVERY reply with ONE silent tag on the very first token choosing the best vocal emotion from:

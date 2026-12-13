@@ -1,6 +1,14 @@
 import { AppSettings, ChatMessage, VoiceSession, VoiceMessage, VoiceIdentity, PersonalityId, UserMemory, NotebookNote, UserReminder } from '../types';
-import { getGeminiVoiceByName, getDefaultGeminiVoiceForIdentity } from '../constants/personalities';
+import { getGeminiVoiceByName, getDefaultGeminiVoiceForIdentity, PERSONALITIES } from '../constants/personalities';
 import { getNotesList, setNotesList, getRemindersList, setRemindersList } from './assistantStore';
+import { stripSpeechControlArtifacts } from './conversationEngine';
+
+function normalizePersonalityId(raw: unknown): PersonalityId {
+  if (typeof raw === 'string' && raw in PERSONALITIES) {
+    return raw as PersonalityId;
+  }
+  return 'Normal';
+}
 
 const STORAGE_KEYS = {
   CHAT_HISTORY: 'zuzu_chat_history_v2',
@@ -31,11 +39,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Voice Calibration & Speech Preferences
   speechRate: 1.0,
   soundEffects: true,
-  recognitionLanguage: 'bn-BD',
+  recognitionLanguage: 'auto',
   viewMode: 'android_frame',
 
-  // 4-Style Custom Dot/Particle Orb Defaults
-  orbStyle: 'aurora_flow',
+  // Signature Orb Defaults
+  orbStyle: 'celestial_iris',
   orbColor: 'purple',
   orbRotationSpeed: 'normal',
   orbGlowIntensity: 'medium',
@@ -230,8 +238,14 @@ export function getChatMessages(): ChatMessage[] {
       return cloned;
     }
     const parsed: ChatMessage[] = JSON.parse(raw);
-    // Strict filter to ensure no voice conversations sneak in
-    return parsed.filter(m => m.conversation_type === 'text');
+    // Strict filter to ensure no voice conversations sneak in & sanitize legacy emotion tags
+    return parsed
+      .filter(m => m.conversation_type === 'text')
+      .map(m => ({
+        ...m,
+        personality: normalizePersonalityId(m.personality),
+        text: m.sender === 'assistant' ? stripSpeechControlArtifacts(m.text) : m.text
+      }));
   } catch {
     return SEED_CHAT_MESSAGES.map(m => ({ ...m }));
   }
@@ -242,8 +256,13 @@ export function saveChatMessage(message: ChatMessage): void {
     console.error('Violation: Cannot save non-text message to Chat History');
     return;
   }
+  const cleanMsg: ChatMessage = {
+    ...message,
+    personality: normalizePersonalityId(message.personality),
+    text: message.sender === 'assistant' ? stripSpeechControlArtifacts(message.text) : message.text
+  };
   const current = getChatMessages();
-  current.push(message);
+  current.push(cleanMsg);
   localStorage.setItem(STORAGE_KEYS.CHAT_HISTORY, JSON.stringify(current));
   notifyZuDataChanged();
 }
@@ -298,8 +317,19 @@ export function getVoiceSessions(): VoiceSession[] {
       return cloned;
     }
     const parsed: VoiceSession[] = JSON.parse(raw);
-    // Strict filter to ensure only voice conversations
-    return parsed.filter(s => s.conversation_type === 'voice');
+    // Strict filter to ensure only voice conversations & strip any accidental leaked tags
+    return parsed
+      .filter(s => s.conversation_type === 'voice')
+      .map(s => ({
+        ...s,
+        personality: normalizePersonalityId(s.personality),
+        messages: Array.isArray(s.messages)
+          ? s.messages.map(m => ({
+              ...m,
+              text: m.sender === 'assistant' ? stripSpeechControlArtifacts(m.text) : m.text
+            }))
+          : []
+      }));
   } catch {
     return SEED_VOICE_SESSIONS.map(s => ({ ...s, messages: s.messages.map(m => ({ ...m })) }));
   }
@@ -310,12 +340,22 @@ export function saveVoiceSession(session: VoiceSession): void {
     console.error('Violation: Cannot save non-voice session to Voice History');
     return;
   }
+  const cleanSession: VoiceSession = {
+    ...session,
+    personality: normalizePersonalityId(session.personality),
+    messages: Array.isArray(session.messages)
+      ? session.messages.map(m => ({
+          ...m,
+          text: m.sender === 'assistant' ? stripSpeechControlArtifacts(m.text) : m.text
+        }))
+      : []
+  };
   const sessions = getVoiceSessions();
-  const index = sessions.findIndex(s => s.id === session.id);
+  const index = sessions.findIndex(s => s.id === cleanSession.id);
   if (index >= 0) {
-    sessions[index] = session;
+    sessions[index] = cleanSession;
   } else {
-    sessions.unshift(session);
+    sessions.unshift(cleanSession);
   }
   localStorage.setItem(STORAGE_KEYS.VOICE_SESSIONS, JSON.stringify(sessions));
   notifyZuDataChanged();
@@ -346,26 +386,23 @@ export function getAppSettings(): AppSettings {
     // Migrate legacy voice styles / ElevenLabs IDs cleanly to Gemini prebuilt voices
     let needsResave = false;
 
-    // One-time: speech language 'auto' often mixes up languages, so Bengali becomes the default
-    try {
-      if (!localStorage.getItem('zuzu_lang_v2_migrated')) {
-        if (!parsed.recognitionLanguage || parsed.recognitionLanguage === 'auto') {
-          combined.recognitionLanguage = 'bn-BD';
-          needsResave = true;
-        }
-        localStorage.setItem('zuzu_lang_v2_migrated', '1');
-      }
-    } catch {}
+    // Migrate removed personalities safely -> Normal
+    const normalizedPersonality = normalizePersonalityId(combined.activePersonality);
+    if (combined.activePersonality !== normalizedPersonality) {
+      combined.activePersonality = normalizedPersonality;
+      needsResave = true;
+    }
+    if (combined.previousPersonality && normalizePersonalityId(combined.previousPersonality) !== combined.previousPersonality) {
+      combined.previousPersonality = normalizePersonalityId(combined.previousPersonality);
+      needsResave = true;
+    }
 
-    // One-time switch from the four old orbs to the new smart orbs (the person can change it again in Settings)
+    // One-time switch to the new bespoke Dashboard signature orb (user can customize anytime in Settings)
     try {
-      if (!localStorage.getItem('zuzu_orb_v2_migrated')) {
-        const oldOrbs = ['glass_iridescent_wave', 'blue_violet_matrix', 'magenta_cyan_mesh', 'purple_spiral_globe'];
-        if (oldOrbs.includes(String(parsed.orbStyle))) {
-          combined.orbStyle = 'aurora_flow';
-          needsResave = true;
-        }
-        localStorage.setItem('zuzu_orb_v2_migrated', '1');
+      if (!localStorage.getItem('zuzu_orb_v3_migrated')) {
+        combined.orbStyle = 'celestial_iris';
+        needsResave = true;
+        localStorage.setItem('zuzu_orb_v3_migrated', '1');
       }
     } catch {}
 
@@ -752,6 +789,10 @@ export function restoreAllBackupPayload(
       ...(sessionOverrides || {}),
       zuLastSyncedAt: Date.now()
     };
+    merged.activePersonality = normalizePersonalityId(merged.activePersonality);
+    if (merged.previousPersonality) {
+      merged.previousPersonality = normalizePersonalityId(merged.previousPersonality);
+    }
     if (!merged.userNickname && current.userNickname) {
       merged.userNickname = current.userNickname;
     }

@@ -54,6 +54,7 @@ export function resumeAudioContextOnGesture(): void {
 
 let uiSoundsEnabled = true;
 const voiceQuietSources = new Set<string>();
+let postVoiceHapticCooldownUntil = 0;
 
 function isUserSoundEffectsEnabled(): boolean {
   if (typeof window === 'undefined') return true;
@@ -73,6 +74,9 @@ export function setVoiceModeQuiet(source: string, active: boolean): void {
     voiceQuietSources.add(source);
   } else {
     voiceQuietSources.delete(source);
+    if (voiceQuietSources.size === 0) {
+      postVoiceHapticCooldownUntil = Date.now() + 900;
+    }
   }
 }
 
@@ -107,7 +111,13 @@ export function isSpeakingMuted(): boolean {
 }
 
 export function playHapticSound(type: 'switch' | 'listen_start' | 'listen_stop' | 'message_sent'): void {
-  if (!uiSoundsEnabled || voiceQuietSources.size > 0 || speakingMuted || !isUserSoundEffectsEnabled()) {
+  if (
+    !uiSoundsEnabled ||
+    voiceQuietSources.size > 0 ||
+    Date.now() < postVoiceHapticCooldownUntil ||
+    speakingMuted ||
+    !isUserSoundEffectsEnabled()
+  ) {
     return;
   }
   try {
@@ -191,6 +201,9 @@ function clearNativeTtsListeners(): void {
 export function stopSpeaking(): void {
   speechGenerationSeq += 1;
   activeFallbackMuteHandler = null;
+  if (voiceQuietSources.size > 0 || currentGeminiAudio || ttsAbortController || activeStreamTtsAbort) {
+    postVoiceHapticCooldownUntil = Date.now() + 900;
+  }
 
   if (ttsAbortController) {
     try {
@@ -265,8 +278,7 @@ function cleanTextForSpeech(text: string): string {
 
 function detectSpeechLocale(text: string, hint?: string): string {
   if (/[\u0980-\u09FF]/.test(text)) return 'bn-BD';
-  if (/[\u0600-\u06FF\u0750-\u077F]/.test(text)) return 'ur-PK';
-  if (/[\u0900-\u097F]/.test(text)) {
+  if (/[\u0600-\u06FF\u0750-\u077F\u0900-\u097F\u3040-\u30FF\uAC00-\uD7AF\u4E00-\u9FFF]/.test(text)) {
     return detectMessageLanguage(text).ttsLocale;
   }
   if (hint && hint !== 'auto' && hint !== 'bn-en') return hint;
@@ -658,15 +670,42 @@ export function createStreamingTtsSession(options: {
         if (!blob) {
           if (!startedOnce) {
             fallbackNeededFromIdx = idx;
+            break;
           }
-          break;
+          // Continue remaining Gemini chunks smoothly by synthesizing only this failed chunk locally
+          await speakWithDeviceFallback({
+            text: task.text,
+            voiceIdentity: options.voiceIdentity,
+            emotionStyle: detectedEmotion,
+            languageHint: detectSpeechLocale(task.text, options.languageHint),
+            speechRate: safeRate,
+            volume: safeVolume,
+            seq,
+            onStart: fireStartOnce
+          });
+          idx += 1;
+          continue;
         }
 
         const res = await playGeminiClip(blob, seq, safeRate, safeVolume, fireStartOnce);
         if (res === 'stopped') break;
         if (res === 'failed') {
-          if (!startedOnce) fallbackNeededFromIdx = idx;
-          break;
+          if (!startedOnce) {
+            fallbackNeededFromIdx = idx;
+            break;
+          }
+          await speakWithDeviceFallback({
+            text: task.text,
+            voiceIdentity: options.voiceIdentity,
+            emotionStyle: detectedEmotion,
+            languageHint: detectSpeechLocale(task.text, options.languageHint),
+            speechRate: safeRate,
+            volume: safeVolume,
+            seq,
+            onStart: fireStartOnce
+          });
+          idx += 1;
+          continue;
         }
         idx += 1;
       }
@@ -718,14 +757,14 @@ export function createStreamingTtsSession(options: {
       if (!geminiKey) return;
 
       const uncommitted = latestCleanBuffer.slice(committedLength);
-      if (uncommitted.length < 22) return;
+      if (uncommitted.length < 28) return;
 
-      // Look for first complete sentence boundary
+      // Look for first complete sentence boundary while avoiding choppy micro-chunks
       const boundaryMatch = uncommitted.match(/[.!?\u0964\u2026\n](?:\s+|$)/);
       if (boundaryMatch && boundaryMatch.index !== undefined) {
         const endIdx = boundaryMatch.index + boundaryMatch[0].length;
         const candidate = uncommitted.slice(0, endIdx).trim();
-        if (candidate.length >= 14) {
+        if (candidate.length >= 24) {
           committedLength += endIdx;
           enqueueChunk(candidate);
           return;

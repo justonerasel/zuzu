@@ -5,17 +5,13 @@ export type PersonalityId =
   | 'Friendly'
   | 'Professional'
   | 'Funny'
-  | 'Companion'
   | 'GF Mode'
-  | 'BF Mode'
-  | 'Teacher'
-  | 'Developer'
-  | 'Hungry'
+  | 'Zen G'
   | 'Custom';
 
 export type GfIntensity = 'sweet' | 'romantic' | 'playful' | 'flirty';
 
-export type RecognitionLanguage = 'auto' | 'bn-BD' | 'en-US' | 'hi-IN' | 'ur-PK' | 'ne-NP';
+export type RecognitionLanguage = string; // 'auto' | any BCP-47 locale tag (e.g. 'bn-BD', 'en-US', 'hi-IN', 'ar-SA', ...)
 
 export type EmotionStyleId =
   | 'warm_caring'
@@ -150,7 +146,8 @@ export interface UserMemory {
 }
 
 export type OrbStyleId = 
-  | 'glass_iridescent_wave' // Style 1: Glass Iridescent Wave (Translucent glowing orb with fluid internal light waves)
+  | 'celestial_iris'         // Signature Dashboard Orb: layered holographic iris rings, harmonic orbitals & fluid core
+  | 'glass_iridescent_wave'  // Style 1: Glass Iridescent Wave (Translucent glowing orb with fluid internal light waves)
   | 'blue_violet_matrix'     // Style 2: Blue-Violet Particle Matrix (Dense glowing blue-to-violet matrix dots with fluid wave motion)
   | 'magenta_cyan_mesh'      // Style 3: Magenta-Cyan Glowing Mesh (Intricate particle mesh with vibrant magenta, cyan, and blue neon glowing dot gradients)
   | 'purple_spiral_globe'    // Style 4: Purple Spiral Dot Globe (Precise spherical grid with concentric purple and white glowing dot lines & orbit rings)

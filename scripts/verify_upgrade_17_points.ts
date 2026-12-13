@@ -50,6 +50,13 @@ const mockWindow: Record<string, any> = {
                 ? 'Meta Messenger does not allow third-party apps to silently auto-send messages. Tap Send inside Messenger.'
                 : ''
           };
+        },
+        launchApp: async (payload: any) => {
+          nativeActions.push({ method: 'launchApp', payload });
+          if (payload.appName === 'Facebook' || payload.appName === 'YouTube') {
+            return { launched: true, installed: true, packageName: payload.packageName || 'com.example', matchedLabel: payload.appName };
+          }
+          return { launched: false, installed: false, reason: `${payload.appName} is not installed on this device.` };
         }
       }
     }
@@ -71,17 +78,23 @@ if (typeof (globalThis as any).CustomEvent === 'undefined') {
 
 async function run() {
   const { GEMINI_TTS_CANDIDATES } = await import('../src/utils/apiConfig.ts');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
   const {
     PROTECTED_VOICE_CONFIG,
     verifyProtectedVoiceProfileIntegrity
   } = await import('../src/constants/protectedVoiceProfile.ts');
+  const { PERSONALITIES } = await import('../src/constants/personalities.ts');
+  const { getAppSettings } = await import('../src/utils/storage.ts');
   const {
     parseEmotionTaggedResponse,
     stripSpeechControlArtifacts,
     validateVoiceTranscript,
-    buildCrossModeContextHint
+    buildCrossModeContextHint,
+    buildUnifiedSystemInstruction,
+    resolveSupportedLanguageInfo
   } = await import('../src/utils/conversationEngine.ts');
-  const { detectVoiceActionIntent } = await import('../src/utils/intentDetector.ts');
+  const { detectVoiceActionIntent, executeAppLaunchIntent } = await import('../src/utils/intentDetector.ts');
   const {
     buildPendingActionFromIntent,
     executeConfirmedPhoneAction,
@@ -93,6 +106,7 @@ async function run() {
     getRecentVoiceDiagnostics,
     summarizeVoiceLatencyMs
   } = await import('../src/utils/voiceDiagnostics.ts');
+  const { drawSmartOrb, getOrbPalette, SMART_ORB_STYLE_IDS } = await import('../src/components/smartOrbRenderers.ts');
 
   let passed = 0;
   const check = async (label: string, fn: () => void | Promise<void>) => {
@@ -233,6 +247,104 @@ async function run() {
     assert.equal(last.ttsChunkCount, 1);
     const summary = summarizeVoiceLatencyMs(last);
     assert.equal(typeof summary.speechEndToAudioMs, 'number');
+  });
+
+  await check('Simplified 7 personalities include Zen G (tui-tukari) & legacy modes migrate cleanly', () => {
+    const ids = Object.keys(PERSONALITIES);
+    assert.deepEqual(ids, ['Normal', 'Friendly', 'Professional', 'Funny', 'GF Mode', 'Zen G', 'Custom']);
+
+    const zenPrompt = buildUnifiedSystemInstruction({
+      personality: 'Zen G',
+      voiceIdentity: 'female',
+      isVoiceMode: true,
+      memories: []
+    });
+    assert.match(zenPrompt, /তুই/);
+
+    mockStorage.clear();
+    mockStorage.setItem(
+      'zuzu_settings_v2',
+      JSON.stringify({ activePersonality: 'Flirty', previousPersonality: 'Motivational' })
+    );
+    const loaded = getAppSettings();
+    assert.equal(loaded.activePersonality, 'Normal');
+    assert.equal(loaded.previousPersonality, 'Normal');
+    assert.equal(loaded.orbStyle, 'celestial_iris');
+  });
+
+  await check('Dynamic multilingual resolver accepts standard, regional, and arbitrary BCP-47 locales', () => {
+    assert.equal(resolveSupportedLanguageInfo('auto').code, 'auto');
+    assert.equal(resolveSupportedLanguageInfo('bn-BD').shortLabel, 'বাংলা');
+    const custom = resolveSupportedLanguageInfo('es-MX');
+    assert.equal(custom.code, 'es-MX');
+    assert.equal(custom.ttsLocale, 'es-MX');
+    assert.ok(custom.label.length > 0);
+  });
+
+  await check('App launch intents support Facebook, YouTube, Bengali commands & honest not-installed errors', async () => {
+    nativeActions.length = 0;
+    const fb = detectVoiceActionIntent('Open Facebook');
+    assert.equal(fb.intentType, 'open_app');
+    assert.equal(fb.appTarget, 'Facebook');
+    const fbRes = await executeAppLaunchIntent(fb, false);
+    assert.equal(fbRes.executed, true);
+    assert.match(fbRes.message, /Opening Facebook/i);
+
+    const ytBn = detectVoiceActionIntent('ইউটিউব খোলো');
+    assert.equal(ytBn.intentType, 'open_app');
+    assert.equal(ytBn.appTarget, 'YouTube');
+    const ytRes = await executeAppLaunchIntent(ytBn, true);
+    assert.equal(ytRes.executed, true);
+
+    const missing = detectVoiceActionIntent('Open Blender Mobile');
+    assert.equal(missing.intentType, 'open_app');
+    const missingRes = await executeAppLaunchIntent(missing, false);
+    assert.equal(missingRes.executed, false);
+    assert.match(missingRes.message, /not installed/i);
+  });
+
+  await check('Celestial Iris orb renders across all 5 states & UI invariants hold in source files', () => {
+    assert.equal(SMART_ORB_STYLE_IDS.includes('celestial_iris'), true);
+    const noop = () => {};
+    const mockCtx: any = {
+      clearRect: noop,
+      save: noop,
+      restore: noop,
+      beginPath: noop,
+      arc: noop,
+      ellipse: noop,
+      clip: noop,
+      fillRect: noop,
+      fill: noop,
+      stroke: noop,
+      moveTo: noop,
+      lineTo: noop,
+      translate: noop,
+      rotate: noop,
+      createRadialGradient: () => ({ addColorStop: noop }),
+      globalCompositeOperation: 'source-over',
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1
+    };
+    for (const st of ['idle', 'listening', 'thinking', 'speaking', 'error'] as const) {
+      drawSmartOrb('celestial_iris', mockCtx, 300, {
+        t: 1.5,
+        level: st === 'speaking' ? 0.8 : 0.25,
+        glow: 1,
+        state: st,
+        pal: getOrbPalette('purple', st === 'error')
+      });
+    }
+
+    const dashSrc = fs.readFileSync(path.resolve('src/components/DashboardView.tsx'), 'utf8');
+    assert.doesNotMatch(dashSrc, /<WeatherCard/);
+    const muteSlice = dashSrc.slice(dashSrc.indexOf('const handleToggleMute'), dashSrc.indexOf('const handleOrbTap'));
+    assert.doesNotMatch(muteSlice, /stopSpeaking\(/);
+
+    const settingsSrc = fs.readFileSync(path.resolve('src/components/SettingsView.tsx'), 'utf8');
+    assert.doesNotMatch(settingsSrc, /Girlfriend \(GF\) Mode Configuration/);
+    assert.doesNotMatch(settingsSrc, /GF Mode Intensity Level/);
   });
 
   console.log(`\nALL ${passed} UPGRADE VERIFICATION TESTS PASSED.`);

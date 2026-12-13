@@ -21,6 +21,7 @@ import { playHapticSound } from '../utils/audio';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import {
   detectVoiceActionIntent,
+  executeAppLaunchIntent,
   PendingReminderClarification,
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
@@ -199,11 +200,12 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
     }
     pendingClarificationRef.current = null;
 
-    // 3. Check Smart Notebook, Smart Reminder & Safe Phone Action commands in text chat
+    // 3. Check Smart Notebook, Smart Reminder, App Launch & Safe Phone Action commands in text chat
     const actionIntent = await detectVoiceActionIntentSmart(text, settings.customGeminiApiKey);
     if (
       actionIntent.hasActionIntent &&
-      (actionIntent.intentType === 'save_note' ||
+      (actionIntent.intentType === 'open_app' ||
+        actionIntent.intentType === 'save_note' ||
         actionIntent.intentType === 'manage_note' ||
         actionIntent.intentType === 'manage_reminder' ||
         actionIntent.intentType === 'clarify_reminder' ||
@@ -211,6 +213,11 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         actionIntent.intentType === 'youtube_play' ||
         actionIntent.intentType === 'send_message')
     ) {
+      let finalConfirmation = actionIntent.spokenConfirmation;
+      if (actionIntent.intentType === 'open_app') {
+        const launchOutcome = await executeAppLaunchIntent(actionIntent, /[\u0980-\u09FF]/.test(text));
+        finalConfirmation = launchOutcome.message;
+      }
       if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
         pendingClarificationRef.current = actionIntent.pendingClarification;
       }
@@ -222,7 +229,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         id: `chat-ai-${Date.now() + 1}`,
         conversation_type: 'text',
         sender: 'assistant',
-        text: actionIntent.spokenConfirmation,
+        text: finalConfirmation,
         timestamp: Date.now() + 1,
         voiceIdentity: settings.activeIdentity,
         personality: settings.activePersonality
@@ -280,7 +287,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         signal: controller.signal,
         onDelta: (accumulated) => {
           if (!controller.signal.aborted) {
-            setStreamingText(accumulated);
+            setStreamingText(parseEmotionTaggedResponse(accumulated, true).cleanText);
           }
         }
       });

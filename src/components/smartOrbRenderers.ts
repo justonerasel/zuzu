@@ -4,6 +4,7 @@
  */
 
 export type SmartOrbStyleId =
+  | 'celestial_iris'
   | 'aurora_flow'
   | 'plasma_core'
   | 'galaxy_spiral'
@@ -12,6 +13,7 @@ export type SmartOrbStyleId =
   | 'nebula_fluid';
 
 export const SMART_ORB_STYLE_IDS: SmartOrbStyleId[] = [
+  'celestial_iris',
   'aurora_flow',
   'plasma_core',
   'galaxy_spiral',
@@ -571,6 +573,118 @@ function drawNebulaFluid(ctx: CanvasRenderingContext2D, S: number, p: OrbFramePa
   ctx.globalCompositeOperation = 'source-over';
 }
 
+// ---------------------------------------------------------------- 7. CELESTIAL IRIS (Zuzu Flagship)
+function drawCelestialIris(ctx: CanvasRenderingContext2D, S: number, p: OrbFrameParams): void {
+  const cx = S / 2;
+  const cy = S / 2;
+  const R = S * 0.295;
+  outerHalo(ctx, cx, cy, R, p);
+  backplate(ctx, cx, cy, R * 1.48, p);
+
+  // Outer precision orbital gyroscope rings
+  const ringConfigs = [
+    { rx: R * 1.28, ry: R * 0.42, tilt: -0.34 + Math.sin(p.t * 0.35) * 0.08, speed: 0.7, col: p.pal.accent, w: 1.5 },
+    { rx: R * 1.18, ry: R * 0.36, tilt: 0.48 + Math.cos(p.t * 0.28) * 0.08, speed: -0.95, col: p.pal.primary, w: 1.3 }
+  ];
+  ringConfigs.forEach((rc, ri) => {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rc.tilt);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rc.rx, rc.ry, 0, 0, TAU);
+    ctx.strokeStyle = rgba(rc.col, (0.34 + p.level * 0.25) * Math.min(1.2, p.glow));
+    ctx.lineWidth = rc.w;
+    ctx.stroke();
+
+    // Two luminous orbiting energy satellites on each ring
+    for (let si = 0; si < 2; si++) {
+      const th = p.t * rc.speed + si * Math.PI + ri * 1.1;
+      const sx = Math.cos(th) * rc.rx;
+      const sy = Math.sin(th) * rc.ry;
+      glowDot(ctx, sx, sy, Math.max(3, R * (0.065 + p.level * 0.035)), p.pal.highlight, 0.9);
+      glowDot(ctx, sx, sy, Math.max(6, R * 0.12), rc.col, 0.55);
+    }
+    ctx.restore();
+  });
+
+  // Main crystalline sphere clipped interior
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, TAU);
+  ctx.clip();
+
+  const sphereBg = ctx.createRadialGradient(cx - R * 0.22, cy - R * 0.26, R * 0.08, cx, cy, R * 1.05);
+  sphereBg.addColorStop(0, rgba(mix(p.pal.secondary, p.pal.primary, 0.55), 0.95));
+  sphereBg.addColorStop(0.55, rgba(mix(p.pal.deep, p.pal.secondary, 0.38), 0.98));
+  sphereBg.addColorStop(1, rgba(p.pal.deep, 1));
+  ctx.fillStyle = sphereBg;
+  ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+  // Harmonic iris energy blades inside the orb that breathe with mic / voice level
+  ctx.globalCompositeOperation = 'lighter';
+  const bladeCount = 6;
+  const apertureRadius = R * (0.28 + p.level * 0.26);
+  for (let i = 0; i < bladeCount; i++) {
+    const baseAngle = (i / bladeCount) * TAU + p.t * (p.state === 'thinking' ? 1.4 : 0.45);
+    const wave = p.state === 'speaking' ? Math.sin(p.t * 4.5 + i * 1.3) * R * 0.08 : 0;
+    const bx = cx + Math.cos(baseAngle) * (apertureRadius + wave);
+    const by = cy + Math.sin(baseAngle) * (apertureRadius + wave);
+    const rad = R * (0.48 + p.level * 0.16);
+    const col = i % 2 === 0 ? p.pal.primary : p.pal.accent;
+    glowDot(ctx, bx, by, rad, col, 0.36 * Math.min(1.25, p.glow));
+  }
+
+  // Flowing equatorial resonance wave across the iris
+  ctx.lineWidth = Math.max(1.4, R * 0.032);
+  for (let wi = 0; wi < 2; wi++) {
+    ctx.beginPath();
+    for (let x = -R; x <= R; x += R / 20) {
+      const env = Math.cos((x / R) * (Math.PI / 2));
+      const amp = R * (0.08 + p.level * 0.22) * Math.max(0, env);
+      const y = Math.sin((x / R) * 4.2 + p.t * (2.1 + wi * 0.9) + wi * 1.4) * amp;
+      if (x === -R) ctx.moveTo(cx + x, cy + y);
+      else ctx.lineTo(cx + x, cy + y);
+    }
+    ctx.strokeStyle = rgba(wi === 0 ? p.pal.highlight : p.pal.accent, 0.52 + p.level * 0.25);
+    ctx.stroke();
+  }
+
+  // Crisp luminous aperture core
+  const coreRadius = R * (0.22 + p.level * 0.14);
+  glowDot(ctx, cx, cy, coreRadius * 2.1, p.pal.primary, 0.55 * p.glow);
+  glowDot(ctx, cx, cy, coreRadius, p.pal.highlight, 0.9);
+  ctx.globalCompositeOperation = 'source-over';
+
+  // Specular top-left glass rim + crisp sphere border
+  const rimGrad = ctx.createRadialGradient(cx - R * 0.35, cy - R * 0.38, R * 0.04, cx - R * 0.2, cy - R * 0.2, R * 0.9);
+  rimGrad.addColorStop(0, rgba(p.pal.highlight, 0.32));
+  rimGrad.addColorStop(0.45, rgba(p.pal.highlight, 0.06));
+  rimGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = rimGrad;
+  ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, TAU);
+  ctx.strokeStyle = rgba(p.pal.highlight, 0.36 + p.level * 0.22);
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // Floating subtle stardust dots around the orb
+  for (let di = 0; di < 14; di++) {
+    const orbit = R * (1.12 + (di % 4) * 0.11);
+    const angle = (di / 14) * TAU + p.t * (di % 2 === 0 ? 0.22 : -0.18);
+    const px = cx + Math.cos(angle) * orbit;
+    const py = cy + Math.sin(angle) * orbit;
+    const r = Math.max(1.2, R * (0.015 + (di % 3) * 0.006));
+    const alpha = 0.25 + 0.35 * (0.5 + 0.5 * Math.sin(p.t * 2.4 + di));
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, TAU);
+    ctx.fillStyle = rgba(di % 3 === 0 ? p.pal.highlight : p.pal.accent, alpha);
+    ctx.fill();
+  }
+}
+
 export function drawSmartOrb(
   id: SmartOrbStyleId,
   ctx: CanvasRenderingContext2D,
@@ -584,6 +698,9 @@ export function drawSmartOrb(
     ctx.translate(j, 0);
   }
   switch (id) {
+    case 'celestial_iris':
+      drawCelestialIris(ctx, size, p);
+      break;
     case 'aurora_flow':
       drawAuroraFlow(ctx, size, p);
       break;

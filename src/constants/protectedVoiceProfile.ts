@@ -35,12 +35,8 @@ export const PROTECTED_VOICE_CONFIG = Object.freeze({
     'Friendly',
     'Professional',
     'Funny',
-    'Companion',
     'GF Mode',
-    'BF Mode',
-    'Teacher',
-    'Developer',
-    'Hungry',
+    'Zen G',
     'Custom'
   ] as PersonalityId[]),
   protectedGfIntensities: Object.freeze([
