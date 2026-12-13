@@ -1,4 +1,4 @@
-import { AppSettings, EmotionStyleId, RecognitionLanguage, SearchSourceItem, UserMemory } from '../types';
+import { AppSettings, EmotionStyleId, GfIntensity, PersonalityId, RecognitionLanguage, SearchSourceItem, UserMemory, VoiceIdentity } from '../types';
 import { generateIntelligentAnswer } from './aiEngine';
 import { classifyRealtimeSearchIntent } from './searchIntent';
 import { getAppSettings } from './storage';
@@ -108,7 +108,7 @@ export function getApiBaseUrl(): string {
  * cloud backend is slow or unreachable, and waiting for it adds a long delay to every reply.
  * In that case go straight to Gemini.
  */
-function shouldSkipBackend(hasOwnKey: boolean): boolean {
+export function shouldSkipBackend(hasOwnKey: boolean): boolean {
   if (!hasOwnKey) return false;
   try {
     return getApiBaseUrl() === DEFAULT_REMOTE_BACKEND_URL;
@@ -353,7 +353,8 @@ function buildSystemInstruction(
   memories: UserMemory[],
   isVoiceMode: boolean,
   latestUserMsg = '',
-  contextMode?: 'text' | 'voice' | 'dashboard'
+  contextMode?: 'text' | 'voice' | 'dashboard',
+  isScreenSharing = false
 ): string {
   const detectedLang = detectMessageLanguage(latestUserMsg, settings.recognitionLanguage);
   const base = buildUnifiedSystemInstruction({
@@ -366,26 +367,30 @@ function buildSystemInstruction(
     userNickname: settings.userNickname || 'Rasel',
     assistantNickname: settings.assistantNickname || 'Zuzu',
     recognitionLanguage: settings.recognitionLanguage,
-    detectedLanguage: detectedLang
+    detectedLanguage: detectedLang,
+    isScreenSharing
   });
   const modeForBridge = contextMode || (isVoiceMode ? 'voice' : 'text');
-  return `${base}${buildCrossModeContextHint(modeForBridge)}`;
+  return `${base}${buildCrossModeContextHint(modeForBridge, 4, latestUserMsg ? [latestUserMsg] : [])}`;
 }
 
+type GeminiRestPart = { text?: string; inlineData?: { mimeType: string; data: string } };
+
 function formatMessagesForGeminiRest(
-  messages: Array<{ sender: 'user' | 'assistant' | 'model'; text: string }>
-): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  messages: Array<{ sender: 'user' | 'assistant' | 'model'; text: string }>,
+  screenFrameBase64?: string
+): Array<{ role: 'user' | 'model'; parts: GeminiRestPart[] }> {
   // Cap conversation context at the last 10 messages for speed
   const recentMessages = messages
     .filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0)
     .slice(-10);
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  const contents: Array<{ role: 'user' | 'model'; parts: GeminiRestPart[] }> = [];
   for (const msg of recentMessages) {
     const text = (msg?.text || '').trim();
     if (!text) continue;
     const role: 'user' | 'model' = msg.sender === 'assistant' || msg.sender === 'model' ? 'model' : 'user';
     if (contents.length > 0 && contents[contents.length - 1].role === role) {
-      contents[contents.length - 1].parts[0].text += `\n${text}`;
+      contents[contents.length - 1].parts[0].text = `${contents[contents.length - 1].parts[0].text || ''}\n${text}`;
     } else {
       contents.push({ role, parts: [{ text }] });
     }
@@ -396,7 +401,22 @@ function formatMessagesForGeminiRest(
   if (contents.length > 0 && contents[0].role !== 'user') {
     contents.unshift({ role: 'user', parts: [{ text: 'Hello' }] });
   }
-  return contents.length > 0 ? contents : [{ role: 'user', parts: [{ text: 'Hello' }] }];
+  const finalContents = contents.length > 0 ? contents : [{ role: 'user' as const, parts: [{ text: 'Hello' }] }];
+  const cleanFrame = typeof screenFrameBase64 === 'string'
+    ? screenFrameBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim()
+    : '';
+  if (cleanFrame) {
+    for (let i = finalContents.length - 1; i >= 0; i--) {
+      if (finalContents[i].role === 'user') {
+        finalContents[i].parts = [
+          { inlineData: { mimeType: 'image/jpeg', data: cleanFrame } },
+          ...finalContents[i].parts
+        ];
+        break;
+      }
+    }
+  }
+  return finalContents;
 }
 
 function extractSourcesFromRestCandidate(parsed: any): SearchSourceItem[] {
@@ -461,6 +481,7 @@ async function directGeminiStreamContent(params: {
   apiKey: string;
   messages: Array<{ sender: 'user' | 'assistant' | 'model'; text: string }>;
   systemInstruction: string;
+  screenFrameBase64?: string;
   enableGoogleSearch?: boolean;
   strictNewsItems?: SearchSourceItem[];
   isBengali?: boolean;
@@ -470,7 +491,7 @@ async function directGeminiStreamContent(params: {
   onDelta?: (accumulatedText: string, delta: string) => void;
 }): Promise<{ text: string; isCloudAI: boolean; sources?: SearchSourceItem[] }> {
   const cleanKey = params.apiKey.trim();
-  const contents = formatMessagesForGeminiRest(params.messages);
+  const contents = formatMessagesForGeminiRest(params.messages, params.screenFrameBase64);
   let lastErrorMsg = 'Google Gemini request failed.';
 
   const hasStrictNews = Array.isArray(params.strictNewsItems) && params.strictNewsItems.length > 0;
@@ -789,18 +810,21 @@ function wrapPcm16MonoAsWavBytes(pcmBytes: Uint8Array, sampleRate = 24000): Uint
  */
 let speechMetadataUnsupported = false;
 
-export async function directGeminiSpeechGenerate(params: {
+async function directGeminiSpeechGenerateDetailed(params: {
   apiKey: string;
   text: string;
   voiceName: string;
   stylePrompt?: string;
   signal?: AbortSignal;
-}): Promise<Blob | null> {
+}): Promise<{ blob: Blob | null; error?: string; fatalAuth?: boolean }> {
   const cleanKey = params.apiKey.trim();
-  if (!cleanKey || !params.text.trim()) return null;
+  if (!cleanKey || !params.text.trim()) {
+    return { blob: null, error: 'Gemini API key or spoken text is missing.' };
+  }
 
   const trimmedText = params.text.trim().slice(0, 1200);
   const styleText = (params.stylePrompt || '').trim();
+  let lastError = 'Selected Gemini voice is temporarily unavailable. Please try again.';
 
   for (const ttsModel of GEMINI_TTS_CANDIDATES) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
@@ -835,58 +859,177 @@ export async function directGeminiSpeechGenerate(params: {
     });
 
     for (const payload of attemptPayloads) {
-      const res = await fetchWithTimeout(
-        url,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        },
-        12000,
-        params.signal
-      );
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        const rawMsg = String(errJson?.error?.message || '');
-        if (res.status === 400 && payload.contents?.[0]?.parts?.[0]?.speechMetadata) {
-          // Cache rejection so subsequent chunks skip the wasted 400 roundtrip
-          speechMetadataUnsupported = true;
-          continue;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (params.signal?.aborted) {
+          throw new DOMException('Request cancelled', 'AbortError');
         }
-        if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
-          return null;
+        let res: Response;
+        try {
+          res = await fetchWithTimeout(
+            url,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            },
+            13000,
+            params.signal
+          );
+        } catch (netErr: any) {
+          if (netErr?.name === 'AbortError' && params.signal?.aborted) throw netErr;
+          lastError = formatGeminiFriendlyError(netErr?.message || 'Network timeout reaching Gemini Voice');
+          if (attempt === 0) {
+            await sleepWithAbort(450, params.signal);
+            continue;
+          }
+          break;
         }
-        // Try fallback TTS candidate model (e.g. gemini-3.8-flash-lite-tts) on 404/503/429/etc.
-        break;
-      }
 
-      const data = await res.json();
-      const parts = data?.candidates?.[0]?.content?.parts || [];
-      const audioPart = parts.find((p: any) => p?.inlineData?.data);
-      if (!audioPart?.inlineData?.data) continue;
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          const rawMsg = String(errJson?.error?.message || `HTTP ${res.status}`);
+          lastError = formatGeminiFriendlyError(rawMsg, res.status);
+          if (res.status === 400 && payload.contents?.[0]?.parts?.[0]?.speechMetadata) {
+            speechMetadataUnsupported = true;
+            break;
+          }
+          if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
+            return { blob: null, error: lastError, fatalAuth: true };
+          }
+          if (attempt === 0 && isRetryableHighDemand(rawMsg, res.status)) {
+            await sleepWithAbort(550, params.signal);
+            continue;
+          }
+          break;
+        }
 
-      const bytes = base64ToUint8Array(audioPart.inlineData.data);
-      const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
-      const isRiffWav =
-        bytes.length >= 4 &&
-        bytes[0] === 0x52 &&
-        bytes[1] === 0x49 &&
-        bytes[2] === 0x46 &&
-        bytes[3] === 0x46;
+        const data = await res.json();
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        const audioPart = parts.find((p: any) => p?.inlineData?.data);
+        if (!audioPart?.inlineData?.data) {
+          lastError = 'Gemini voice returned empty audio. Please try again.';
+          break;
+        }
 
-      if (mimeType.includes('wav') || isRiffWav) {
-        return new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+        const bytes = base64ToUint8Array(audioPart.inlineData.data);
+        const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
+        const isRiffWav =
+          bytes.length >= 4 &&
+          bytes[0] === 0x52 &&
+          bytes[1] === 0x49 &&
+          bytes[2] === 0x46 &&
+          bytes[3] === 0x46;
+
+        if (mimeType.includes('wav') || isRiffWav) {
+          return { blob: new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' }) };
+        }
+        if (mimeType.includes('pcm') || mimeType.includes('l16')) {
+          const wavBytes = wrapPcm16MonoAsWavBytes(bytes, 24000);
+          return { blob: new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' }) };
+        }
+        return {
+          blob: new Blob([bytes.buffer as ArrayBuffer], {
+            type: mimeType.startsWith('audio/') ? mimeType : 'audio/wav'
+          })
+        };
       }
-      if (mimeType.includes('pcm') || mimeType.includes('l16')) {
-        const wavBytes = wrapPcm16MonoAsWavBytes(bytes, 24000);
-        return new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
-      }
-      return new Blob([bytes.buffer as ArrayBuffer], { type: mimeType.startsWith('audio/') ? mimeType : 'audio/wav' });
     }
   }
 
-  return null;
+  return { blob: null, error: lastError };
+}
+
+export async function directGeminiSpeechGenerate(params: {
+  apiKey: string;
+  text: string;
+  voiceName: string;
+  stylePrompt?: string;
+  signal?: AbortSignal;
+}): Promise<Blob | null> {
+  const res = await directGeminiSpeechGenerateDetailed(params);
+  return res.blob;
+}
+
+/**
+ * Synthesizes Gemini speech strictly preserving the selected natural voice profile.
+ * Never returns a device robot voice fallback; throws a clear Error if synthesis fails.
+ */
+export async function synthesizeGeminiSpeechClip(params: {
+  text: string;
+  voiceIdentity: VoiceIdentity;
+  voiceName?: string;
+  customGeminiKey?: string;
+  stylePrompt?: string;
+  emotionStyle?: EmotionStyleId;
+  personality?: PersonalityId;
+  gfIntensity?: GfIntensity;
+  languageHint?: string;
+  signal?: AbortSignal;
+}): Promise<Blob> {
+  const cleanKey = (params.customGeminiKey || '').trim();
+  const resolvedVoice =
+    (params.voiceName || '').split(/[\s(]/)[0] ||
+    (params.voiceIdentity === 'male' ? 'Orus' : 'Kore');
+
+  let lastError = 'Gemini voice synthesis failed. Check your Gemini API key and connection.';
+
+  if (cleanKey) {
+    const directRes = await directGeminiSpeechGenerateDetailed({
+      apiKey: cleanKey,
+      text: params.text,
+      voiceName: resolvedVoice,
+      stylePrompt: params.stylePrompt,
+      signal: params.signal
+    });
+    if (directRes.blob) return directRes.blob;
+    if (directRes.error) lastError = directRes.error;
+    if (directRes.fatalAuth || shouldSkipBackend(true)) {
+      throw new Error(lastError);
+    }
+  }
+
+  // Server-backed TTS proxy (useful when server env key exists or browser proxies Gemini TTS)
+  try {
+    const res = await apiFetch(
+      '/api/tts',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          text: params.text,
+          voiceIdentity: params.voiceIdentity,
+          voiceName: resolvedVoice,
+          emotionStyle: params.emotionStyle,
+          personality: params.personality || 'Normal',
+          gfIntensity: params.gfIntensity || 'sweet',
+          languageHint: params.languageHint,
+          ...(cleanKey ? { customGeminiKey: cleanKey } : {})
+        })
+      },
+      14000,
+      params.signal
+    );
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && contentType.startsWith('audio/')) {
+      return await res.blob();
+    }
+    const errJson = await res.json().catch(() => null);
+    if (errJson?.reason === 'no_api_key' && !cleanKey) {
+      throw new Error('Gemini voice requires a Gemini API key in Settings > Gemini API & Connection.');
+    }
+    if (errJson?.error || errJson?.message) {
+      lastError = String(errJson.error || errJson.message);
+    } else if (!res.ok) {
+      lastError = formatGeminiFriendlyError(`HTTP ${res.status}`, res.status);
+    }
+  } catch (err: any) {
+    if (err?.name === 'AbortError' && params.signal?.aborted) throw err;
+    if (err?.message && !cleanKey) {
+      lastError = err.message;
+    }
+  }
+
+  throw new Error(lastError);
 }
 
 export interface UnifiedChatResult {
@@ -910,8 +1053,9 @@ export async function streamUnifiedAiChat(params: {
   memories: UserMemory[];
   isVoiceMode: boolean;
   contextMode?: 'text' | 'voice' | 'dashboard';
+  screenFrameBase64?: string;
   signal?: AbortSignal;
-  onDelta?: (accumulatedText: string, delta: string) => void;
+  onDelta?: (accumulatedText: string, delta: string, emotionStyle?: EmotionStyleId) => void;
 }): Promise<UnifiedChatResult> {
   const latestStored = getAppSettings();
   const settings: AppSettings = {
@@ -922,6 +1066,10 @@ export async function streamUnifiedAiChat(params: {
 
   const recentMessages = params.messages.slice(-10);
   const latestUserMsg = [...recentMessages].reverse().find(m => m.sender === 'user')?.text || '';
+  const cleanScreenFrame = typeof params.screenFrameBase64 === 'string'
+    ? params.screenFrameBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim()
+    : '';
+  const isScreenSharing = cleanScreenFrame.length > 100;
 
   const explicitLangSwitch = detectExplicitLanguageSwitch(latestUserMsg);
   if (explicitLangSwitch) {
@@ -935,7 +1083,7 @@ export async function streamUnifiedAiChat(params: {
     const delta = parsed.cleanText.slice(lastEmittedClean.length);
     lastEmittedClean = parsed.cleanText;
     if (parsed.cleanText.length > 0 || delta.length > 0) {
-      params.onDelta?.(parsed.cleanText, delta);
+      params.onDelta?.(parsed.cleanText, delta, parsed.emotionStyle);
     }
   };
 
@@ -983,12 +1131,13 @@ export async function streamUnifiedAiChat(params: {
 
     // Standalone APK with local Gemini key: stream directly to Gemini with matching native RSS results (zero server needed!)
     if (hasUserGeminiKey) {
-      const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg, params.contextMode);
+      const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg, params.contextMode, isScreenSharing);
       try {
         const directRes = await directGeminiStreamContent({
           apiKey: settings.customGeminiApiKey,
           messages: recentMessages,
           systemInstruction: sysPrompt,
+          screenFrameBase64: isScreenSharing ? cleanScreenFrame : undefined,
           strictNewsItems: prefetchedRssItems,
           isBengali: searchClassification.isBengali,
           isVoiceMode: params.isVoiceMode,
@@ -1040,6 +1189,7 @@ export async function streamUnifiedAiChat(params: {
           userNickname: settings.userNickname || 'Rasel',
           gfIntensity: settings.gfIntensity || 'sweet',
           recognitionLanguage: settings.recognitionLanguage,
+          ...(isScreenSharing ? { screenFrameBase64: cleanScreenFrame } : {}),
           ...(prefetchedRssItems ? { prefetchedRssItems } : {}),
           ...(prefetchedRssError ? { prefetchedRssError } : {})
         })
@@ -1162,7 +1312,7 @@ export async function streamUnifiedAiChat(params: {
       strictNewsItems = rssFallback.items.slice(0, MAX_NEWS_RSS_RESULTS);
     }
 
-    const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg, params.contextMode);
+    const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg, params.contextMode, isScreenSharing);
     const t0 = performance.now();
     let firstMs = -1;
     const timedOnDelta = (acc: string) => {
@@ -1175,6 +1325,7 @@ export async function streamUnifiedAiChat(params: {
         apiKey: settings.customGeminiApiKey,
         messages: recentMessages,
         systemInstruction: sysPrompt + extraNote,
+        screenFrameBase64: isScreenSharing ? cleanScreenFrame : undefined,
         enableGoogleSearch: withSearchTool,
         strictNewsItems: items,
         isBengali: searchClassification.isBengali,

@@ -77,7 +77,7 @@ export interface UploadedFileMeta {
   name: string;
   mimeType: string;
   sizeBytes?: number;
-  source: 'screen_assistant' | 'profile_avatar' | 'chat';
+  source: 'screen_share' | 'screen_assistant' | 'profile_avatar' | 'chat';
   uploadedAt: number;
 }
 

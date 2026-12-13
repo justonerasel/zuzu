@@ -41,7 +41,13 @@ import {
 } from '../utils/intentDetector';
 import { saveVoiceSession, getMemories, saveMemory } from '../utils/storage';
 import { getPersonalizedGreeting, nextDashboardGreetingNonce } from '../utils/greetingHelper';
-import { ScreenAssistantModal } from './ScreenAssistantModal';
+import { ScreenShareModal } from './ScreenShareModal';
+import {
+  captureFreshScreenFrame,
+  startScreenShare,
+  subscribeScreenShare,
+  syncNativeScreenShareStatus
+} from '../utils/screenShare';
 import { NotesRemindersModal, getNotes, getReminders } from './NotesRemindersModal';
 import { getReminderCategory } from '../utils/assistantStore';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
@@ -199,6 +205,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setSpeakingMuted(false);
       setVoiceModeQuiet('dashboard_voice', false);
     };
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeScreenShare((snap) => {
+      setScreenStreamActive(snap.isSharing);
+    });
+    void syncNativeScreenShareStatus();
+    return () => unsub();
   }, []);
 
   // Refresh welcome message ONLY when personality/language/hour-slot changes (never flickering every second)
@@ -556,7 +570,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         ) {
           void beginMicCapture();
         }
-      }, 320);
+      }, 450);
     } else {
       setIsVoiceActive(false);
       setStatusText('ZUZU AI OFF • TAP TO START');
@@ -742,6 +756,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ? resolvedVoice.id
           : getDefaultGeminiVoiceForIdentity(currentId).id;
 
+      const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
+      if (controller.signal.aborted || isCancelledRef.current) {
+        setOrbState('idle');
+        setIsVoiceActive(false);
+        return;
+      }
+
       let ttsStartedPlaying = false;
       const streamingTts = createStreamingTtsSession({
         voiceIdentity: currentId,
@@ -767,6 +788,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           markVoiceTurnStage(diagId, 'tts_complete');
           streamingTtsRef.current = null;
           scheduleNextDashboardTurn();
+        },
+        onError: (err) => {
+          if (isCancelledRef.current) return;
+          const msg = err?.message || 'Selected Gemini voice playback failed.';
+          markVoiceTurnStage(diagId, 'turn_error', msg);
+          streamingTtsRef.current = null;
+          setOrbState('error');
+          setDebugError(msg);
+          setStatusText('VOICE ERROR • TAP TO RETRY');
+          setIsVoiceActive(false);
         }
       });
       streamingTtsRef.current = streamingTts;
@@ -778,8 +809,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         memories: activeMemories,
         isVoiceMode: true,
         contextMode: 'dashboard',
+        screenFrameBase64,
         signal: controller.signal,
-        onDelta: (accumulated) => {
+        onDelta: (accumulated, _delta, emotionStyle) => {
           if (!controller.signal.aborted && !isCancelledRef.current) {
             if (!recordedFirstToken) {
               recordedFirstToken = true;
@@ -787,7 +819,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             }
             const cleanStreamPreview = parseEmotionTaggedResponse(accumulated, true).cleanText;
             setLastAiResponse(cleanStreamPreview);
-            streamingTts.pushText(accumulated);
+            streamingTts.pushText(accumulated, emotionStyle);
           }
         }
       });
@@ -918,28 +950,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     });
   };
 
-  // Screen sharing / assistant handler
+  // Live Screen Share handler (opens modal and requests MediaProjection / display capture)
   const handleToggleScreenShare = async () => {
-    if (screenStreamActive) {
-      setScreenStreamActive(false);
-      setShowScreenModal(false);
-      return;
-    }
-
-    if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
-      try {
-        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-        setScreenStreamActive(true);
-        setShowScreenModal(true);
-
-        stream.getVideoTracks()[0].onended = () => {
-          setScreenStreamActive(false);
-        };
-      } catch {
-        setShowScreenModal(true);
-      }
-    } else {
-      setShowScreenModal(true);
+    setShowScreenModal(true);
+    if (!screenStreamActive) {
+      await startScreenShare();
     }
   };
 
@@ -1196,9 +1211,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <Monitor className="w-3.5 h-3.5" />
           </div>
           <div>
-            <div className="text-xs font-bold text-slate-800">Screen</div>
+            <div className="text-xs font-bold text-slate-800">Screen Share</div>
             <div className="text-[10px] text-slate-500 font-medium truncate">
-              {screenStreamActive ? 'Active Stream' : 'Assistant'}
+              {screenStreamActive ? 'Live • Tap to Manage' : 'Share Screen'}
             </div>
           </div>
         </button>
@@ -1295,11 +1310,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         initialTab={notesModalTab}
       />
 
-      <ScreenAssistantModal
+      <ScreenShareModal
         isOpen={showScreenModal}
         onClose={() => {
           setShowScreenModal(false);
-          setScreenStreamActive(false);
         }}
         settings={settings}
       />

@@ -177,7 +177,7 @@ async function startCloudAudioRecordingFallback(params: {
         if (isCancelled()) return;
         const finalMime = recorder.mimeType || mimeType || 'audio/webm';
         const blob = new Blob(chunks, { type: finalMime });
-        if (blob.size < 400) {
+        if (blob.size < 900) {
           onFinish('');
           return;
         }
@@ -203,7 +203,7 @@ async function startCloudAudioRecordingFallback(params: {
         }
       };
 
-      // RMS silence detection to auto-stop quickly once user finishes speaking (~950ms pause)
+      // RMS silence detection tuned for natural Bengali/English clause pauses (~1.43s silence after speech)
       try {
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioCtx) {
@@ -226,12 +226,12 @@ async function startCloudAudioRecordingFallback(params: {
             }
             const rms = Math.sqrt(sum / buf.length);
             emitMicLevel(Math.min(1, rms * 6.5));
-            if (rms > 0.025) {
+            if (rms > 0.022) {
               heardSpeech = true;
               silentTicks = 0;
             } else if (heardSpeech) {
               silentTicks++;
-              if (silentTicks >= 11) {
+              if (silentTicks >= 13) {
                 stopRecording();
               }
             }

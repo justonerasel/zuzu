@@ -1,5 +1,6 @@
 package com.zuzu.ai.assistant;
 
+import android.app.Activity;
 import android.app.SearchManager;
 import android.Manifest;
 import android.content.ContentResolver;
@@ -17,6 +18,7 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.MediaScannerConnection;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -33,6 +35,7 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 
+import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
@@ -54,6 +57,7 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
@@ -127,13 +131,29 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     private float pendingTtsPitch = 1.0f;
     private PluginCall pendingTtsCall = null;
     private volatile String activeTtsUtteranceId = null;
+    private PluginCall pendingScreenShareCall = null;
+    private static volatile ZuzuNativeBridgePlugin activePluginInstance = null;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
     public void load() {
         super.load();
+        activePluginInstance = this;
         mainHandler.post(this::ensureTtsInitializedAsync);
+    }
+
+    public static void notifyScreenShareState(boolean active, String reason) {
+        ZuzuNativeBridgePlugin inst = activePluginInstance;
+        if (inst == null) return;
+        JSObject payload = new JSObject();
+        payload.put("active", active);
+        payload.put("reason", reason != null ? reason : "");
+        inst.mainHandler.post(() -> {
+            try {
+                inst.notifyListeners("screenShareStateChanged", payload);
+            } catch (Exception ignored) {}
+        });
     }
 
     private void ensureTtsInitializedAsync() {
@@ -642,6 +662,10 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
+            // Allow natural Bengali/multilingual clause pauses without premature cutoff
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1400L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L);
 
             muteSystemChimeBriefly();
             recognizerListeningActive = true;
@@ -775,7 +799,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                         }
 
                         long chunkMs = (sampleCount * 1000L) / sampleRate;
-                        if (rms > 0.024) {
+                        if (rms > 0.020) {
                             heardSpeech = true;
                             silentMs = 0L;
                         } else if (heardSpeech) {
@@ -792,7 +816,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                             }
                         }
 
-                        if (heardSpeech && silentMs >= 1250L) {
+                        if (heardSpeech && silentMs >= 1450L) {
                             isNativeAudioCaptureActive.set(false);
                             mainHandler.post(() -> notifyListeners("nativeAudioSilenceDetected", new JSObject()));
                             break;
@@ -1058,6 +1082,30 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         });
     }
 
+    private void startIntentSafely(Intent intent) {
+        if (intent == null) return;
+        Activity activity = getActivity();
+        if (activity != null && !activity.isFinishing()) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            activity.startActivity(intent);
+        } else {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            getContext().startActivity(intent);
+        }
+    }
+
+    private List<ResolveInfo> queryLauncherActivities(PackageManager pm, String targetPackage) {
+        Intent mainIntent = new Intent(Intent.ACTION_MAIN);
+        mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+        if (targetPackage != null && !targetPackage.isEmpty()) {
+            mainIntent.setPackage(targetPackage);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL));
+        }
+        return pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL);
+    }
+
     @PluginMethod
     public void launchApp(PluginCall call) {
         String appName = call.getString("appName", "").trim();
@@ -1078,25 +1126,47 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
             for (String targetPkg : candidatePackages) {
                 if (targetPkg == null || targetPkg.isEmpty()) continue;
+
                 Intent launchIntent = pm.getLaunchIntentForPackage(targetPkg);
                 if (launchIntent != null) {
-                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(launchIntent);
-                    JSObject ret = new JSObject();
-                    ret.put("launched", true);
-                    ret.put("installed", true);
-                    ret.put("packageName", targetPkg);
-                    ret.put("matchedLabel", appName.isEmpty() ? targetPkg : appName);
-                    call.resolve(ret);
-                    return;
+                    try {
+                        startIntentSafely(launchIntent);
+                        JSObject ret = new JSObject();
+                        ret.put("launched", true);
+                        ret.put("installed", true);
+                        ret.put("packageName", targetPkg);
+                        ret.put("matchedLabel", appName.isEmpty() ? targetPkg : appName);
+                        call.resolve(ret);
+                        return;
+                    } catch (Exception ignored) {}
+                }
+
+                // OEM/split-APK fallback: inspect ACTION_MAIN + CATEGORY_LAUNCHER explicitly for this package
+                List<ResolveInfo> pkgActivities = queryLauncherActivities(pm, targetPkg);
+                if (pkgActivities != null && !pkgActivities.isEmpty()) {
+                    ResolveInfo firstRi = pkgActivities.get(0);
+                    if (firstRi != null && firstRi.activityInfo != null) {
+                        try {
+                            Intent explicitLaunch = new Intent(Intent.ACTION_MAIN);
+                            explicitLaunch.addCategory(Intent.CATEGORY_LAUNCHER);
+                            explicitLaunch.setClassName(firstRi.activityInfo.packageName, firstRi.activityInfo.name);
+                            startIntentSafely(explicitLaunch);
+                            CharSequence labelSeq = firstRi.loadLabel(pm);
+                            JSObject ret = new JSObject();
+                            ret.put("launched", true);
+                            ret.put("installed", true);
+                            ret.put("packageName", firstRi.activityInfo.packageName);
+                            ret.put("matchedLabel", labelSeq != null ? labelSeq.toString() : targetPkg);
+                            call.resolve(ret);
+                            return;
+                        } catch (Exception ignored) {}
+                    }
                 }
             }
 
             if (!appName.isEmpty()) {
                 String needle = normalizeAppLabel(appName);
-                Intent mainIntent = new Intent(Intent.ACTION_MAIN);
-                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
-                List<ResolveInfo> launcherActivities = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL);
+                List<ResolveInfo> launcherActivities = queryLauncherActivities(pm, null);
 
                 ResolveInfo bestMatch = null;
                 String bestLabel = "";
@@ -1134,8 +1204,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                     Intent explicitLaunch = new Intent(Intent.ACTION_MAIN);
                     explicitLaunch.addCategory(Intent.CATEGORY_LAUNCHER);
                     explicitLaunch.setClassName(bestMatch.activityInfo.packageName, bestMatch.activityInfo.name);
-                    explicitLaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(explicitLaunch);
+                    startIntentSafely(explicitLaunch);
                     JSObject ret = new JSObject();
                     ret.put("launched", true);
                     ret.put("installed", true);
@@ -1148,8 +1217,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
             if (allowWebFallback && !fallbackUrl.isEmpty()) {
                 Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl));
-                viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(viewIntent);
+                startIntentSafely(viewIntent);
                 JSObject ret = new JSObject();
                 ret.put("launched", true);
                 ret.put("installed", false);
@@ -1161,10 +1229,14 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             JSObject ret = new JSObject();
             ret.put("launched", false);
             ret.put("installed", false);
-            ret.put("reason", (appName.isEmpty() ? "App" : appName) + " is not installed on this device.");
+            ret.put("reason", (appName.isEmpty() ? "App" : appName) + " is not installed or blocked from launching on this device.");
             call.resolve(ret);
         } catch (Exception e) {
-            call.reject("Could not launch app: " + e.getMessage());
+            JSObject failRet = new JSObject();
+            failRet.put("launched", false);
+            failRet.put("installed", false);
+            failRet.put("reason", "Could not launch " + (appName.isEmpty() ? "app" : appName) + ": " + e.getMessage());
+            call.resolve(failRet);
         }
     }
 
@@ -1181,13 +1253,19 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         known.put("youtube", new String[]{"com.google.android.youtube"});
         known.put("yt", new String[]{"com.google.android.youtube"});
         known.put("whatsapp", new String[]{"com.whatsapp", "com.whatsapp.w4b"});
+        known.put("wa", new String[]{"com.whatsapp", "com.whatsapp.w4b"});
         known.put("whatsapp business", new String[]{"com.whatsapp.w4b", "com.whatsapp"});
         known.put("messenger", new String[]{"com.facebook.orca", "com.facebook.mlite"});
+        known.put("fb messenger", new String[]{"com.facebook.orca", "com.facebook.mlite"});
         known.put("messenger lite", new String[]{"com.facebook.mlite", "com.facebook.orca"});
         known.put("chrome", new String[]{"com.android.chrome"});
         known.put("browser", new String[]{"com.android.chrome"});
-        known.put("instagram", new String[]{"com.instagram.android"});
-        known.put("telegram", new String[]{"org.telegram.messenger"});
+        known.put("instagram", new String[]{"com.instagram.android", "com.instagram.lite"});
+        known.put("insta", new String[]{"com.instagram.android", "com.instagram.lite"});
+        known.put("ig", new String[]{"com.instagram.android", "com.instagram.lite"});
+        known.put("instagram lite", new String[]{"com.instagram.lite", "com.instagram.android"});
+        known.put("telegram", new String[]{"org.telegram.messenger", "org.telegram.plus"});
+        known.put("tg", new String[]{"org.telegram.messenger", "org.telegram.plus"});
         known.put("snapchat", new String[]{"com.snapchat.android"});
         known.put("twitter", new String[]{"com.twitter.android"});
         known.put("discord", new String[]{"com.discord"});
@@ -1887,8 +1965,120 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         }
     }
 
+    /**
+     * Requests Android's official MediaProjection screen capture permission and starts ZuzuScreenShareService.
+     */
+    @PluginMethod
+    public void startScreenShare(PluginCall call) {
+        if (ZuzuScreenShareService.isSharingActive) {
+            JSObject ret = new JSObject();
+            ret.put("active", true);
+            ret.put("granted", true);
+            ret.put("width", ZuzuScreenShareService.getCaptureWidth());
+            ret.put("height", ZuzuScreenShareService.getCaptureHeight());
+            ret.put("frameBase64", ZuzuScreenShareService.getLatestFrameBase64());
+            call.resolve(ret);
+            return;
+        }
+
+        Activity activity = getActivity();
+        if (activity == null || activity.isFinishing()) {
+            call.reject("Android Activity unavailable to request screen sharing.", "UNAVAILABLE");
+            return;
+        }
+
+        MediaProjectionManager projectionManager =
+                (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (projectionManager == null) {
+            call.reject("Screen capture service (MediaProjection) is not supported on this device.", "UNSUPPORTED");
+            return;
+        }
+
+        try {
+            Intent captureIntent = projectionManager.createScreenCaptureIntent();
+            pendingScreenShareCall = call;
+            startActivityForResult(call, captureIntent, "handleScreenShareResult");
+        } catch (Exception e) {
+            pendingScreenShareCall = null;
+            call.reject("Could not launch screen share permission dialog: " + e.getMessage(), "SCREEN_SHARE_ERROR");
+        }
+    }
+
+    @ActivityCallback
+    private void handleScreenShareResult(PluginCall call, ActivityResult result) {
+        PluginCall targetCall = call != null ? call : pendingScreenShareCall;
+        pendingScreenShareCall = null;
+        if (targetCall == null) return;
+
+        if (result == null || result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            JSObject ret = new JSObject();
+            ret.put("active", false);
+            ret.put("granted", false);
+            ret.put("reason", "Screen share permission was cancelled.");
+            targetCall.resolve(ret);
+            return;
+        }
+
+        try {
+            Intent serviceIntent = new Intent(getContext(), ZuzuScreenShareService.class);
+            serviceIntent.setAction(ZuzuScreenShareService.ACTION_START);
+            serviceIntent.putExtra("resultCode", result.getResultCode());
+            serviceIntent.putExtra("resultData", result.getData());
+            ContextCompat.startForegroundService(getContext(), serviceIntent);
+
+            mainHandler.postDelayed(() -> {
+                JSObject ret = new JSObject();
+                ret.put("active", ZuzuScreenShareService.isSharingActive);
+                ret.put("granted", true);
+                ret.put("width", ZuzuScreenShareService.getCaptureWidth());
+                ret.put("height", ZuzuScreenShareService.getCaptureHeight());
+                ret.put("frameBase64", ZuzuScreenShareService.getLatestFrameBase64());
+                targetCall.resolve(ret);
+            }, 300);
+        } catch (Exception e) {
+            targetCall.reject("Failed to start Screen Share service: " + e.getMessage(), "SCREEN_SHARE_START_ERROR");
+        }
+    }
+
+    @PluginMethod
+    public void stopScreenShare(PluginCall call) {
+        ZuzuScreenShareService.stopFromPlugin(getContext());
+        notifyScreenShareState(false, "stopped_from_app");
+        JSObject ret = new JSObject();
+        ret.put("active", false);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getScreenShareStatus(PluginCall call) {
+        String frame = ZuzuScreenShareService.getLatestFrameBase64();
+        JSObject ret = new JSObject();
+        ret.put("active", ZuzuScreenShareService.isSharingActive);
+        ret.put("width", ZuzuScreenShareService.getCaptureWidth());
+        ret.put("height", ZuzuScreenShareService.getCaptureHeight());
+        ret.put("hasFrame", frame != null && !frame.isEmpty());
+        ret.put("timestampMs", ZuzuScreenShareService.getLatestFrameTimestampMs());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void captureScreenShareFrame(PluginCall call) {
+        String frame = ZuzuScreenShareService.getLatestFrameBase64();
+        JSObject ret = new JSObject();
+        ret.put("active", ZuzuScreenShareService.isSharingActive);
+        ret.put("frameBase64", frame != null ? frame : "");
+        ret.put("width", ZuzuScreenShareService.getCaptureWidth());
+        ret.put("height", ZuzuScreenShareService.getCaptureHeight());
+        ret.put("timestampMs", ZuzuScreenShareService.getLatestFrameTimestampMs());
+        call.resolve(ret);
+    }
+
     @Override
     protected void handleOnDestroy() {
+        if (activePluginInstance == this) {
+            activePluginInstance = null;
+        }
+        pendingScreenShareCall = null;
         stopNativeAudioCaptureThreadInternal();
         mainHandler.post(() -> {
             clearPendingTts();

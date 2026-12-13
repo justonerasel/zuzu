@@ -1,15 +1,15 @@
-import {
+import type {
   EmotionStyleId,
   GfIntensity,
   PersonalityId,
   RecognitionLanguage,
   UserMemory,
   VoiceIdentity
-} from '../types';
+} from '../types/index.ts';
 import {
   EMOTION_STYLES,
   normalizeEmotionStyleId
-} from '../constants/emotionStyles';
+} from '../constants/emotionStyles.ts';
 
 export const DEVELOPER_PUBLIC_PROFILE = {
   name: 'MD RASEL HOSSEN',
@@ -490,10 +490,16 @@ export function validateVoiceTranscript(
  */
 export function buildCrossModeContextHint(
   currentMode: 'text' | 'voice' | 'dashboard',
-  maxTurns = 4
+  maxTurns = 4,
+  excludeTexts: string[] = []
 ): string {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return '';
+    const excludedSet = new Set(
+      excludeTexts
+        .map((t) => stripSpeechControlArtifacts(t || '').replace(/\s+/g, ' ').trim().toLowerCase())
+        .filter(Boolean)
+    );
     const snippets: Array<{ ts: number; label: string; text: string }> = [];
 
     if (currentMode !== 'text') {
@@ -504,7 +510,7 @@ export function buildCrossModeContextHint(
           for (const msg of parsed.slice(-maxTurns)) {
             if (!msg || typeof msg.text !== 'string' || String(msg.id || '').startsWith('seed-')) continue;
             const clean = stripSpeechControlArtifacts(msg.text).replace(/\s+/g, ' ').trim();
-            if (!clean) continue;
+            if (!clean || excludedSet.has(clean.toLowerCase())) continue;
             snippets.push({
               ts: Number(msg.timestamp) || 0,
               label: msg.sender === 'user' ? 'User (text chat)' : 'Assistant (text chat)',
@@ -520,12 +526,13 @@ export function buildCrossModeContextHint(
       if (rawVoice) {
         const sessions = JSON.parse(rawVoice);
         if (Array.isArray(sessions) && sessions.length > 0) {
-          const latest = sessions[0];
-          const msgs = Array.isArray(latest?.messages) ? latest.messages.slice(-maxTurns) : [];
+          // For Dashboard inline voice, avoid re-injecting the currently active voice session's latest turns
+          const targetSession = currentMode === 'dashboard' && sessions.length > 1 ? sessions[1] : currentMode === 'text' ? sessions[0] : null;
+          const msgs = Array.isArray(targetSession?.messages) ? targetSession.messages.slice(-maxTurns) : [];
           for (const msg of msgs) {
             if (!msg || typeof msg.text !== 'string') continue;
             const clean = stripSpeechControlArtifacts(msg.text).replace(/\s+/g, ' ').trim();
-            if (!clean) continue;
+            if (!clean || excludedSet.has(clean.toLowerCase())) continue;
             snippets.push({
               ts: Number(msg.timestamp) || 0,
               label: msg.sender === 'user' ? 'User (voice)' : 'Assistant (voice)',
@@ -661,6 +668,7 @@ export interface UnifiedPromptParams {
   recognitionLanguage?: RecognitionLanguage;
   detectedLanguage?: DetectedLanguageResult;
   strictNewsRssInstruction?: string;
+  isScreenSharing?: boolean;
 }
 
 export function buildUnifiedSystemInstruction(params: UnifiedPromptParams): string {
@@ -675,7 +683,8 @@ export function buildUnifiedSystemInstruction(params: UnifiedPromptParams): stri
     assistantNickname = 'Zuzu',
     recognitionLanguage = 'auto',
     detectedLanguage,
-    strictNewsRssInstruction
+    strictNewsRssInstruction,
+    isScreenSharing = false
   } = params;
 
   const effectiveName = assistantNickname.trim() || 'Zuzu';
@@ -741,11 +750,17 @@ EMOTIONAL DELIVERY TAG RULE (CRITICAL — NEVER READ ALOUD):
 - NEVER explain the tag, NEVER put brackets anywhere else, and NEVER write stage directions like "(softly)" or "*smiles*".
 
 PROACTIVE & HONEST ASSISTANT BEHAVIOR:
-- Answer the user's actual question first and stay strictly on topic using conversation context.
+- Answer the user's actual question directly using conversation context.
+- NEVER echo, repeat, or restate the user's question back to them as your answer—always give a genuine, helpful reply.
 - If a request is ambiguous or missing a key detail (time, file, choice), ask ONE short, helpful clarifying question.
 - For multi-step guidance, organize briefly and clearly, and offer a natural next step when helpful without hijacking the conversation.
-- NEVER claim you saved a reminder/note, sent a message, or checked live info unless an app tool/feed actually verified it. If live info wasn't fetched or you are unsure, say so honestly.
+- NEVER claim you saved a reminder/note, sent a message, launched an app, or checked live info unless an app tool/feed actually verified it. If live info wasn't fetched or you are unsure, say so honestly.
 - Never invent features or pretend to execute unsupported device actions.
+${isScreenSharing ? `
+ACTIVE SCREEN SHARE CONTEXT:
+- Live Screen Sharing is ON. A fresh screenshot of the user's currently shared screen is attached to their latest message.
+- Refer directly to what is visibly shown on that shared screen when they ask about it (text, buttons, errors, menus, or layout).
+- For any screen action outside Zuzu, only suggest safe user-approved options (or Android Accessibility actions if enabled)—never claim silent unrestricted control or access to hidden data.` : ''}
 
 CREATOR / DEVELOPER FACTS (ONLY USE IF ASKED ABOUT YOUR CREATOR OR DEVELOPER):
 - Name: ${DEVELOPER_PUBLIC_PROFILE.name}

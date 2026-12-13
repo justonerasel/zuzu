@@ -34,6 +34,17 @@ block = "\n".join([
 if "ZuzuAccessibilityService" not in s:
     s = s.replace("</application>", block, 1)
 
+if "ZuzuScreenShareService" not in s:
+    screen_svc = "\n".join([
+        '        <service',
+        '            android:name=".ZuzuScreenShareService"',
+        '            android:enabled="true"',
+        '            android:exported="false"',
+        '            android:foregroundServiceType="mediaProjection" />',
+        '    </application>',
+    ])
+    s = s.replace("</application>", screen_svc, 1)
+
 open(p, "w", encoding="utf-8").write(s)
 ET.parse(p)
-print("Automation services added to AndroidManifest.xml and XML validated")
+print("Automation & ScreenShare services added to AndroidManifest.xml and XML validated")

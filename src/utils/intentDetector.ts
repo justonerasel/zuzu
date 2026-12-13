@@ -646,23 +646,37 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
   // =========================================================================
   // 1. Open App / Device Settings Intent (supports Facebook, YouTube & any installed app)
   // =========================================================================
-  const enOpenMatch = text.match(/^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+app)?[.!?]*$/i);
+  const cleanedOpenText = text
+    .replace(/^(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|please\s+|just\s+|kindly\s+)+/i, '')
+    .trim();
+  const enOpenMatch = cleanedOpenText.match(
+    /^(?:open|launch|start)\s+(?:up\s+)?(?:the\s+|my\s+)?(.+?)(?:\s+app)?(?:\s+(?:for\s+me|on\s+my\s+phone|right\s+now|now|please))?[.!?]*$/i
+  );
   const bnOpenMatch = isBengali
-    ? text.match(/^(?:দয়া করে\s+|একটু\s+|প্লিজ\s+)?(.+?)\s*(?:অ্যাপ(?:টি|টা)?\s*)?(?:ওপেন\s*করো|ওপেন|চালু\s*করো|খোলো|খুলো)[.!?।]*$/i)
+    ? text.match(
+        /^(?:দয়া করে\s+|একটু\s+|প্লিজ\s+|আমার\s+|ফোনের\s+)*(.+?)\s*(?:অ্যাপ(?:টি|টা)?\s*)?(?:ওপেন\s*করো|ওপেন\s*কর|ওপেন|চালু\s*করো|চালু\s*কর|খোলো|খুলো|খুলুন|খুলে\s*দাও)[.!?।]*$/i
+      )
     : null;
 
-  const openCandidate = (enOpenMatch?.[1] || bnOpenMatch?.[1] || '').trim();
+  const openCandidate = (enOpenMatch?.[1] || bnOpenMatch?.[1] || '')
+    .replace(/^(?:my|the)\s+/i, '')
+    .replace(/\s+(?:app|অ্যাপ(?:টি|টা)?)$/i, '')
+    .trim();
   const nonAppTargets =
-    /^(?:a\s+chat|new\s+chat|chat|conversation|voice\s+mode|a\s+link|this|that|it|the\s+door|the\s+window|my\s+eyes|your\s+eyes|google\s+(?:and|to)\s+search|browser\s+(?:and|to)\s+search|notes?|reminders?|history)$/i;
+    /^(?:a\s+chat|new\s+chat|chat|conversation|voice\s+mode|screen\s+share|a\s+link|this|that|it|the\s+door|the\s+window|my\s+eyes|your\s+eyes|google\s+(?:and|to)\s+search|browser\s+(?:and|to)\s+search|notes?|reminders?|history)$/i;
 
-  if (openCandidate && openCandidate.length <= 40 && !nonAppTargets.test(openCandidate)) {
+  if (openCandidate && openCandidate.length <= 45 && !nonAppTargets.test(openCandidate)) {
     const rawApp = openCandidate.toLowerCase();
     let appName = openCandidate;
     let packageName = '';
     let url = '';
     let special: string | undefined;
 
-    if (/\b(?:facebook|fb)\b|ফেসবুক/i.test(rawApp)) {
+    if (/\bmessenger\b|fb\s+messenger|মেসেঞ্জার/i.test(rawApp)) {
+      appName = 'Messenger';
+      packageName = 'com.facebook.orca';
+      url = 'https://www.messenger.com';
+    } else if (/\b(?:facebook|fb)\b|ফেসবুক/i.test(rawApp)) {
       appName = 'Facebook';
       packageName = 'com.facebook.katana';
       url = 'https://www.facebook.com';
@@ -670,19 +684,15 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
       appName = 'YouTube';
       packageName = 'com.google.android.youtube';
       url = 'https://www.youtube.com';
-    } else if (rawApp.includes('whatsapp') || /হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ/.test(rawApp)) {
+    } else if (/\b(?:whatsapp|wa)\b|হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ/i.test(rawApp)) {
       appName = 'WhatsApp';
       packageName = 'com.whatsapp';
       url = 'https://wa.me';
-    } else if (rawApp.includes('messenger') || rawApp.includes('মেসেঞ্জার')) {
-      appName = 'Messenger';
-      packageName = 'com.facebook.orca';
-      url = 'https://www.messenger.com';
-    } else if (rawApp.includes('instagram') || rawApp.includes('ইনস্টাগ্রাম')) {
+    } else if (/\b(?:instagram|insta|ig)\b|ইনস্টাগ্রাম|ইন্সটাগ্রাম/i.test(rawApp)) {
       appName = 'Instagram';
       packageName = 'com.instagram.android';
       url = 'https://www.instagram.com';
-    } else if (rawApp.includes('telegram') || rawApp.includes('টেলিগ্রাম')) {
+    } else if (/\b(?:telegram|tg)\b|টেলিগ্রাম/i.test(rawApp)) {
       appName = 'Telegram';
       packageName = 'org.telegram.messenger';
       url = 'https://t.me';

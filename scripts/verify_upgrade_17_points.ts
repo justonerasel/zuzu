@@ -347,6 +347,45 @@ async function run() {
     assert.doesNotMatch(settingsSrc, /GF Mode Intensity Level/);
   });
 
+  await check('Zero robotic TTS fallback in audio pipeline and Messenger/Instagram launch intents work', () => {
+    const audioSrc = fs.readFileSync(path.resolve('src/utils/audio.ts'), 'utf8');
+    assert.match(audioSrc, /speakWithGeminiVoice/);
+    assert.doesNotMatch(audioSrc, /speakWithDeviceFallback/);
+    assert.doesNotMatch(audioSrc, /speakWithBrowserSpeech/);
+    assert.doesNotMatch(audioSrc, /speechSynthesis\.speak/);
+
+    const msg = detectVoiceActionIntent('Can you open Facebook Messenger for me?');
+    assert.equal(msg.intentType, 'open_app');
+    assert.equal(msg.appTarget, 'Messenger');
+    assert.equal(msg.appLaunchPayload?.packageName, 'com.facebook.orca');
+
+    const ig = detectVoiceActionIntent('Please open Instagram');
+    assert.equal(ig.intentType, 'open_app');
+    assert.equal(ig.appTarget, 'Instagram');
+    assert.equal(ig.appLaunchPayload?.packageName, 'com.instagram.android');
+
+    const igBn = detectVoiceActionIntent('ইন্সটাগ্রাম খোলো');
+    assert.equal(igBn.intentType, 'open_app');
+    assert.equal(igBn.appTarget, 'Instagram');
+  });
+
+  await check('Screen Share replaces Screen Assistant with compliant Android MediaProjection manifest', () => {
+    assert.equal(fs.existsSync(path.resolve('src/components/ScreenAssistantModal.tsx')), false);
+    assert.equal(fs.existsSync(path.resolve('src/components/ScreenShareModal.tsx')), true);
+    assert.equal(fs.existsSync(path.resolve('src/utils/screenShare.ts')), true);
+
+    const dashSrc = fs.readFileSync(path.resolve('src/components/DashboardView.tsx'), 'utf8');
+    assert.match(dashSrc, /ScreenShareModal/);
+    assert.match(dashSrc, /Screen Share/);
+    assert.doesNotMatch(dashSrc, /ScreenAssistantModal/);
+
+    const manifestSrc = fs.readFileSync(path.resolve('android/app/src/main/AndroidManifest.xml'), 'utf8');
+    assert.match(manifestSrc, /FOREGROUND_SERVICE_MEDIA_PROJECTION/);
+    assert.match(manifestSrc, /ZuzuScreenShareService/);
+    assert.match(manifestSrc, /com\.facebook\.orca/);
+    assert.match(manifestSrc, /com\.instagram\.android/);
+  });
+
   console.log(`\nALL ${passed} UPGRADE VERIFICATION TESTS PASSED.`);
 }
 

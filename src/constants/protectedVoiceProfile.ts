@@ -1,13 +1,13 @@
-import { EmotionStyleId, GfIntensity, PersonalityId } from '../types';
+import type { EmotionStyleId, GfIntensity, PersonalityId } from '../types/index.ts';
 import {
   EMOTION_STYLE_LIST,
   VALID_EMOTION_IDS
-} from './emotionStyles';
+} from './emotionStyles.ts';
 import {
   GEMINI_VOICE_OPTIONS,
   PERSONALITIES,
   VOICE_IDENTITIES
-} from './personalities';
+} from './personalities.ts';
 
 /**
  * STRICT VOICE PERSONALITY PRESERVATION GUARD

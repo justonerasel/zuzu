@@ -58,8 +58,8 @@ const MIN_SUPPORTED_VERSION = process.env.ZUZU_MIN_SUPPORTED_VERSION || '3.7.0';
 
 // Centralized free Gemini model configuration (never exposed to users; zero paid or deprecated models)
 const GEMINI_MODELS = {
-  chatPrimary: 'gemini-3.8-flash',
-  chatFallbacks: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+  chatPrimary: 'gemini-3.5-flash-lite',
+  chatFallbacks: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
   textPrimary: 'gemini-3.5-flash-lite',
   textFallbacks: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
   ttsPrimary: 'gemini-3.8-flash-tts',
@@ -69,7 +69,7 @@ const GEMINI_MODELS = {
   imagePrimary: 'gemini-3.1-flash-lite-image',
 } as const;
 
-const HIGH_DEMAND_RETRY_DELAYS_MS = [2000, 4000] as const;
+const HIGH_DEMAND_RETRY_DELAYS_MS = [700, 1400] as const;
 
 function isTransientHighDemandError(rawMessage: string, status?: number): boolean {
   if (status === 503 || status === 429) return true;
@@ -211,20 +211,23 @@ function buildConfigForModel(
   return cfg;
 }
 
+type ServerGeminiPart = { text?: string; inlineData?: { mimeType: string; data: string } };
+
 function formatGeminiHistory(
   messages: any[],
-  fallbackPrompt = 'Hello'
-): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  fallbackPrompt = 'Hello',
+  screenFrameBase64?: string
+): Array<{ role: 'user' | 'model'; parts: ServerGeminiPart[] }> {
   // Cap conversation context sent to Gemini at the last 10 messages for speed & token efficiency
   const validMessages = messages
     .filter((m: any) => m && typeof m.text === 'string' && m.text.trim().length > 0)
     .slice(-10);
-  const formatted: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  const formatted: Array<{ role: 'user' | 'model'; parts: ServerGeminiPart[] }> = [];
 
   for (const msg of validMessages) {
     const role: 'user' | 'model' = msg.sender === 'assistant' || msg.sender === 'model' ? 'model' : 'user';
     if (formatted.length > 0 && formatted[formatted.length - 1].role === role) {
-      formatted[formatted.length - 1].parts[0].text += `\n${msg.text.trim()}`;
+      formatted[formatted.length - 1].parts[0].text = `${formatted[formatted.length - 1].parts[0].text || ''}\n${msg.text.trim()}`;
     } else {
       formatted.push({ role, parts: [{ text: msg.text.trim() }] });
     }
@@ -237,7 +240,23 @@ function formatGeminiHistory(
     formatted.unshift({ role: 'user', parts: [{ text: fallbackPrompt || 'Hello' }] });
   }
 
-  return formatted.length > 0 ? formatted : [{ role: 'user', parts: [{ text: fallbackPrompt }] }];
+  const finalFormatted = formatted.length > 0 ? formatted : [{ role: 'user' as const, parts: [{ text: fallbackPrompt }] }];
+  const cleanFrame = typeof screenFrameBase64 === 'string'
+    ? screenFrameBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim()
+    : '';
+  if (cleanFrame.length > 100) {
+    for (let i = finalFormatted.length - 1; i >= 0; i--) {
+      if (finalFormatted[i].role === 'user') {
+        finalFormatted[i].parts = [
+          { inlineData: { mimeType: 'image/jpeg', data: cleanFrame } },
+          ...finalFormatted[i].parts
+        ];
+        break;
+      }
+    }
+  }
+
+  return finalFormatted;
 }
 
 function buildZuzuSystemInstruction(params: {
@@ -252,6 +271,7 @@ function buildZuzuSystemInstruction(params: {
   gfIntensity?: string;
   recognitionLanguage?: RecognitionLanguage;
   latestUserMsg?: string;
+  isScreenSharing?: boolean;
 }): string {
   const {
     personality = 'Normal',
@@ -264,7 +284,8 @@ function buildZuzuSystemInstruction(params: {
     userNickname = 'Rasel',
     gfIntensity = 'sweet',
     recognitionLanguage = 'auto',
-    latestUserMsg = ''
+    latestUserMsg = '',
+    isScreenSharing = false
   } = params;
 
   const detectedLang = detectMessageLanguage(latestUserMsg, recognitionLanguage);
@@ -278,7 +299,8 @@ function buildZuzuSystemInstruction(params: {
     userNickname,
     assistantNickname,
     recognitionLanguage,
-    detectedLanguage: detectedLang
+    detectedLanguage: detectedLang,
+    isScreenSharing
   });
 }
 
@@ -570,6 +592,7 @@ app.post('/api/chat/stream', async (req, res) => {
       userNickname = 'Rasel',
       gfIntensity = 'sweet',
       recognitionLanguage = 'auto',
+      screenFrameBase64 = '',
       prefetchedRssItems,
       prefetchedRssError
     } = req.body;
@@ -580,6 +603,7 @@ app.post('/api/chat/stream', async (req, res) => {
     }
 
     const latestUserMsg = [...messages].reverse().find((m: any) => m.sender === 'user')?.text || '';
+    const hasScreenFrame = typeof screenFrameBase64 === 'string' && screenFrameBase64.trim().length > 100;
     const explicitLangSwitch = detectExplicitLanguageSwitch(latestUserMsg);
     if (explicitLangSwitch) {
       setSessionLanguageOverride(explicitLangSwitch.languageCode === 'auto' ? null : explicitLangSwitch.languageCode);
@@ -630,7 +654,8 @@ app.post('/api/chat/stream', async (req, res) => {
       userNickname,
       gfIntensity,
       recognitionLanguage,
-      latestUserMsg
+      latestUserMsg,
+      isScreenSharing: hasScreenFrame
     });
 
     let feedSources: SearchSourceItem[] = [];
@@ -668,7 +693,7 @@ app.post('/api/chat/stream', async (req, res) => {
     }
 
     const clientAi = createGeminiClient(effectiveGeminiKey);
-    const contents = formatGeminiHistory(messages, latestUserMsg || 'Hello');
+    const contents = formatGeminiHistory(messages, latestUserMsg || 'Hello', hasScreenFrame ? screenFrameBase64 : undefined);
     const modelCandidates = isVoiceMode ? GEMINI_MODELS.textFallbacks : GEMINI_MODELS.chatFallbacks;
 
     let lastErr: any = null;
@@ -823,7 +848,8 @@ app.post('/api/chat', async (req, res) => {
       assistantNickname = 'Zuzu',
       userNickname = 'Rasel',
       gfIntensity = 'sweet',
-      recognitionLanguage = 'auto'
+      recognitionLanguage = 'auto',
+      screenFrameBase64 = ''
     } = req.body;
 
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -831,6 +857,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     const latestUserMsg = [...messages].reverse().find((m: any) => m.sender === 'user')?.text || '';
+    const hasScreenFrame = typeof screenFrameBase64 === 'string' && screenFrameBase64.trim().length > 100;
     const explicitLangSwitch = detectExplicitLanguageSwitch(latestUserMsg);
     if (explicitLangSwitch) {
       setSessionLanguageOverride(explicitLangSwitch.languageCode === 'auto' ? null : explicitLangSwitch.languageCode);
@@ -883,7 +910,8 @@ app.post('/api/chat', async (req, res) => {
       userNickname,
       gfIntensity,
       recognitionLanguage,
-      latestUserMsg
+      latestUserMsg,
+      isScreenSharing: hasScreenFrame
     });
 
     let feedSources: SearchSourceItem[] = [];
@@ -915,7 +943,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     const clientAi = createGeminiClient(effectiveGeminiKey);
-    const contents = formatGeminiHistory(messages, latestUserMsg || 'Hello');
+    const contents = formatGeminiHistory(messages, latestUserMsg || 'Hello', hasScreenFrame ? screenFrameBase64 : undefined);
     const modelCandidates = isVoiceMode ? GEMINI_MODELS.textFallbacks : GEMINI_MODELS.chatFallbacks;
 
     try {

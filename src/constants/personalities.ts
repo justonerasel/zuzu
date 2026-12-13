@@ -1,4 +1,4 @@
-import { Personality, PersonalityId, VoiceIdentity } from '../types';
+import type { Personality, PersonalityId, VoiceIdentity } from '../types/index.ts';
 
 export const PERSONALITIES: Record<PersonalityId, Personality> = {
   Normal: {

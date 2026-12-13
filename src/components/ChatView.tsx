@@ -12,13 +12,15 @@ import {
   AlertCircle,
   Square,
   Newspaper,
-  ListChecks
+  ListChecks,
+  Monitor
 } from 'lucide-react';
 import { AppSettings, ChatMessage } from '../types';
 import { PERSONALITIES, VOICE_IDENTITIES } from '../constants/personalities';
 import { getChatMessages, saveChatMessage, clearChatHistory, getMemories, saveMemory } from '../utils/storage';
 import { playHapticSound } from '../utils/audio';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
+import { captureFreshScreenFrame, stopScreenShare, subscribeScreenShare } from '../utils/screenShare';
 import {
   detectVoiceActionIntent,
   executeAppLaunchIntent,
@@ -88,6 +90,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [apiErrorBanner, setApiErrorBanner] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingPhoneAction | null>(null);
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -99,6 +102,11 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
+
+  useEffect(() => {
+    const unsub = subscribeScreenShare((snap) => setIsScreenSharing(snap.isSharing));
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     scrollToBottom();
@@ -278,12 +286,16 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         usedRealtimeSearch: m.usedRealtimeSearch
       }));
 
+      const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
+      if (controller.signal.aborted) return;
+
       const aiResult = await streamUnifiedAiChat({
         messages: conversationContext,
         settings,
         memories: activeMemories,
         isVoiceMode: false,
         contextMode: 'text',
+        screenFrameBase64,
         signal: controller.signal,
         onDelta: (accumulated) => {
           if (!controller.signal.aborted) {
@@ -379,6 +391,23 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         </span>
         <span className="text-slate-400 font-mono">{messages.length} msgs</span>
       </div>
+
+      {isScreenSharing && (
+        <div className="bg-purple-950/50 px-4 py-1.5 border-b border-purple-500/30 flex items-center justify-between text-[11px] text-purple-200">
+          <span className="flex items-center gap-1.5 font-semibold">
+            <Monitor className="w-3.5 h-3.5 text-purple-400" />
+            Screen Share active — Zuzu can see your screen
+          </span>
+          <button
+            type="button"
+            onClick={() => void stopScreenShare()}
+            className="px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[10px] font-bold flex items-center gap-1"
+          >
+            <Square className="w-2.5 h-2.5 fill-current" />
+            Stop
+          </button>
+        </div>
+      )}
 
       {/* Messages Scroll Area */}
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3.5">

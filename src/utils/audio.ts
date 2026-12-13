@@ -1,7 +1,6 @@
 import { EmotionStyleId, GfIntensity, PersonalityId, VoiceIdentity } from '../types';
 import { getNativeZuzuPlugin } from './permission';
-import { directGeminiSpeechGenerate } from './apiConfig';
-import { EMOTION_STYLES } from '../constants/emotionStyles';
+import { synthesizeGeminiSpeechClip } from './apiConfig';
 import {
   detectMessageLanguage,
   inferEmotionFromContext,
@@ -10,20 +9,17 @@ import {
   stripSpeechControlArtifacts
 } from './conversationEngine';
 
-let nativeTtsHandles: Array<{ remove: () => Promise<void> | void }> = [];
-let browserSpeechFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-let nativeTtsWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
-let mutedSilentTimer: ReturnType<typeof setTimeout> | null = null;
 let speechGenerationSeq = 0;
 let currentGeminiAudio: HTMLAudioElement | null = null;
 let currentGeminiAudioUrl: string | null = null;
+let currentAudioSource: AudioBufferSourceNode | null = null;
+let currentAudioGain: GainNode | null = null;
 let currentGeminiVolume = 1.0;
 let ttsAbortController: AbortController | null = null;
-let activeFallbackMuteHandler: (() => void) | null = null;
 let speakingMuted = false;
 let activeStreamTtsAbort: AbortController | null = null;
 
-// Audio context for subtle UI sound effects
+// Audio context for subtle UI sound effects & reliable WebView Gemini audio playback
 let audioCtx: AudioContext | null = null;
 function getAudioContext(): AudioContext {
   if (!audioCtx) {
@@ -97,11 +93,9 @@ export function setSpeakingMuted(muted: boolean): void {
       currentGeminiAudio.volume = speakingMuted ? 0 : currentGeminiVolume;
     } catch {}
   }
-  if (speakingMuted && activeFallbackMuteHandler) {
-    const handler = activeFallbackMuteHandler;
-    activeFallbackMuteHandler = null;
+  if (currentAudioGain) {
     try {
-      handler();
+      currentAudioGain.gain.value = speakingMuted ? 0 : currentGeminiVolume;
     } catch {}
   }
 }
@@ -189,19 +183,15 @@ export interface SpeakOptions {
   onError?: (error: any) => void;
 }
 
-function clearNativeTtsListeners(): void {
-  nativeTtsHandles.forEach((h) => {
-    try {
-      h?.remove?.();
-    } catch {}
-  });
-  nativeTtsHandles = [];
-}
-
 export function stopSpeaking(): void {
   speechGenerationSeq += 1;
-  activeFallbackMuteHandler = null;
-  if (voiceQuietSources.size > 0 || currentGeminiAudio || ttsAbortController || activeStreamTtsAbort) {
+  if (
+    voiceQuietSources.size > 0 ||
+    currentGeminiAudio ||
+    currentAudioSource ||
+    ttsAbortController ||
+    activeStreamTtsAbort
+  ) {
     postVoiceHapticCooldownUntil = Date.now() + 900;
   }
 
@@ -219,9 +209,19 @@ export function stopSpeaking(): void {
     activeStreamTtsAbort = null;
   }
 
-  if (mutedSilentTimer) {
-    clearTimeout(mutedSilentTimer);
-    mutedSilentTimer = null;
+  if (currentAudioSource) {
+    try {
+      currentAudioSource.onended = null;
+      currentAudioSource.stop();
+      currentAudioSource.disconnect();
+    } catch {}
+    currentAudioSource = null;
+  }
+  if (currentAudioGain) {
+    try {
+      currentAudioGain.disconnect();
+    } catch {}
+    currentAudioGain = null;
   }
 
   if (currentGeminiAudio) {
@@ -239,17 +239,6 @@ export function stopSpeaking(): void {
     currentGeminiAudioUrl = null;
   }
 
-  if (browserSpeechFallbackTimer) {
-    clearTimeout(browserSpeechFallbackTimer);
-    browserSpeechFallbackTimer = null;
-  }
-
-  if (nativeTtsWatchdogTimer) {
-    clearTimeout(nativeTtsWatchdogTimer);
-    nativeTtsWatchdogTimer = null;
-  }
-
-  clearNativeTtsListeners();
   const nativePlugin = getNativeZuzuPlugin();
   if (nativePlugin?.stopNativeSpeak) {
     try {
@@ -285,137 +274,13 @@ function detectSpeechLocale(text: string, hint?: string): string {
   return 'en-US';
 }
 
-async function speakWithDeviceFallback(params: {
-  text: string;
-  voiceIdentity: VoiceIdentity;
-  emotionStyle?: EmotionStyleId;
-  languageHint?: string;
-  speechRate: number;
-  volume: number;
-  seq: number;
-  onStart?: () => void;
-  onEnd?: () => void;
-  onError?: (err: any) => void;
-}): Promise<void> {
-  if (params.seq !== speechGenerationSeq) return;
-
-  const cleanText = cleanTextForSpeech(params.text);
-  if (!cleanText) {
-    params.onEnd?.();
-    return;
-  }
-
-  if (speakingMuted) {
-    params.onStart?.();
-    mutedSilentTimer = setTimeout(() => {
-      mutedSilentTimer = null;
-      if (params.seq === speechGenerationSeq) {
-        params.onEnd?.();
-      }
-    }, 350);
-    return;
-  }
-
-  const locale = detectSpeechLocale(cleanText, params.languageHint);
-  const styleDef = EMOTION_STYLES[params.emotionStyle || 'neutral'] || EMOTION_STYLES.neutral;
-  const safeRate = Math.max(0.75, Math.min(1.45, params.speechRate * styleDef.fallbackRateMultiplier));
-  const basePitch = params.voiceIdentity === 'male' ? 0.93 : 1.09;
-  const pitch = Math.max(0.8, Math.min(1.25, basePitch * styleDef.fallbackPitch));
-
-  const nativePlugin = getNativeZuzuPlugin();
-  if (nativePlugin?.speakNative) {
-    try {
-      clearNativeTtsListeners();
-      let doneCalled = false;
-      const done = () => {
-        if (doneCalled) return;
-        doneCalled = true;
-        activeFallbackMuteHandler = null;
-        if (nativeTtsWatchdogTimer) {
-          clearTimeout(nativeTtsWatchdogTimer);
-          nativeTtsWatchdogTimer = null;
-        }
-        clearNativeTtsListeners();
-        if (params.seq === speechGenerationSeq) {
-          params.onEnd?.();
-        }
-      };
-
-      activeFallbackMuteHandler = () => {
-        try {
-          nativePlugin.stopNativeSpeak?.().catch(() => {});
-        } catch {}
-        done();
-      };
-
-      if (nativePlugin.addListener) {
-        nativeTtsHandles.push(
-          await nativePlugin.addListener('nativeTtsStart', () => {
-            if (params.seq === speechGenerationSeq) params.onStart?.();
-          })
-        );
-        nativeTtsHandles.push(
-          await nativePlugin.addListener('nativeTtsEnd', () => done())
-        );
-        nativeTtsHandles.push(
-          await nativePlugin.addListener('nativeTtsError', () => done())
-        );
-      }
-
-      if (params.seq !== speechGenerationSeq) {
-        activeFallbackMuteHandler = null;
-        clearNativeTtsListeners();
-        return;
-      }
-      if (speakingMuted) {
-        activeFallbackMuteHandler = null;
-        clearNativeTtsListeners();
-        done();
-        return;
-      }
-      params.onStart?.();
-      const watchdogMs = Math.max(5000, Math.min(35000, cleanText.length * 140));
-      nativeTtsWatchdogTimer = setTimeout(() => done(), watchdogMs);
-
-      await nativePlugin.speakNative({
-        text: cleanText,
-        language: locale,
-        rate: safeRate,
-        pitch
-      });
-      return;
-    } catch (nativeErr) {
-      activeFallbackMuteHandler = null;
-      if (nativeTtsWatchdogTimer) {
-        clearTimeout(nativeTtsWatchdogTimer);
-        nativeTtsWatchdogTimer = null;
-      }
-      clearNativeTtsListeners();
-      console.warn('[Zuzu Audio] Native Android TTS unavailable, using browser speech:', nativeErr);
-    }
-  }
-
-  speakWithBrowserSpeech({
-    text: cleanText,
-    voiceIdentity: params.voiceIdentity,
-    emotionStyle: params.emotionStyle,
-    languageHint: locale,
-    speechRate: safeRate,
-    volume: params.volume,
-    seq: params.seq,
-    onStart: params.onStart,
-    onEnd: params.onEnd,
-    onError: params.onError
-  });
-}
-
 function splitIntoSpeechChunks(text: string): string[] {
   const sentences = text.split(/(?<=[.!?\u0964\u2026\n])\s+/).map((x) => x.trim()).filter(Boolean);
   const chunks: string[] = [];
   let current = '';
   let total = 0;
   for (const sentence of sentences) {
-    // keep the first chunk short so the voice starts quickly
+    // Keep the first chunk short so the natural Gemini voice starts quickly
     const limit = chunks.length === 0 ? 180 : 420;
     if (current && (current + ' ' + sentence).length > limit) {
       chunks.push(current);
@@ -430,15 +295,82 @@ function splitIntoSpeechChunks(text: string): string[] {
   return chunks.slice(0, 6);
 }
 
-/** Plays a Gemini voice clip. Resolves 'played', 'stopped' (interrupted) or 'failed' (could not start). */
-function playGeminiClip(
+/**
+ * Fallback Web Audio playback when HTMLAudioElement.play() is blocked in WebView after async fetch.
+ * Preserves the exact Gemini audio clip, selected voice, speaking rate, and mute state.
+ */
+async function playClipViaWebAudio(
   blob: Blob,
   seq: number,
   rate: number,
   volume: number,
   onStartOnce: () => void
 ): Promise<'played' | 'stopped' | 'failed'> {
-  return new Promise((resolve) => {
+  if (seq !== speechGenerationSeq) return 'stopped';
+  try {
+    const ctx = getAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    const rawBuffer = await blob.arrayBuffer();
+    if (seq !== speechGenerationSeq) return 'stopped';
+    const audioBuffer = await ctx.decodeAudioData(rawBuffer.slice(0));
+    if (seq !== speechGenerationSeq) return 'stopped';
+
+    return await new Promise<'played' | 'stopped' | 'failed'>((resolve) => {
+      if (seq !== speechGenerationSeq) {
+        resolve('stopped');
+        return;
+      }
+      const source = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      source.buffer = audioBuffer;
+      source.playbackRate.value = rate;
+      currentGeminiVolume = volume;
+      gain.gain.value = speakingMuted ? 0 : volume;
+      source.connect(gain);
+      gain.connect(ctx.destination);
+
+      currentAudioSource = source;
+      currentAudioGain = gain;
+
+      let settled = false;
+      const finish = (result: 'played' | 'stopped' | 'failed') => {
+        if (settled) return;
+        settled = true;
+        if (currentAudioSource === source) currentAudioSource = null;
+        if (currentAudioGain === gain) currentAudioGain = null;
+        try {
+          source.disconnect();
+          gain.disconnect();
+        } catch {}
+        resolve(result);
+      };
+
+      source.onended = () => finish(seq === speechGenerationSeq ? 'played' : 'stopped');
+      try {
+        source.start(0);
+        if (seq === speechGenerationSeq) onStartOnce();
+      } catch {
+        finish('failed');
+      }
+    });
+  } catch {
+    return 'failed';
+  }
+}
+
+/** Plays a Gemini voice clip. Resolves 'played', 'stopped' (interrupted) or 'failed' (could not play). */
+async function playGeminiClip(
+  blob: Blob,
+  seq: number,
+  rate: number,
+  volume: number,
+  onStartOnce: () => void
+): Promise<'played' | 'stopped' | 'failed'> {
+  if (seq !== speechGenerationSeq) return 'stopped';
+
+  const htmlResult = await new Promise<'played' | 'stopped' | 'failed'>((resolve) => {
     if (seq !== speechGenerationSeq) {
       resolve('stopped');
       return;
@@ -475,12 +407,17 @@ function playGeminiClip(
 
     audio.play().catch(() => finish('failed'));
   });
+
+  if (htmlResult !== 'failed' || seq !== speechGenerationSeq) {
+    return htmlResult;
+  }
+
+  return playClipViaWebAudio(blob, seq, rate, volume, onStartOnce);
 }
 
 /**
- * Human-sounding voice through Gemini TTS (needs the user's Gemini key).
- * Returns true if it handled the speech (finished or was interrupted),
- * false if it could not start, so the caller can use the phone's built-in voice.
+ * Human-sounding natural Gemini TTS voice — strictly preserves the selected voice, emotion, and style.
+ * Never switches to a robotic device voice; surfaces explicit errors on failure.
  */
 async function speakWithGeminiVoice(params: {
   text: string;
@@ -488,27 +425,40 @@ async function speakWithGeminiVoice(params: {
   voiceName?: string;
   apiKey: string;
   stylePrompt?: string;
+  emotionStyle?: EmotionStyleId;
+  personality?: PersonalityId;
+  gfIntensity?: GfIntensity;
+  languageHint?: string;
   speechRate: number;
   volume: number;
   seq: number;
   onStart?: () => void;
   onEnd?: () => void;
+  onError?: (error: any) => void;
 }): Promise<boolean> {
   const chunks = splitIntoSpeechChunks(params.text);
-  if (chunks.length === 0) return false;
+  if (chunks.length === 0) {
+    if (params.seq === params.seq && speechGenerationSeq === params.seq) params.onEnd?.();
+    return true;
+  }
 
   const voiceName = (params.voiceName || '').split(/[\s(]/)[0] || (params.voiceIdentity === 'male' ? 'Orus' : 'Kore');
   const controller = new AbortController();
   ttsAbortController = controller;
 
-  const generate = (chunk: string): Promise<Blob | null> =>
-    directGeminiSpeechGenerate({
-      apiKey: params.apiKey,
+  const generate = (chunk: string): Promise<Blob> =>
+    synthesizeGeminiSpeechClip({
       text: chunk,
+      voiceIdentity: params.voiceIdentity,
       voiceName,
+      customGeminiKey: params.apiKey,
       stylePrompt: params.stylePrompt,
+      emotionStyle: params.emotionStyle,
+      personality: params.personality,
+      gfIntensity: params.gfIntensity,
+      languageHint: params.languageHint,
       signal: controller.signal
-    }).catch(() => null);
+    });
 
   let started = false;
   const onStartOnce = () => {
@@ -518,26 +468,36 @@ async function speakWithGeminiVoice(params: {
   };
 
   try {
-    let nextBlob: Promise<Blob | null> = generate(chunks[0]);
+    let nextBlobPromise: Promise<Blob> = generate(chunks[0]);
     for (let i = 0; i < chunks.length; i++) {
       if (params.seq !== speechGenerationSeq || controller.signal.aborted) return true;
-      const blob = await nextBlob;
+      const blob = await nextBlobPromise;
       if (params.seq !== speechGenerationSeq || controller.signal.aborted) return true;
-      if (!blob) {
-        if (!started) return false;
-        break;
+      if (i + 1 < chunks.length) {
+        // Pre-fetch next chunk while current plays; swallow unhandled rejection only if stopped early
+        nextBlobPromise = generate(chunks[i + 1]);
+        void nextBlobPromise.catch(() => {});
       }
-      nextBlob = i + 1 < chunks.length ? generate(chunks[i + 1]) : Promise.resolve(null);
       const result = await playGeminiClip(blob, params.seq, params.speechRate, params.volume, onStartOnce);
       if (result === 'stopped') return true;
       if (result === 'failed') {
-        if (!started) return false;
-        break;
+        throw new Error('Audio playback failed on this device. Tap the orb once to unlock audio.');
       }
     }
 
     if (params.seq === speechGenerationSeq) params.onEnd?.();
     return true;
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || params.seq !== speechGenerationSeq || controller.signal.aborted) {
+      return true;
+    }
+    try {
+      controller.abort();
+    } catch {}
+    if (params.seq === speechGenerationSeq) {
+      params.onError?.(err instanceof Error ? err : new Error(String(err || 'Gemini voice playback failed.')));
+    }
+    return false;
   } finally {
     if (ttsAbortController === controller) {
       ttsAbortController = null;
@@ -553,8 +513,8 @@ export interface StreamingTtsSession {
 
 /**
  * Pipelined Streaming TTS Session:
- * Starts synthesizing Sentence 1 via Gemini TTS as soon as the first natural clause/sentence
- * arrives from the streaming LLM, cutting first-audio wait time without sacrificing voice quality.
+ * Synthesizes Sentence 1+ via Gemini TTS using the selected voice & emotion profile.
+ * Strictly never switches mid-turn to a robotic device voice; stops cleanly and emits onError on failure.
  */
 export function createStreamingTtsSession(options: {
   voiceIdentity: VoiceIdentity;
@@ -568,6 +528,7 @@ export function createStreamingTtsSession(options: {
   onStart?: () => void;
   onFirstAudio?: () => void;
   onEnd?: () => void;
+  onError?: (error: any) => void;
 }): StreamingTtsSession {
   stopSpeaking();
   const seq = speechGenerationSeq;
@@ -584,11 +545,11 @@ export function createStreamingTtsSession(options: {
   let finishedPushing = false;
   let committedLength = 0;
   let startedOnce = false;
-  let endedOnce = false;
+  let terminalCalled = false;
   let detectedEmotion: EmotionStyleId = 'neutral';
   let latestCleanBuffer = '';
 
-  const chunkTasks: Array<{ text: string; promise: Promise<Blob | null> }> = [];
+  const chunkTasks: Array<{ text: string; promise: Promise<Blob> }> = [];
   let playbackRunning = false;
   let playbackResolve: (() => void) | null = null;
   let playbackPromise: Promise<void> | null = null;
@@ -601,8 +562,8 @@ export function createStreamingTtsSession(options: {
   };
 
   const fireEndOnce = () => {
-    if (endedOnce) return;
-    endedOnce = true;
+    if (terminalCalled) return;
+    terminalCalled = true;
     if (activeStreamTtsAbort === controller) {
       activeStreamTtsAbort = null;
     }
@@ -611,13 +572,27 @@ export function createStreamingTtsSession(options: {
     }
   };
 
-  const buildStyleForChunk = (sampleText: string): string => {
+  const fireErrorOnce = (err: any) => {
+    if (terminalCalled) return;
+    terminalCalled = true;
+    try {
+      controller.abort();
+    } catch {}
+    if (activeStreamTtsAbort === controller) {
+      activeStreamTtsAbort = null;
+    }
+    if (!cancelled && seq === speechGenerationSeq) {
+      options.onError?.(err instanceof Error ? err : new Error(String(err || 'Selected Gemini voice failed.')));
+    }
+  };
+
+  const buildStyleForChunk = (sampleText: string): { stylePrompt: string; emotion: EmotionStyleId; lang: string } => {
     const resolvedEmotion =
       detectedEmotion !== 'neutral'
         ? detectedEmotion
         : inferEmotionFromContext(sampleText, personality, gfIntensity);
     const lang = detectSpeechLocale(sampleText, options.languageHint);
-    return resolveTtsStylePrompt({
+    const stylePrompt = resolveTtsStylePrompt({
       emotionStyle: resolvedEmotion,
       text: sampleText,
       personality,
@@ -625,6 +600,7 @@ export function createStreamingTtsSession(options: {
       gfIntensity,
       languageHint: lang
     });
+    return { stylePrompt, emotion: resolvedEmotion, lang };
   };
 
   const voiceName =
@@ -633,15 +609,22 @@ export function createStreamingTtsSession(options: {
 
   const enqueueChunk = (chunkText: string) => {
     const cleanedChunk = cleanTextForSpeech(chunkText);
-    if (!cleanedChunk || !geminiKey || cancelled || seq !== speechGenerationSeq) return;
-    const stylePrompt = buildStyleForChunk(cleanedChunk);
-    const promise = directGeminiSpeechGenerate({
-      apiKey: geminiKey,
+    if (!cleanedChunk || cancelled || seq !== speechGenerationSeq) return;
+    const meta = buildStyleForChunk(cleanedChunk);
+    const promise = synthesizeGeminiSpeechClip({
       text: cleanedChunk,
+      voiceIdentity: options.voiceIdentity,
       voiceName,
-      stylePrompt,
+      customGeminiKey: geminiKey,
+      stylePrompt: meta.stylePrompt,
+      emotionStyle: meta.emotion,
+      personality,
+      gfIntensity,
+      languageHint: meta.lang,
       signal: controller.signal
-    }).catch(() => null);
+    });
+    // Prevent unhandled rejection noise when pre-fetching parallel chunks
+    void promise.catch(() => {});
     chunkTasks.push({ text: cleanedChunk, promise });
     if (!playbackRunning) {
       startPlaybackLoop();
@@ -651,96 +634,46 @@ export function createStreamingTtsSession(options: {
   const startPlaybackLoop = () => {
     if (playbackRunning) return;
     playbackRunning = true;
-    playbackPromise = (async () => {
-      let idx = 0;
-      let fallbackNeededFromIdx = -1;
+    playbackPromise = new Promise<void>((resolve) => {
+      playbackResolve = resolve;
+      void (async () => {
+        let idx = 0;
 
-      while (true) {
-        if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
-        if (idx >= chunkTasks.length) {
-          if (finishedPushing) break;
-          await new Promise((r) => setTimeout(r, 35));
-          continue;
-        }
+        try {
+          while (true) {
+            if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
+            if (idx >= chunkTasks.length) {
+              if (finishedPushing) break;
+              await new Promise((r) => setTimeout(r, 35));
+              continue;
+            }
 
-        const task = chunkTasks[idx];
-        const blob = await task.promise;
-        if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
+            const task = chunkTasks[idx];
+            const blob = await task.promise;
+            if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
 
-        if (!blob) {
-          if (!startedOnce) {
-            fallbackNeededFromIdx = idx;
-            break;
+            const res = await playGeminiClip(blob, seq, safeRate, safeVolume, fireStartOnce);
+            if (res === 'stopped') break;
+            if (res === 'failed') {
+              throw new Error('Audio playback was blocked or failed. Tap once to continue.');
+            }
+            idx += 1;
           }
-          // Continue remaining Gemini chunks smoothly by synthesizing only this failed chunk locally
-          await speakWithDeviceFallback({
-            text: task.text,
-            voiceIdentity: options.voiceIdentity,
-            emotionStyle: detectedEmotion,
-            languageHint: detectSpeechLocale(task.text, options.languageHint),
-            speechRate: safeRate,
-            volume: safeVolume,
-            seq,
-            onStart: fireStartOnce
-          });
-          idx += 1;
-          continue;
-        }
 
-        const res = await playGeminiClip(blob, seq, safeRate, safeVolume, fireStartOnce);
-        if (res === 'stopped') break;
-        if (res === 'failed') {
-          if (!startedOnce) {
-            fallbackNeededFromIdx = idx;
-            break;
-          }
-          await speakWithDeviceFallback({
-            text: task.text,
-            voiceIdentity: options.voiceIdentity,
-            emotionStyle: detectedEmotion,
-            languageHint: detectSpeechLocale(task.text, options.languageHint),
-            speechRate: safeRate,
-            volume: safeVolume,
-            seq,
-            onStart: fireStartOnce
-          });
-          idx += 1;
-          continue;
-        }
-        idx += 1;
-      }
-
-      if (fallbackNeededFromIdx >= 0 && !cancelled && seq === speechGenerationSeq) {
-        const remaining = [
-          chunkTasks.slice(fallbackNeededFromIdx).map((t) => t.text).join(' '),
-          latestCleanBuffer.slice(committedLength).trim()
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .trim();
-        if (remaining) {
-          await speakWithDeviceFallback({
-            text: remaining,
-            voiceIdentity: options.voiceIdentity,
-            emotionStyle: detectedEmotion,
-            languageHint: detectSpeechLocale(remaining, options.languageHint),
-            speechRate: safeRate,
-            volume: safeVolume,
-            seq,
-            onStart: fireStartOnce,
-            onEnd: fireEndOnce,
-            onError: fireEndOnce
-          });
           playbackRunning = false;
-          playbackResolve?.();
-          return;
+          fireEndOnce();
+        } catch (err: any) {
+          playbackRunning = false;
+          if (err?.name === 'AbortError' || cancelled || seq !== speechGenerationSeq || controller.signal.aborted) {
+            fireEndOnce();
+          } else {
+            fireErrorOnce(err);
+          }
+        } finally {
+          resolve();
         }
-      }
-
-      playbackRunning = false;
-      fireEndOnce();
-      playbackResolve?.();
-    })();
+      })();
+    });
   };
 
   return {
@@ -754,7 +687,6 @@ export function createStreamingTtsSession(options: {
       }
 
       latestCleanBuffer = parsed.cleanText;
-      if (!geminiKey) return;
 
       const uncommitted = latestCleanBuffer.slice(committedLength);
       if (uncommitted.length < 28) return;
@@ -802,8 +734,8 @@ export function createStreamingTtsSession(options: {
         return;
       }
 
-      // No Gemini key or no pipelined chunks yet: run standard speakText flow cleanly
-      if (!geminiKey || chunkTasks.length === 0) {
+      // No pipelined chunks yet: run standard speakText Gemini voice flow
+      if (chunkTasks.length === 0) {
         await speakText({
           text: fullClean,
           voiceIdentity: options.voiceIdentity,
@@ -817,7 +749,7 @@ export function createStreamingTtsSession(options: {
           volume: safeVolume,
           onStart: fireStartOnce,
           onEnd: fireEndOnce,
-          onError: fireEndOnce
+          onError: fireErrorOnce
         });
         return;
       }
@@ -853,8 +785,8 @@ export function createStreamingTtsSession(options: {
 }
 
 /**
- * Voice output: human-sounding Gemini voice first (when the user has a Gemini key),
- * then Android's built-in TextToSpeech (ZuzuNative.speakNative) / browser SpeechSynthesis as fallback.
+ * Primary Voice Output: Always uses the user's selected natural Gemini voice profile.
+ * Never switches silently to a robotic device voice; calls onError if Gemini TTS fails.
  */
 export async function speakText(options: SpeakOptions): Promise<void> {
   const {
@@ -900,30 +832,17 @@ export async function speakText(options: SpeakOptions): Promise<void> {
 
   const safeRate = Math.max(0.75, Math.min(1.5, speechRate));
   const safeVolume = Math.max(0, Math.min(1, volume));
-
   const geminiKey = (options.customGeminiKey || '').trim();
-  if (geminiKey) {
-    const handled = await speakWithGeminiVoice({
-      text: cleanText,
-      voiceIdentity,
-      voiceName: options.voiceName,
-      apiKey: geminiKey,
-      stylePrompt,
-      speechRate: safeRate,
-      volume: safeVolume,
-      seq,
-      onStart,
-      onEnd
-    });
-    if (handled) return;
-    if (seq !== speechGenerationSeq) return;
-  }
 
-  // Fallback: the phone's built-in voice calibrated with emotion & multilingual locale
-  await speakWithDeviceFallback({
+  await speakWithGeminiVoice({
     text: cleanText,
     voiceIdentity,
+    voiceName: options.voiceName,
+    apiKey: geminiKey,
+    stylePrompt,
     emotionStyle: resolvedEmotion,
+    personality,
+    gfIntensity,
     languageHint: detectedLang,
     speechRate: safeRate,
     volume: safeVolume,
@@ -932,115 +851,4 @@ export async function speakText(options: SpeakOptions): Promise<void> {
     onEnd,
     onError
   });
-}
-
-function speakWithBrowserSpeech({
-  text,
-  voiceIdentity,
-  emotionStyle,
-  languageHint,
-  speechRate = 1.0,
-  volume = 1.0,
-  seq,
-  onStart,
-  onEnd,
-  onError
-}: {
-  text: string;
-  voiceIdentity: VoiceIdentity;
-  emotionStyle?: EmotionStyleId;
-  languageHint?: string;
-  speechRate?: number;
-  volume?: number;
-  seq: number;
-  onStart?: () => void;
-  onEnd?: () => void;
-  onError?: (err: any) => void;
-}): void {
-  if (typeof window === 'undefined' || !window.speechSynthesis || seq !== speechGenerationSeq) {
-    if (seq === speechGenerationSeq) onEnd?.();
-    return;
-  }
-
-  if (speakingMuted) {
-    onStart?.();
-    mutedSilentTimer = setTimeout(() => {
-      mutedSilentTimer = null;
-      if (seq === speechGenerationSeq) onEnd?.();
-    }, 350);
-    return;
-  }
-
-  window.speechSynthesis.cancel();
-
-  const cleanText = cleanTextForSpeech(text);
-  const utterance = new SpeechSynthesisUtterance(cleanText);
-
-  const locale = detectSpeechLocale(cleanText, languageHint);
-  const langPrefix = locale.split('-')[0].toLowerCase();
-  const voices = window.speechSynthesis.getVoices();
-
-  const styleDef = EMOTION_STYLES[emotionStyle || 'neutral'] || EMOTION_STYLES.neutral;
-  const safeRate = Math.max(0.75, Math.min(1.45, speechRate));
-  const safeVolume = Math.max(0, Math.min(1, volume));
-  const basePitch = voiceIdentity === 'male' ? 0.93 : 1.09;
-
-  utterance.rate = safeRate;
-  utterance.volume = safeVolume;
-  utterance.pitch = Math.max(0.8, Math.min(1.25, basePitch * styleDef.fallbackPitch));
-  utterance.lang = locale;
-
-  const preferMalePattern = /Male|David|Guy|George|Daniel|Natural/i;
-  const preferFemalePattern = /Female|Zira|Samantha|Jenny|Victoria|Google US English|Natural/i;
-  const genderMatch = voiceIdentity === 'male' ? preferMalePattern : preferFemalePattern;
-
-  const matchedVoice =
-    voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix) && genderMatch.test(v.name)) ||
-    voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
-  if (matchedVoice) {
-    utterance.voice = matchedVoice;
-  }
-
-  let ended = false;
-  const finish = () => {
-    if (ended) return;
-    ended = true;
-    activeFallbackMuteHandler = null;
-    if (browserSpeechFallbackTimer) {
-      clearTimeout(browserSpeechFallbackTimer);
-      browserSpeechFallbackTimer = null;
-    }
-    if (seq === speechGenerationSeq) onEnd?.();
-  };
-
-  activeFallbackMuteHandler = () => {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {}
-    finish();
-  };
-
-  utterance.onstart = () => {
-    if (seq === speechGenerationSeq) onStart?.();
-  };
-  utterance.onend = () => finish();
-  utterance.onerror = (e) => {
-    if (ended) return;
-    if (speakingMuted) {
-      finish();
-      return;
-    }
-    ended = true;
-    activeFallbackMuteHandler = null;
-    if (browserSpeechFallbackTimer) {
-      clearTimeout(browserSpeechFallbackTimer);
-      browserSpeechFallbackTimer = null;
-    }
-    if (seq === speechGenerationSeq) onError?.(e);
-  };
-
-  const estMs = Math.max(4000, Math.min(25000, cleanText.length * 85));
-  browserSpeechFallbackTimer = setTimeout(() => finish(), estMs);
-
-  window.speechSynthesis.speak(utterance);
 }

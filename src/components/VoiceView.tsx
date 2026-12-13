@@ -6,7 +6,9 @@ import {
   Minimize2,
   AlertCircle,
   X,
-  History
+  History,
+  Monitor,
+  Square
 } from 'lucide-react';
 import { AppSettings, EmotionStyleId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
@@ -45,6 +47,7 @@ import { SmartActionBanner } from './SmartActionBanner';
 import { beginVoiceTurnDiagnostics, markVoiceTurnStage } from '../utils/voiceDiagnostics';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
+import { captureFreshScreenFrame, stopScreenShare, subscribeScreenShare } from '../utils/screenShare';
 import { ParticleOrb, OrbState } from './ParticleOrb';
 
 interface VoiceViewProps {
@@ -83,6 +86,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   const [micModalState, setMicModalState] = useState<MicrophonePermissionState>('prompt');
   const [pendingAction, setPendingAction] = useState<PendingPhoneAction | null>(null);
   const [isSessionActive, setIsSessionActive] = useState(false);
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
 
   const captureControllerRef = useRef<VoiceCaptureController | null>(null);
   const aiAbortControllerRef = useRef<AbortController | null>(null);
@@ -114,6 +118,11 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   useEffect(() => {
     sessionRef.current = currentSession;
   }, [currentSession]);
+
+  useEffect(() => {
+    const unsub = subscribeScreenShare((snap) => setIsScreenSharing(snap.isSharing));
+    return () => unsub();
+  }, []);
 
   // Respect Android background microphone restrictions when app enters background
   useEffect(() => {
@@ -519,7 +528,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         ) {
           void startListening();
         }
-      }, 220);
+      }, 450);
     } else {
       setIsSessionActive(false);
     }
@@ -825,6 +834,12 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           ? resolvedVoice.id
           : getDefaultGeminiVoiceForIdentity(currentId).id;
 
+      const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
+      if (controller.signal.aborted || isCancelledRef.current) {
+        setIsProcessing(false);
+        return;
+      }
+
       let ttsStartedPlaying = false;
       const streamingTts = createStreamingTtsSession({
         voiceIdentity: currentId,
@@ -851,6 +866,18 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           setIsSpeaking(false);
           setStatusMessage('Listening finished.');
           scheduleNextListeningTurn();
+        },
+        onError: (err) => {
+          if (isCancelledRef.current) return;
+          const msg = err?.message || 'Selected Gemini voice playback failed.';
+          markVoiceTurnStage(diagId, 'turn_error', msg);
+          streamingTtsRef.current = null;
+          setIsSpeaking(false);
+          setIsProcessing(false);
+          setIsSessionActive(false);
+          setHasError(true);
+          setErrorNotice(msg);
+          setStatusMessage('Voice error • Tap orb to retry');
         }
       });
       streamingTtsRef.current = streamingTts;
@@ -862,15 +889,16 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         memories: activeMemories,
         isVoiceMode: true,
         contextMode: 'voice',
+        screenFrameBase64,
         signal: controller.signal,
-        onDelta: (accumulated) => {
+        onDelta: (accumulated, _delta, emotionStyle) => {
           if (!controller.signal.aborted && !isCancelledRef.current) {
             if (!recordedFirstToken) {
               recordedFirstToken = true;
               markVoiceTurnStage(diagId, 'llm_first_token');
             }
             setAiReplyText(accumulated);
-            streamingTts.pushText(accumulated);
+            streamingTts.pushText(accumulated, emotionStyle);
           }
         }
       });
@@ -967,18 +995,34 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
 
   return (
     <div className="flex-1 flex flex-col h-full bg-gradient-to-b from-[#eef0fc] via-[#f5f3ff] to-[#faf8ff] text-slate-800 relative overflow-hidden select-none">
-      {/* Top bar: only the history button */}
-      {onOpenHistory && (
-        <div className="absolute top-3 right-4 z-20">
+      {/* Top bar: Screen Share indicator (when active) & History button */}
+      <div className="absolute top-3 left-4 right-4 z-20 flex items-center justify-between pointer-events-none">
+        <div>
+          {isScreenSharing && (
+            <div className="pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-purple-600 text-white text-[11px] font-semibold shadow-sm">
+              <Monitor className="w-3 h-3" />
+              <span>Screen Shared</span>
+              <button
+                type="button"
+                onClick={() => void stopScreenShare()}
+                className="ml-1 px-1.5 py-0.5 rounded-full bg-white/20 hover:bg-white/30 text-[10px] font-bold flex items-center gap-0.5"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" />
+                Stop
+              </button>
+            </div>
+          )}
+        </div>
+        {onOpenHistory && (
           <button
             onClick={onOpenHistory}
-            className="p-2 rounded-full bg-white/80 hover:bg-white text-slate-600 border border-slate-200/80 shadow-sm transition-colors"
+            className="pointer-events-auto p-2 rounded-full bg-white/80 hover:bg-white text-slate-600 border border-slate-200/80 shadow-sm transition-colors"
             title="History"
           >
             <History className="w-4 h-4" />
           </button>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Main Center Stage: 3D Holographic Particle Orb */}
       <div className="flex-1 flex flex-col items-center justify-center px-4 py-2 relative z-10 overflow-y-auto">

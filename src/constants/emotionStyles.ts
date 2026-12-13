@@ -1,4 +1,4 @@
-import { EmotionStyleId } from '../types';
+import type { EmotionStyleId } from '../types/index.ts';
 
 export interface EmotionStyleDefinition {
   id: EmotionStyleId;
