@@ -1,5 +1,6 @@
 package com.zuzu.ai.assistant;
 
+import android.app.SearchManager;
 import android.Manifest;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -66,6 +67,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -353,8 +355,10 @@ public class ZuzuNativeBridgePlugin extends Plugin {
             ordered.add("ne-NP");
             ordered.add("ne");
         } else if ("auto".equalsIgnoreCase(clean) || clean.isEmpty()) {
-            ordered.add("en-US");
+            // Prioritize Bengali/Banglish primary recognition so mixed Bangla-English isn't forced into en-US,
+            // while EXTRA_ADDITIONAL_LANGUAGES keeps en-US active simultaneously.
             ordered.add("bn-BD");
+            ordered.add("en-US");
             if (sysTag != null && !sysTag.trim().isEmpty()) {
                 ordered.add(sysTag);
             }
@@ -370,10 +374,16 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     }
 
     private void destroySpeechRecognizerInternal() {
+        destroySpeechRecognizerInternal(true);
+    }
+
+    private void destroySpeechRecognizerInternal(boolean cancelFirst) {
         if (speechRecognizer != null) {
-            try {
-                speechRecognizer.cancel();
-            } catch (Exception ignored) {}
+            if (cancelFirst) {
+                try {
+                    speechRecognizer.cancel();
+                } catch (Exception ignored) {}
+            }
             try {
                 speechRecognizer.destroy();
             } catch (Exception ignored) {}
@@ -482,7 +492,8 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 @Override
                 public void onError(int error) {
                     if (sessionId != speechSessionCounter.get()) return;
-                    destroySpeechRecognizerInternal();
+                    // Recognizer already terminated on error; destroy without redundant cancel() chime
+                    destroySpeechRecognizerInternal(false);
 
                     if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && !retriedBusy && isSpeechSessionActive.get()) {
                         mainHandler.postDelayed(() -> startSpeechWithLocale(ctx, resolvedLang, sessionId, null, true), 280);
@@ -521,7 +532,8 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                     if (sessionId != speechSessionCounter.get()) return;
                     isSpeechSessionActive.set(false);
                     pendingSpeechLocales.clear();
-                    destroySpeechRecognizerInternal();
+                    // Session completed normally; destroy without calling cancel() to prevent duplicate OEM end-chime
+                    destroySpeechRecognizerInternal(false);
 
                     ArrayList<String> matches = results != null
                             ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -710,7 +722,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                             }
                         }
 
-                        if (heardSpeech && silentMs >= 1050L) {
+                        if (heardSpeech && silentMs >= 650L) {
                             isNativeAudioCaptureActive.set(false);
                             mainHandler.post(() -> notifyListeners("nativeAudioSilenceDetected", new JSObject()));
                             break;
@@ -1576,6 +1588,161 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 }
             }
         }, "ZuzuNativeHttpFetch").start();
+    }
+
+    /**
+     * Opens the Android Phone Dialer pre-filled with the confirmed phone number (Intent.ACTION_DIAL).
+     * Never requires CALL_PHONE permission and never silently auto-dials without user action.
+     */
+    @PluginMethod
+    public void dialPhoneNumber(PluginCall call) {
+        String rawPhone = call.getString("phoneNumber", "").trim();
+        String cleanPhone = rawPhone.replaceAll("[^0-9+*#,;]", "");
+        if (cleanPhone.isEmpty()) {
+            call.reject("A valid phone number is required.", "INVALID_PHONE");
+            return;
+        }
+        try {
+            Intent dialIntent = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(cleanPhone)));
+            dialIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(dialIntent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            ret.put("phoneNumber", cleanPhone);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Unable to open dialer: " + e.getMessage(), "DIAL_ERROR");
+        }
+    }
+
+    /**
+     * Launches YouTube search for the requested query inside the YouTube app if installed,
+     * falling back cleanly to browser YouTube search. Never claims ad-skipping or Premium bypasses.
+     */
+    @PluginMethod
+    public void openYouTubeSearch(PluginCall call) {
+        String query = call.getString("query", "").trim();
+        if (query.isEmpty()) {
+            call.reject("Search query is required.", "INVALID_QUERY");
+            return;
+        }
+        Context ctx = getContext();
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            Intent ytSearch = new Intent(Intent.ACTION_SEARCH);
+            ytSearch.setPackage("com.google.android.youtube");
+            ytSearch.putExtra(SearchManager.QUERY, query);
+            ytSearch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (ytSearch.resolveActivity(pm) != null) {
+                ctx.startActivity(ytSearch);
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                ret.put("mode", "youtube_app_search");
+                ret.put("query", query);
+                call.resolve(ret);
+                return;
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            String encoded = URLEncoder.encode(query, "UTF-8");
+            Intent webIntent = new Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://www.youtube.com/results?search_query=" + encoded)
+            );
+            webIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(webIntent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            ret.put("mode", "youtube_web_search");
+            ret.put("query", query);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Unable to open YouTube: " + e.getMessage(), "YOUTUBE_ERROR");
+        }
+    }
+
+    /**
+     * Prepares a messaging draft via safe Android Intents (SMS, WhatsApp, Messenger).
+     * Never silently auto-sends messages; Meta Messenger restricts silent third-party sending.
+     */
+    @PluginMethod
+    public void openMessagingDraft(PluginCall call) {
+        String app = call.getString("app", "whatsapp").trim().toLowerCase(Locale.US);
+        String recipient = call.getString("recipient", "").trim();
+        String text = call.getString("text", "").trim();
+        Context ctx = getContext();
+        PackageManager pm = ctx.getPackageManager();
+
+        try {
+            if ("sms".equals(app)) {
+                String digits = recipient.replaceAll("[^0-9+]", "");
+                Intent smsIntent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(digits)));
+                if (!text.isEmpty()) smsIntent.putExtra("sms_body", text);
+                smsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(smsIntent);
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                ret.put("app", "sms");
+                ret.put("needsManualSend", true);
+                call.resolve(ret);
+                return;
+            }
+
+            if ("whatsapp".equals(app)) {
+                String digits = recipient.replaceAll("[^0-9]", "");
+                if (!digits.isEmpty()) {
+                    String waUrl = "https://wa.me/" + digits + (text.isEmpty() ? "" : "?text=" + URLEncoder.encode(text, "UTF-8"));
+                    Intent waIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(waUrl));
+                    waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(waIntent);
+                } else {
+                    Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                    sendIntent.setType("text/plain");
+                    sendIntent.setPackage("com.whatsapp");
+                    sendIntent.putExtra(Intent.EXTRA_TEXT, text);
+                    sendIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    if (sendIntent.resolveActivity(pm) != null) {
+                        ctx.startActivity(sendIntent);
+                    } else {
+                        Intent webWa = new Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://api.whatsapp.com/send?text=" + URLEncoder.encode(text, "UTF-8"))
+                        );
+                        webWa.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(webWa);
+                    }
+                }
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                ret.put("app", "whatsapp");
+                ret.put("needsManualSend", true);
+                call.resolve(ret);
+                return;
+            }
+
+            // Messenger: honest OS/Meta restriction handling — open share/draft chooser, never claim silent auto-send
+            Intent messengerSend = new Intent(Intent.ACTION_SEND);
+            messengerSend.setType("text/plain");
+            messengerSend.setPackage("com.facebook.orca");
+            messengerSend.putExtra(Intent.EXTRA_TEXT, text);
+            messengerSend.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (messengerSend.resolveActivity(pm) != null) {
+                ctx.startActivity(messengerSend);
+            } else {
+                Intent messengerWeb = new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.messenger.com/"));
+                messengerWeb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(messengerWeb);
+            }
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            ret.put("app", "messenger");
+            ret.put("needsManualSend", true);
+            ret.put("platformLimitationNote", "Meta Messenger does not allow third-party apps to silently auto-send messages. Your draft text is ready—please confirm and send it inside Messenger.");
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Unable to open messaging draft: " + e.getMessage(), "MESSAGING_ERROR");
+        }
     }
 
     @Override

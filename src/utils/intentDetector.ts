@@ -251,6 +251,8 @@ export function detectVoiceSwitchIntent(
 export type VoiceActionIntentType =
   | 'open_app'
   | 'web_search'
+  | 'youtube_play'
+  | 'call_phone'
   | 'save_note'
   | 'manage_note'
   | 'manage_reminder'
@@ -268,6 +270,8 @@ export interface VoiceActionIntentResult {
   reminderContent?: string;
   pendingClarification?: PendingReminderClarification;
   messageDraft?: { recipient: string; text: string; app: 'messenger' | 'whatsapp' | 'sms' };
+  callDraft?: { recipientLabel: string; phoneNumber: string };
+  youtubeDraft?: { query: string };
   requiresConfirmation?: boolean;
 }
 
@@ -499,6 +503,76 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
     .trim();
   const lower = text.toLowerCase();
   const isBengali = /[\u0980-\u09FF]/.test(text);
+
+  // =========================================================================
+  // 0A. YouTube Search / Play Request (never claims ad-skipping)
+  // =========================================================================
+  const ytPlayMatch =
+    text.match(/^(?:please\s+)?(?:open\s+youtube\s+(?:and\s+)?(?:play|search(?:\s+for)?|watch)|play|search(?:\s+for)?)\s+(.+?)\s+on\s+youtube\b[.!?]*$/i) ||
+    text.match(/^(?:please\s+)?open\s+youtube\s+(?:and\s+)?(?:play|search(?:\s+for)?|watch)\s+(.+)[.!?]*$/i) ||
+    text.match(/^(?:please\s+)?play\s+on\s+youtube\s*:?\s*(.+)[.!?]*$/i) ||
+    (isBengali && text.match(/(?:ইউটিউবে|ইউটিউব\s*খুলে|youtube\s*এ)\s+(.+?)\s*(?:চালাও|প্লে\s*করো|সার্চ\s*করো|খুঁজো|দেখাও)/i));
+
+  if (ytPlayMatch && ytPlayMatch[1]) {
+    const query = ytPlayMatch[1].trim();
+    if (query.length > 0 && !/^(something|anything|a\s*video|video|song|music|গান|ভিডিও)$/i.test(query)) {
+      return {
+        hasActionIntent: true,
+        intentType: 'youtube_play',
+        requiresConfirmation: true,
+        youtubeDraft: { query },
+        spokenConfirmation: isBengali
+          ? `ইউটিউবে "${query}" সার্চ করে খুলতে নিচে Confirm চাপুন।`
+          : `Ready to search and open "${query}" on YouTube. Tap Open YouTube below to continue.`
+      };
+    }
+    return {
+      hasActionIntent: true,
+      intentType: 'youtube_play',
+      spokenConfirmation: isBengali
+        ? 'ইউটিউবে কোন গান বা ভিডিওটি সার্চ করে চালাব?'
+        : 'What song or video would you like me to search for on YouTube?'
+    };
+  }
+
+  // =========================================================================
+  // 0B. Safe Phone Call Intent (explicit Dialer confirmation, NEVER blind auto-dial)
+  // =========================================================================
+  const callEnMatch = text.match(
+    /^(?:please\s+)?(?:call|dial|phone\s+call|make\s+(?:a\s+)?(?:phone\s+)?call\s+to)\s+(.+)[.!?]*$/i
+  );
+  const callBnMatch = isBengali
+    ? text.match(/^(.+?)(?:-কে|কে|\s+নম্বরে)?\s*(?:কল\s*দাও|কল\s*করো|ফোন\s*দাও|ফোন\s*করো)[.!?।]*$/i)
+    : null;
+
+  const rawCallTarget = (callEnMatch?.[1] || callBnMatch?.[1] || '').trim();
+  if (rawCallTarget && !/^(me\s+back|you|back|him|her|it|আমাকে|তোমাকে)$/i.test(rawCallTarget)) {
+    const normalizedDigits = rawCallTarget.replace(/[^\d+]/g, '');
+    const hasPhoneDigits = /\d{4,}/.test(normalizedDigits);
+    if (hasPhoneDigits) {
+      const labelPart = rawCallTarget.replace(/[+\d\s\-()]{5,}/g, '').trim();
+      const recipientLabel = labelPart || normalizedDigits;
+      return {
+        hasActionIntent: true,
+        intentType: 'call_phone',
+        requiresConfirmation: true,
+        callDraft: {
+          recipientLabel,
+          phoneNumber: normalizedDigits
+        },
+        spokenConfirmation: isBengali
+          ? `${recipientLabel} (${normalizedDigits}) নম্বরে কল করার আগে নিশ্চিত করুন—নিচে Confirm Call চাপলে ডায়ালার খুলবে।`
+          : `Ready to open your dialer for ${recipientLabel} (${normalizedDigits}). Tap Confirm Call below to proceed.`
+      };
+    }
+    return {
+      hasActionIntent: true,
+      intentType: 'call_phone',
+      spokenConfirmation: isBengali
+        ? `${rawCallTarget}-এর ফোন নম্বরটি বলুন, তাহলে আমি ডায়ালারে বসিয়ে দিতে পারব।`
+        : `Please share the phone number for ${rawCallTarget} so I can prepare the dialer safely.`
+    };
+  }
 
   // =========================================================================
   // 1. Open App / Device Settings Intent
@@ -955,22 +1029,31 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
   // =========================================================================
   const msgMatch =
     text.match(
-      /(?:send a message to|message|send message to|text|whatsapp)\s+([a-zA-Z\u0980-\u09FF\s]+?)\s+(?:on\s+(whatsapp|messenger|sms)\s+)?(?:saying|that|with text)\s+(.+)/i
+      /(?:send\s+(?:a\s+)?(?:(whatsapp|messenger|sms)\s+)?message\s+to|message|send\s+message\s+to|text|whatsapp)\s+([a-zA-Z0-9\u0980-\u09FF+\s]+?)\s+(?:on\s+(whatsapp|messenger|sms)\s+)?(?:saying|that|with\s+text|:)\s+(.+)/i
     ) ||
-    (isBengali && text.match(/(.+)-কে\s*(?:মেসেজ|বার্তা)\s*পাঠাও\s*(?:যে|বলে)\s*(.+)/i));
+    (isBengali && text.match(/(.+?)(?:-কে|কে)\s*(?:(হোয়াটসঅ্যাপে|হোয়াটসঅ্যাপে|মেসেঞ্জারে|এসএমএস-এ)\s*)?(?:মেসেজ|বার্তা)\s*(?:পাঠাও|লিখো)\s*(?:যে|বলে|:)\s*(.+)/i));
 
   if (msgMatch) {
-    const isEnShape = msgMatch.length >= 4 && !isBengali;
-    const recipient = (msgMatch[1] || '').trim();
-    const explicitApp = isEnShape ? (msgMatch[2] || '').toLowerCase() : '';
-    const content = (isEnShape ? msgMatch[3] : msgMatch[2] || '').trim();
+    const isEnShape = !isBengali || !/পাঠাও|লিখো/.test(text);
+    const prefixApp = isEnShape ? (msgMatch[1] || '').toLowerCase() : (msgMatch[2] || '');
+    const recipient = (isEnShape ? msgMatch[2] : msgMatch[1] || '').trim();
+    const inlineApp = isEnShape ? (msgMatch[3] || '').toLowerCase() : '';
+    const content = (isEnShape ? msgMatch[4] : msgMatch[3] || '').trim();
     if (recipient && content) {
+      const appHint = `${prefixApp} ${inlineApp} ${lower}`;
       const app: 'messenger' | 'whatsapp' | 'sms' =
-        explicitApp === 'whatsapp' || lower.includes('whatsapp')
+        /whatsapp|হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ/i.test(appHint)
           ? 'whatsapp'
-          : explicitApp === 'sms' || lower.includes('sms') || lower.startsWith('text ')
+          : /\bsms\b|এসএমএস|^text\s+/i.test(appHint)
           ? 'sms'
           : 'messenger';
+
+      const messengerNotice =
+        app === 'messenger'
+          ? isBengali
+            ? ' (মেটা মেসেঞ্জার সরাসরি অটো-সেন্ড অনুমোদন করে না, তাই ড্রাফটটি মেসেঞ্জারে ওপেন হবে।)'
+            : ' (Note: Meta Messenger requires you to confirm Send inside Messenger.)'
+          : '';
 
       return {
         hasActionIntent: true,
@@ -982,8 +1065,8 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
           app
         },
         spokenConfirmation: isBengali
-          ? `আমি ${recipient}-কে "${content}" মেসেজটি পাঠাতে ড্রাফট প্রস্তুত করেছি। পাঠাতে Confirm চাপুন।`
-          : `I have prepared a ${app} message for ${recipient}: "${content}". Tap Confirm & Send below.`
+          ? `আমি ${recipient}-কে "${content}" মেসেজটি পাঠাতে ড্রাফট প্রস্তুত করেছি।${messengerNotice}`
+          : `I prepared a ${app} draft for ${recipient}: "${content}". Tap Confirm & Open below.${messengerNotice}`
       };
     }
   }

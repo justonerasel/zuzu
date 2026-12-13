@@ -194,10 +194,15 @@ export interface ParsedEmotionResponse {
   cleanText: string;
 }
 
+const KNOWN_EMOTION_KEYWORDS =
+  '(?:warm_caring|happy_excited|playful_teasing|romantic_flirty|shy_sweet|gentle_pout|empathetic_comfort|serious_focused|curious_engaged|calm_soothing|neutral|warm|caring|happy|excited|playful|teasing|romantic|flirty|shy|sweet|pout|sulking|empathetic|comforting|serious|focused|curious|engaged|calm|soothing|affectionate|gentle|softly|cheerful|bashful)';
+
 /**
- * Strips any hidden emotion tag or accidental control brackets from model text.
- * When `isPartialStream` is true, holds back incomplete leading `[[...` bracket fragments
- * so they never flash on screen during SSE streaming.
+ * Strips any hidden emotion tag or accidental control brackets from model text
+ * (both [[EMOTION:id]] and bare tags like [[playful_teasing]] or [warm_caring])
+ * while preserving real Markdown links [label](url).
+ * When `isPartialStream` is true, holds back incomplete bracket fragments so they
+ * never flash on screen during SSE streaming.
  */
 export function parseEmotionTaggedResponse(
   rawText: string,
@@ -208,13 +213,13 @@ export function parseEmotionTaggedResponse(
     return { emotionStyle: 'neutral', cleanText: '' };
   }
 
-  // While streaming early tokens, if the stream starts with `[` and hasn't closed `]]` yet, buffer cleanly
+  // While streaming early tokens, if the stream starts with `[` and hasn't closed `]`/`]]` yet, buffer cleanly
   if (isPartialStream) {
     const trimmedStart = input.trimStart();
     if (
       trimmedStart.startsWith('[') &&
-      trimmedStart.length < 44 &&
-      !/^\[{1,2}\s*EMOTION\s*:[^\]\n]+\]{1,2}/i.test(trimmedStart) &&
+      trimmedStart.length < 64 &&
+      !/^\[{1,2}[^\]]+\]{1,2}/.test(trimmedStart) &&
       !trimmedStart.includes('\n')
     ) {
       return { emotionStyle: 'neutral', cleanText: '' };
@@ -224,25 +229,43 @@ export function parseEmotionTaggedResponse(
   let detectedEmotion: EmotionStyleId = 'neutral';
   let text = input;
 
-  // Extract leading [[EMOTION:id]] or [EMOTION:id]
-  const leadingMatch = text.match(/^\s*\[{1,2}\s*(?:EMOTION|STYLE|TONE)\s*:\s*([a-zA-Z0-9_-]+)\s*\]{1,2}\s*/i);
-  if (leadingMatch) {
-    detectedEmotion = normalizeEmotionStyleId(leadingMatch[1]);
-    text = text.slice(leadingMatch[0].length);
+  // 1. Extract leading [[EMOTION:id]] or [EMOTION:id]
+  const leadingPrefixed = text.match(
+    /^\s*\[{1,2}\s*(?:EMOTION|STYLE|TONE|MOOD|VOICE)\s*:\s*([a-zA-Z0-9_\s-]+)\s*\]{1,2}\s*/i
+  );
+  if (leadingPrefixed) {
+    detectedEmotion = normalizeEmotionStyleId(leadingPrefixed[1]);
+    text = text.slice(leadingPrefixed[0].length);
+  } else {
+    // 2. Extract leading bare tag e.g. [[playful_teasing]] or [warm_caring] (not followed by `(` markdown link)
+    const leadingBare = text.match(
+      new RegExp(`^\\s*\\[{1,2}\\s*(${KNOWN_EMOTION_KEYWORDS}|[a-z]+_[a-z_]+)\\s*\\]{1,2}(?!\\()\\s*`, 'i')
+    );
+    if (leadingBare) {
+      detectedEmotion = normalizeEmotionStyleId(leadingBare[1]);
+      text = text.slice(leadingBare[0].length);
+    }
   }
 
-  // Remove any accidental inline emotion/stage tags or leaked voice instruction prefixes
+  // Remove any accidental inline prefixed or bare emotion/stage tags while leaving [label](url) intact
+  const inlineBareRegex = new RegExp(
+    `\\[{1,2}\\s*(?:${KNOWN_EMOTION_KEYWORDS}|[a-z]{3,18}_[a-z_]{3,24})\\s*\\]{1,2}(?!\\()`,
+    'gi'
+  );
+
   text = text
-    .replace(/\[{1,2}\s*(?:EMOTION|STYLE|TONE|MOOD|VOICE)\s*:[^\]\n]*\]{1,2}/gi, '')
-    .replace(/^\s*\((?:warm|soft|playful|flirty|shy|pout|excited|calm|serious|empathetic)[^)\n]{0,40}\)\s*/i, '')
+    .replace(/\[{1,2}\s*(?:EMOTION|STYLE|TONE|MOOD|VOICE)\s*:[^\]\n]*\]{1,2}(?!\()/gi, '')
+    .replace(inlineBareRegex, '')
+    .replace(/^\s*\((?:warm|soft|playful|flirty|shy|pout|excited|calm|serious|empathetic|whispering|smiling)[^)\n]{0,40}\)\s*/i, '')
     .replace(/^\s*(?:say|speak|read|deliver)\s+(?:this|the following)?\s*(?:in|with)\s+(?:a|an)\s+[^:\n]{3,80}:\s*/i, '')
     .replace(/(?:^|\s)(?:say|speak|read|deliver)\s+(?:this|the following)\s+(?:in|with)\s+(?:a|an)\s+[^:\n]{3,80}:\s*/gi, ' ');
 
   if (isPartialStream) {
-    text = text.replace(/\[{1,2}\s*(?:E(?:M(?:O(?:T(?:I(?:O(?:N)?)?)?)?)?)?|STYLE|TONE|MOOD|VOICE)?(?:\s*:[^\]\n]*)?$/i, '');
+    // Hold back incomplete trailing `[...` tag fragments so brackets never flicker mid-stream
+    text = text.replace(/\[{1,2}[a-zA-Z0-9_:\s-]{0,44}$/i, '');
   }
 
-  text = text.replace(/[ \t]{2,}/g, ' ').trimStart();
+  text = text.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trimStart();
 
   return {
     emotionStyle: detectedEmotion,
@@ -252,6 +275,159 @@ export function parseEmotionTaggedResponse(
 
 export function stripSpeechControlArtifacts(text: string): string {
   return parseEmotionTaggedResponse(text, false).cleanText;
+}
+
+export interface TranscriptValidationResult {
+  valid: boolean;
+  cleanedText: string;
+  reason?: 'empty' | 'too_short' | 'noise_only' | 'garbage';
+  clarifyPrompt?: string;
+}
+
+const VALID_SHORT_LATIN_WORDS = new Set([
+  'hi', 'hey', 'ok', 'yes', 'no', 'yo', 'ha', 'na', 'ki', 'ke', 'go', 'on', 'off', 'stop', 'wait'
+]);
+
+export function validateVoiceTranscript(
+  rawText: string,
+  langHint: RecognitionLanguage = 'auto'
+): TranscriptValidationResult {
+  const cleanedText = (rawText || '').replace(/\s+/g, ' ').trim();
+  if (!cleanedText) {
+    return {
+      valid: false,
+      cleanedText: '',
+      reason: 'empty',
+      clarifyPrompt:
+        langHint === 'bn-BD'
+          ? 'কিছু শুনতে পাইনি, আরেকটু স্পষ্ট করে বলো তো?'
+          : "I didn't catch anything clearly — could you say that again?"
+    };
+  }
+
+  // Strip punctuation/symbols to inspect core speech tokens
+  const core = cleanedText.replace(/[\s.,!?;:'"`~@#$%^&*()_+\-=\[\]{}<>\\/।—–]+/g, '');
+  if (!core) {
+    return {
+      valid: false,
+      cleanedText,
+      reason: 'noise_only',
+      clarifyPrompt:
+        langHint === 'bn-BD'
+          ? 'কথাটা স্পষ্ট বুঝতে পারিনি, আরেকবার বলবে?'
+          : "Sorry, I only caught background noise. Could you repeat that?"
+    };
+  }
+
+  // Pure filler vocalizations
+  if (/^(uh+|um+|hmm+|hm+|ah+|eh+|oh+|err+|mm+|আহ+|উম+|হুম+)$/i.test(core)) {
+    return {
+      valid: false,
+      cleanedText,
+      reason: 'noise_only',
+      clarifyPrompt:
+        langHint === 'bn-BD'
+          ? 'হুম, বলো—আমি শুনছি, কী বলতে চাইছিলে?'
+          : "I'm listening — go ahead whenever you're ready."
+    };
+  }
+
+  // Single character or repeated single letter noise (e.g., "a", "kkk", "www")
+  const hasNonLatin = /[^\u0000-\u007F]/.test(core);
+  if (!hasNonLatin) {
+    if (core.length <= 2 && !VALID_SHORT_LATIN_WORDS.has(core.toLowerCase())) {
+      return {
+        valid: false,
+        cleanedText,
+        reason: 'too_short',
+        clarifyPrompt: "I missed part of what you said — could you repeat that briefly?"
+      };
+    }
+    if (/^(.)\1{2,}$/i.test(core)) {
+      return {
+        valid: false,
+        cleanedText,
+        reason: 'garbage',
+        clarifyPrompt: "That sounded a bit unclear — could you say that again?"
+      };
+    }
+  } else if (core.length === 1 && !/^(হ|ন|ক)$/.test(core)) {
+    return {
+      valid: false,
+      cleanedText,
+      reason: 'too_short',
+      clarifyPrompt: 'কথাটা পুরোপুরি আসেনি, আরেকবার বলবে?'
+    };
+  }
+
+  return {
+    valid: true,
+    cleanedText
+  };
+}
+
+/**
+ * Reads brief recent turns from sibling conversation modes (Text Chat <-> Voice Sessions)
+ * strictly for conversational continuity without merging UI lists or storage keys.
+ */
+export function buildCrossModeContextHint(
+  currentMode: 'text' | 'voice' | 'dashboard',
+  maxTurns = 4
+): string {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    const snippets: Array<{ ts: number; label: string; text: string }> = [];
+
+    if (currentMode !== 'text') {
+      const rawChat = window.localStorage.getItem('zuzu_chat_history_v2');
+      if (rawChat) {
+        const parsed = JSON.parse(rawChat);
+        if (Array.isArray(parsed)) {
+          for (const msg of parsed.slice(-maxTurns)) {
+            if (!msg || typeof msg.text !== 'string' || String(msg.id || '').startsWith('seed-')) continue;
+            const clean = stripSpeechControlArtifacts(msg.text).replace(/\s+/g, ' ').trim();
+            if (!clean) continue;
+            snippets.push({
+              ts: Number(msg.timestamp) || 0,
+              label: msg.sender === 'user' ? 'User (text chat)' : 'Assistant (text chat)',
+              text: clean.slice(0, 180)
+            });
+          }
+        }
+      }
+    }
+
+    if (currentMode === 'text' || currentMode === 'dashboard') {
+      const rawVoice = window.localStorage.getItem('zuzu_voice_sessions_v2');
+      if (rawVoice) {
+        const sessions = JSON.parse(rawVoice);
+        if (Array.isArray(sessions) && sessions.length > 0) {
+          const latest = sessions[0];
+          const msgs = Array.isArray(latest?.messages) ? latest.messages.slice(-maxTurns) : [];
+          for (const msg of msgs) {
+            if (!msg || typeof msg.text !== 'string') continue;
+            const clean = stripSpeechControlArtifacts(msg.text).replace(/\s+/g, ' ').trim();
+            if (!clean) continue;
+            snippets.push({
+              ts: Number(msg.timestamp) || 0,
+              label: msg.sender === 'user' ? 'User (voice)' : 'Assistant (voice)',
+              text: clean.slice(0, 180)
+            });
+          }
+        }
+      }
+    }
+
+    if (snippets.length === 0) return '';
+    snippets.sort((a, b) => a.ts - b.ts);
+    const recent = snippets.slice(-maxTurns);
+    return (
+      '\n\nCROSS-MODE CONVERSATION CONTINUITY (recent turns from your other mode with this user—stay consistent if referenced, do not repeat unless asked):\n' +
+      recent.map((s) => `- ${s.label}: ${s.text}`).join('\n')
+    );
+  } catch {
+    return '';
+  }
 }
 
 export function inferEmotionFromContext(

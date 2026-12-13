@@ -50,6 +50,11 @@ function emitMicLevel(level: number) {
 
 function resolveRecognitionLanguage(lang: RecognitionLanguage): string {
   if (lang && lang !== 'auto') return lang;
+  return 'auto';
+}
+
+function resolveWebSpeechLanguage(lang: RecognitionLanguage): string {
+  if (lang && lang !== 'auto') return lang;
   if (typeof navigator !== 'undefined') {
     const navLang = (navigator.language || '').toLowerCase();
     if (navLang.startsWith('bn')) return 'bn-BD';
@@ -221,11 +226,11 @@ async function startCloudAudioRecordingFallback(params: {
               silentTicks = 0;
             } else if (heardSpeech) {
               silentTicks++;
-              if (silentTicks >= 8) {
+              if (silentTicks >= 5) {
                 stopRecording();
               }
             }
-          }, 120);
+          }, 110);
         }
       } catch {}
 
@@ -539,8 +544,8 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
           await nativePlugin.addListener('nativeSpeechEnd', () => {
             if (isStale() || switchedToFallback) return;
             if (endGraceTimer) clearTimeout(endGraceTimer);
-            // Process promptly once speech ends instead of stalling 3.5s
-            const waitMs = latestTranscript.trim().length > 0 ? 600 : 1200;
+            // Process promptly once speech ends instead of stalling
+            const waitMs = latestTranscript.trim().length > 0 ? 180 : 650;
             endGraceTimer = setTimeout(() => {
               endGraceTimer = null;
               if (!completed && !isStale() && !switchedToFallback) {
@@ -596,7 +601,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
         if (!started && !completed && !isStale()) {
           void switchToCloudFallback();
         }
-      }, 3500);
+      }, 2200);
 
       await nativePlugin.startNativeSpeech({ language: resolvedLang });
       if (isStale()) {
@@ -665,7 +670,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
   const recognition = new SpeechRecognitionClass();
   recognition.continuous = false;
   recognition.interimResults = true;
-  recognition.lang = resolvedLang;
+  recognition.lang = resolveWebSpeechLanguage(language);
 
   const webController: VoiceCaptureController = {
     stop: () => {

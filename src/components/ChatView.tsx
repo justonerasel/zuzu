@@ -24,7 +24,9 @@ import {
   PendingReminderClarification,
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
-import { parseEmotionTaggedResponse } from '../utils/conversationEngine';
+import { parseEmotionTaggedResponse, stripSpeechControlArtifacts } from '../utils/conversationEngine';
+import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
+import { SmartActionBanner } from './SmartActionBanner';
 import { MarkdownMessage } from './MarkdownMessage';
 
 function classifyAssistantCard(msg: ChatMessage): {
@@ -84,6 +86,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [apiErrorBanner, setApiErrorBanner] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingPhoneAction | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -196,17 +199,24 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
     }
     pendingClarificationRef.current = null;
 
-    // 3. Check Smart Notebook & Smart Reminder NL CRUD commands in text chat
+    // 3. Check Smart Notebook, Smart Reminder & Safe Phone Action commands in text chat
     const actionIntent = await detectVoiceActionIntentSmart(text, settings.customGeminiApiKey);
     if (
       actionIntent.hasActionIntent &&
       (actionIntent.intentType === 'save_note' ||
         actionIntent.intentType === 'manage_note' ||
         actionIntent.intentType === 'manage_reminder' ||
-        actionIntent.intentType === 'clarify_reminder')
+        actionIntent.intentType === 'clarify_reminder' ||
+        actionIntent.intentType === 'call_phone' ||
+        actionIntent.intentType === 'youtube_play' ||
+        actionIntent.intentType === 'send_message')
     ) {
       if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
         pendingClarificationRef.current = actionIntent.pendingClarification;
+      }
+      if (actionIntent.requiresConfirmation) {
+        const builtAction = buildPendingActionFromIntent(actionIntent, /[\u0980-\u09FF]/.test(text));
+        if (builtAction) setPendingAction(builtAction);
       }
       const assistantMsg: ChatMessage = {
         id: `chat-ai-${Date.now() + 1}`,
@@ -266,6 +276,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         settings,
         memories: activeMemories,
         isVoiceMode: false,
+        contextMode: 'text',
         signal: controller.signal,
         onDelta: (accumulated) => {
           if (!controller.signal.aborted) {
@@ -324,7 +335,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
   };
 
   const handleCopyText = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
+    navigator.clipboard.writeText(stripSpeechControlArtifacts(text));
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   };
@@ -542,6 +553,24 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
           </button>
         </div>
       )}
+
+      <SmartActionBanner
+        action={pendingAction}
+        onDismiss={() => setPendingAction(null)}
+        onExecuted={(statusMessage) => {
+          const noteMsg: ChatMessage = {
+            id: `chat-ai-${Date.now() + 2}`,
+            conversation_type: 'text',
+            sender: 'assistant',
+            text: statusMessage,
+            timestamp: Date.now(),
+            voiceIdentity: settings.activeIdentity,
+            personality: settings.activePersonality
+          };
+          saveChatMessage(noteMsg);
+          setMessages(prev => [...prev, noteMsg]);
+        }}
+      />
 
       {/* Multi-Line Auto-Growing Input Field Area */}
       <form

@@ -284,6 +284,7 @@ export default function App() {
   const handleSelectTab = (tab: ActiveTab) => {
     if (tab === 'voice') {
       // Stop any Dashboard-inline voice capture before entering full Voice Mode
+      window.dispatchEvent(new CustomEvent('zuzu-dashboard-voice-stop'));
       if (activeTab !== 'voice') {
         setIsVoiceMinimized(false);
       }
@@ -467,6 +468,7 @@ export default function App() {
         isVoiceActive={Boolean(isVoiceSessionLive || isVoiceMinimized)}
         onMicClick={() => {
           resumeAudioContextOnGesture();
+          window.dispatchEvent(new CustomEvent('zuzu-dashboard-voice-stop'));
           if (activeTab === 'voice') {
             window.dispatchEvent(new CustomEvent('zuzu-voice-orb-toggle'));
           } else if (isVoiceMinimized || isVoiceSessionLive) {

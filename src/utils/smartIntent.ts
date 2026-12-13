@@ -74,19 +74,31 @@ export async function detectVoiceActionIntentSmart(
   rawTranscript: string,
   apiKey?: string
 ): Promise<VoiceActionIntentResult> {
-  // The classic detector saves reminders by itself, so it must not run first for reminder requests
-  const fallback = (): VoiceActionIntentResult => detectVoiceActionIntent(rawTranscript);
   const text = (rawTranscript || '').trim();
-  if (!text || !apiKey || !looksLikeReminderCreation(text)) return fallback();
+  if (!text) {
+    return { hasActionIntent: false, intentType: 'none', spokenConfirmation: '' };
+  }
+
+  // Fast deterministic path first: avoid any network delay when classic parser resolves cleanly
+  if (!looksLikeReminderCreation(text)) {
+    return detectVoiceActionIntent(text);
+  }
+
+  const fastLocal = detectVoiceActionIntent(text);
+  if (fastLocal.hasActionIntent && fastLocal.intentType === 'manage_reminder') {
+    return fastLocal;
+  }
+
+  if (!apiKey) return fastLocal;
 
   try {
     const now = new Date();
-    const out = await generateGeminiJson({ apiKey, prompt: buildPrompt(toEnDigits(text), now), timeoutMs: 8000 });
-    if (!out || out.is_reminder !== true) return fallback();
+    const out = await generateGeminiJson({ apiKey, prompt: buildPrompt(toEnDigits(text), now), timeoutMs: 3500 });
+    if (!out || out.is_reminder !== true) return fastLocal;
 
     const bn = out.language === 'bn' || /[\u0980-\u09FF]/.test(text);
     const title = String(out.title || '').trim();
-    if (!title) return fallback();
+    if (!title) return fastLocal;
 
     const recurrence: ReminderRecurrence =
       out.recurrence === 'daily' || out.recurrence === 'weekly' || out.recurrence === 'weekday' ? out.recurrence : 'none';
@@ -143,6 +155,6 @@ export async function detectVoiceActionIntentSmart(
         : `Done! I set a reminder for ${label}: "${saved.reminder.title}".`
     };
   } catch {
-    return fallback();
+    return fastLocal;
   }
 }

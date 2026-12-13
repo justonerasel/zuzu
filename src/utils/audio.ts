@@ -21,6 +21,7 @@ let currentGeminiVolume = 1.0;
 let ttsAbortController: AbortController | null = null;
 let activeFallbackMuteHandler: (() => void) | null = null;
 let speakingMuted = false;
+let activeStreamTtsAbort: AbortController | null = null;
 
 // Audio context for subtle UI sound effects
 let audioCtx: AudioContext | null = null;
@@ -196,6 +197,13 @@ export function stopSpeaking(): void {
       ttsAbortController.abort();
     } catch {}
     ttsAbortController = null;
+  }
+
+  if (activeStreamTtsAbort) {
+    try {
+      activeStreamTtsAbort.abort();
+    } catch {}
+    activeStreamTtsAbort = null;
   }
 
   if (mutedSilentTimer) {
@@ -523,6 +531,286 @@ async function speakWithGeminiVoice(params: {
       ttsAbortController = null;
     }
   }
+}
+
+export interface StreamingTtsSession {
+  pushText: (accumulatedText: string, emotionHint?: EmotionStyleId) => void;
+  finish: (finalText: string, emotionHint?: EmotionStyleId) => Promise<void>;
+  cancel: () => void;
+}
+
+/**
+ * Pipelined Streaming TTS Session:
+ * Starts synthesizing Sentence 1 via Gemini TTS as soon as the first natural clause/sentence
+ * arrives from the streaming LLM, cutting first-audio wait time without sacrificing voice quality.
+ */
+export function createStreamingTtsSession(options: {
+  voiceIdentity: VoiceIdentity;
+  voiceName?: string;
+  customGeminiKey?: string;
+  personality?: PersonalityId;
+  gfIntensity?: GfIntensity;
+  languageHint?: string;
+  speechRate?: number;
+  volume?: number;
+  onStart?: () => void;
+  onFirstAudio?: () => void;
+  onEnd?: () => void;
+}): StreamingTtsSession {
+  stopSpeaking();
+  const seq = speechGenerationSeq;
+  const geminiKey = (options.customGeminiKey || '').trim();
+  const safeRate = Math.max(0.75, Math.min(1.5, options.speechRate ?? 1.0));
+  const safeVolume = Math.max(0, Math.min(1, options.volume ?? 1.0));
+  const personality = options.personality || 'Normal';
+  const gfIntensity = options.gfIntensity || 'sweet';
+
+  const controller = new AbortController();
+  activeStreamTtsAbort = controller;
+
+  let cancelled = false;
+  let finishedPushing = false;
+  let committedLength = 0;
+  let startedOnce = false;
+  let endedOnce = false;
+  let detectedEmotion: EmotionStyleId = 'neutral';
+  let latestCleanBuffer = '';
+
+  const chunkTasks: Array<{ text: string; promise: Promise<Blob | null> }> = [];
+  let playbackRunning = false;
+  let playbackResolve: (() => void) | null = null;
+  let playbackPromise: Promise<void> | null = null;
+
+  const fireStartOnce = () => {
+    if (startedOnce || cancelled || seq !== speechGenerationSeq) return;
+    startedOnce = true;
+    options.onFirstAudio?.();
+    options.onStart?.();
+  };
+
+  const fireEndOnce = () => {
+    if (endedOnce) return;
+    endedOnce = true;
+    if (activeStreamTtsAbort === controller) {
+      activeStreamTtsAbort = null;
+    }
+    if (!cancelled && seq === speechGenerationSeq) {
+      options.onEnd?.();
+    }
+  };
+
+  const buildStyleForChunk = (sampleText: string): string => {
+    const resolvedEmotion =
+      detectedEmotion !== 'neutral'
+        ? detectedEmotion
+        : inferEmotionFromContext(sampleText, personality, gfIntensity);
+    const lang = detectSpeechLocale(sampleText, options.languageHint);
+    return resolveTtsStylePrompt({
+      emotionStyle: resolvedEmotion,
+      text: sampleText,
+      personality,
+      voiceIdentity: options.voiceIdentity,
+      gfIntensity,
+      languageHint: lang
+    });
+  };
+
+  const voiceName =
+    (options.voiceName || '').split(/[\s(]/)[0] ||
+    (options.voiceIdentity === 'male' ? 'Orus' : 'Kore');
+
+  const enqueueChunk = (chunkText: string) => {
+    const cleanedChunk = cleanTextForSpeech(chunkText);
+    if (!cleanedChunk || !geminiKey || cancelled || seq !== speechGenerationSeq) return;
+    const stylePrompt = buildStyleForChunk(cleanedChunk);
+    const promise = directGeminiSpeechGenerate({
+      apiKey: geminiKey,
+      text: cleanedChunk,
+      voiceName,
+      stylePrompt,
+      signal: controller.signal
+    }).catch(() => null);
+    chunkTasks.push({ text: cleanedChunk, promise });
+    if (!playbackRunning) {
+      startPlaybackLoop();
+    }
+  };
+
+  const startPlaybackLoop = () => {
+    if (playbackRunning) return;
+    playbackRunning = true;
+    playbackPromise = (async () => {
+      let idx = 0;
+      let fallbackNeededFromIdx = -1;
+
+      while (true) {
+        if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
+        if (idx >= chunkTasks.length) {
+          if (finishedPushing) break;
+          await new Promise((r) => setTimeout(r, 35));
+          continue;
+        }
+
+        const task = chunkTasks[idx];
+        const blob = await task.promise;
+        if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
+
+        if (!blob) {
+          if (!startedOnce) {
+            fallbackNeededFromIdx = idx;
+          }
+          break;
+        }
+
+        const res = await playGeminiClip(blob, seq, safeRate, safeVolume, fireStartOnce);
+        if (res === 'stopped') break;
+        if (res === 'failed') {
+          if (!startedOnce) fallbackNeededFromIdx = idx;
+          break;
+        }
+        idx += 1;
+      }
+
+      if (fallbackNeededFromIdx >= 0 && !cancelled && seq === speechGenerationSeq) {
+        const remaining = [
+          chunkTasks.slice(fallbackNeededFromIdx).map((t) => t.text).join(' '),
+          latestCleanBuffer.slice(committedLength).trim()
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        if (remaining) {
+          await speakWithDeviceFallback({
+            text: remaining,
+            voiceIdentity: options.voiceIdentity,
+            emotionStyle: detectedEmotion,
+            languageHint: detectSpeechLocale(remaining, options.languageHint),
+            speechRate: safeRate,
+            volume: safeVolume,
+            seq,
+            onStart: fireStartOnce,
+            onEnd: fireEndOnce,
+            onError: fireEndOnce
+          });
+          playbackRunning = false;
+          playbackResolve?.();
+          return;
+        }
+      }
+
+      playbackRunning = false;
+      fireEndOnce();
+      playbackResolve?.();
+    })();
+  };
+
+  return {
+    pushText(accumulatedText: string, emotionHint?: EmotionStyleId) {
+      if (cancelled || finishedPushing || seq !== speechGenerationSeq) return;
+      const parsed = parseEmotionTaggedResponse(accumulatedText, true);
+      if (emotionHint && emotionHint !== 'neutral') {
+        detectedEmotion = emotionHint;
+      } else if (parsed.emotionStyle !== 'neutral') {
+        detectedEmotion = parsed.emotionStyle;
+      }
+
+      latestCleanBuffer = parsed.cleanText;
+      if (!geminiKey) return;
+
+      const uncommitted = latestCleanBuffer.slice(committedLength);
+      if (uncommitted.length < 22) return;
+
+      // Look for first complete sentence boundary
+      const boundaryMatch = uncommitted.match(/[.!?\u0964\u2026\n](?:\s+|$)/);
+      if (boundaryMatch && boundaryMatch.index !== undefined) {
+        const endIdx = boundaryMatch.index + boundaryMatch[0].length;
+        const candidate = uncommitted.slice(0, endIdx).trim();
+        if (candidate.length >= 14) {
+          committedLength += endIdx;
+          enqueueChunk(candidate);
+          return;
+        }
+      }
+
+      // If first chunk is long without sentence punctuation, flush at clause comma/dash after 95 chars
+      if (chunkTasks.length === 0 && uncommitted.length >= 95) {
+        const clauseMatch = uncommitted.slice(0, 140).match(/^(.{45,135}[,;:\u2014-])\s+/);
+        if (clauseMatch) {
+          const endIdx = clauseMatch[0].length;
+          const candidate = uncommitted.slice(0, endIdx).trim();
+          committedLength += endIdx;
+          enqueueChunk(candidate);
+        }
+      }
+    },
+
+    async finish(finalText: string, emotionHint?: EmotionStyleId): Promise<void> {
+      if (cancelled || seq !== speechGenerationSeq) return;
+      finishedPushing = true;
+
+      const parsed = parseEmotionTaggedResponse(finalText, false);
+      if (emotionHint && emotionHint !== 'neutral') {
+        detectedEmotion = emotionHint;
+      } else if (parsed.emotionStyle !== 'neutral') {
+        detectedEmotion = parsed.emotionStyle;
+      }
+
+      const fullClean = cleanTextForSpeech(parsed.cleanText);
+      latestCleanBuffer = fullClean;
+
+      if (!fullClean) {
+        fireEndOnce();
+        return;
+      }
+
+      // No Gemini key or no pipelined chunks yet: run standard speakText flow cleanly
+      if (!geminiKey || chunkTasks.length === 0) {
+        await speakText({
+          text: fullClean,
+          voiceIdentity: options.voiceIdentity,
+          voiceName: options.voiceName,
+          customGeminiKey: geminiKey,
+          emotionStyle: detectedEmotion,
+          personality,
+          gfIntensity,
+          languageHint: options.languageHint,
+          speechRate: safeRate,
+          volume: safeVolume,
+          onStart: fireStartOnce,
+          onEnd: fireEndOnce,
+          onError: fireEndOnce
+        });
+        return;
+      }
+
+      const tail = fullClean.slice(committedLength).trim();
+      if (tail) {
+        committedLength = fullClean.length;
+        for (const extraChunk of splitIntoSpeechChunks(tail)) {
+          enqueueChunk(extraChunk);
+        }
+      }
+
+      if (playbackPromise) {
+        await playbackPromise;
+      } else {
+        fireEndOnce();
+      }
+    },
+
+    cancel() {
+      cancelled = true;
+      finishedPushing = true;
+      try {
+        controller.abort();
+      } catch {}
+      if (activeStreamTtsAbort === controller) {
+        activeStreamTtsAbort = null;
+      }
+      stopSpeaking();
+      playbackResolve?.();
+    }
+  };
 }
 
 /**

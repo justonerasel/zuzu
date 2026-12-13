@@ -6,8 +6,7 @@ import {
   Minimize2,
   AlertCircle,
   X,
-  History,
-  Send
+  History
 } from 'lucide-react';
 import { AppSettings, EmotionStyleId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
@@ -16,7 +15,7 @@ import {
   getDefaultGeminiVoiceForIdentity,
   resolveGeminiVoiceForSettings
 } from '../constants/personalities';
-import { parseEmotionTaggedResponse } from '../utils/conversationEngine';
+import { parseEmotionTaggedResponse, validateVoiceTranscript } from '../utils/conversationEngine';
 import {
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
@@ -24,11 +23,13 @@ import {
   resolvePendingReminderClarification
 } from '../utils/intentDetector';
 import {
+  createStreamingTtsSession,
   resumeAudioContextOnGesture,
   setSpeakingMuted,
   setVoiceModeQuiet,
   speakText,
-  stopSpeaking
+  stopSpeaking,
+  StreamingTtsSession
 } from '../utils/audio';
 import { saveVoiceSession, getMemories, saveMemory } from '../utils/storage';
 import {
@@ -38,7 +39,9 @@ import {
   openAndroidAppSettingsGuide
 } from '../utils/permission';
 import { MicrophonePermissionModal } from './MicrophonePermissionModal';
-import { executeConfirmedMessageIntent } from './NotesRemindersModal';
+import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
+import { SmartActionBanner } from './SmartActionBanner';
+import { beginVoiceTurnDiagnostics, markVoiceTurnStage } from '../utils/voiceDiagnostics';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { ParticleOrb, OrbState } from './ParticleOrb';
@@ -77,14 +80,13 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   const [lastSources, setLastSources] = useState<SearchSourceItem[]>([]);
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [micModalState, setMicModalState] = useState<MicrophonePermissionState>('prompt');
-  const [pendingMessageDraft, setPendingMessageDraft] = useState<{
-    recipient: string;
-    text: string;
-    app: 'messenger' | 'whatsapp' | 'sms';
-  } | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingPhoneAction | null>(null);
+  const [isSessionActive, setIsSessionActive] = useState(false);
 
   const captureControllerRef = useRef<VoiceCaptureController | null>(null);
   const aiAbortControllerRef = useRef<AbortController | null>(null);
+  const streamingTtsRef = useRef<StreamingTtsSession | null>(null);
+  const currentTurnDiagRef = useRef<string | null>(null);
   const pendingClarificationRef = useRef<PendingReminderClarification | null>(null);
   const suppressContinuousOnceRef = useRef(false);
   const isContinuousRef = useRef(true); // the conversation always continues until the person stops it
@@ -96,9 +98,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   const isCancelledRef = useRef(false);
   const isStartingRef = useRef(false);
   const isProcessingRef = useRef(false);
-  const emptyRetryCountRef = useRef(0);
   const continuousRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const emptyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleUserVoiceInputRef = useRef<(spokenText: string) => void>(() => {});
   const ensurePermissionAndStartRef = useRef<() => void>(() => {});
   const toggleOrbStateRef = useRef<() => void>(() => {});
@@ -122,10 +122,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           clearTimeout(continuousRestartTimerRef.current);
           continuousRestartTimerRef.current = null;
         }
-        if (emptyRetryTimerRef.current) {
-          clearTimeout(emptyRetryTimerRef.current);
-          emptyRetryTimerRef.current = null;
-        }
         if (captureControllerRef.current) {
           captureControllerRef.current.cancel();
           captureControllerRef.current = null;
@@ -146,10 +142,12 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         clearTimeout(continuousRestartTimerRef.current);
         continuousRestartTimerRef.current = null;
       }
-      if (emptyRetryTimerRef.current) {
-        clearTimeout(emptyRetryTimerRef.current);
-        emptyRetryTimerRef.current = null;
+      if (currentTurnDiagRef.current) {
+        markVoiceTurnStage(currentTurnDiagRef.current, 'turn_cancelled');
+        currentTurnDiagRef.current = null;
       }
+      streamingTtsRef.current?.cancel();
+      streamingTtsRef.current = null;
       aiAbortControllerRef.current?.abort();
       aiAbortControllerRef.current = null;
       captureControllerRef.current?.cancel();
@@ -210,18 +208,23 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       setIsListening(false);
       return;
     }
+    // Enforce single active mic session across Dashboard Inline Voice & Dedicated VoiceView
+    try {
+      window.dispatchEvent(new Event('zuzu-dashboard-voice-stop'));
+    } catch {}
+
     setHasError(false);
     setErrorNotice(null);
     isCancelledRef.current = false;
     suppressContinuousOnceRef.current = false;
+    setIsSessionActive(true);
+    setVoiceModeQuiet('voiceview', true);
     if (continuousRestartTimerRef.current) {
       clearTimeout(continuousRestartTimerRef.current);
       continuousRestartTimerRef.current = null;
     }
-    if (emptyRetryTimerRef.current) {
-      clearTimeout(emptyRetryTimerRef.current);
-      emptyRetryTimerRef.current = null;
-    }
+    streamingTtsRef.current?.cancel();
+    streamingTtsRef.current = null;
     stopSpeaking();
     setIsSpeaking(false);
     setIsProcessing(false);
@@ -238,6 +241,8 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     }
 
     const latestSettings = settingsRef.current;
+    const diagId = beginVoiceTurnDiagnostics('voice_view');
+    currentTurnDiagRef.current = diagId;
     let sessionEnded = false;
     try {
       setStatusMessage('Preparing microphone...');
@@ -262,44 +267,28 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           captureControllerRef.current = null;
           setIsListening(false);
           setTranscript(finalText);
+          markVoiceTurnStage(diagId, 'speech_end');
           if (!isCancelledRef.current && finalText.trim().length > 0) {
-            emptyRetryCountRef.current = 0;
             void handleUserVoiceInput(finalText.trim());
           } else {
+            markVoiceTurnStage(diagId, 'turn_cancelled', 'empty_result');
+            setIsSessionActive(false);
             setHasError(false);
             setErrorNotice(null);
             setStatusMessage("I didn't hear anything, tap to try again");
           }
         },
         onEmptyEnd: () => {
+          // Wait calmly in standby rather than blind-restarting SpeechRecognizer twice (eliminates double chimes)
           sessionEnded = true;
           captureControllerRef.current = null;
           setIsListening(false);
           setIsProcessing(false);
           isProcessingRef.current = false;
           setIsSpeaking(false);
-          if (
-            !isCancelledRef.current &&
-            !suppressContinuousOnceRef.current &&
-            !(typeof document !== 'undefined' && document.hidden) &&
-            emptyRetryCountRef.current < 2
-          ) {
-            emptyRetryCountRef.current += 1;
-            setHasError(false);
-            setErrorNotice(null);
-            setStatusMessage('Listening to your voice...');
-            emptyRetryTimerRef.current = setTimeout(() => {
-              emptyRetryTimerRef.current = null;
-              if (
-                !isCancelledRef.current &&
-                !suppressContinuousOnceRef.current &&
-                !(typeof document !== 'undefined' && document.hidden)
-              ) {
-                void startListening();
-              }
-            }, 650);
-          } else if (!isCancelledRef.current) {
-            emptyRetryCountRef.current = 0;
+          setIsSessionActive(false);
+          markVoiceTurnStage(diagId, 'turn_cancelled', 'empty_speech');
+          if (!isCancelledRef.current) {
             setHasError(false);
             setErrorNotice(null);
             setStatusMessage("I didn't hear anything, tap to try again");
@@ -437,14 +426,17 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     isStartingRef.current = false;
     isProcessingRef.current = false;
     suppressContinuousOnceRef.current = true;
-    emptyRetryCountRef.current = 0;
     if (continuousRestartTimerRef.current) {
       clearTimeout(continuousRestartTimerRef.current);
       continuousRestartTimerRef.current = null;
     }
-    if (emptyRetryTimerRef.current) {
-      clearTimeout(emptyRetryTimerRef.current);
-      emptyRetryTimerRef.current = null;
+    if (currentTurnDiagRef.current) {
+      markVoiceTurnStage(currentTurnDiagRef.current, 'turn_cancelled', 'user_cancel');
+      currentTurnDiagRef.current = null;
+    }
+    if (streamingTtsRef.current) {
+      streamingTtsRef.current.cancel();
+      streamingTtsRef.current = null;
     }
     if (aiAbortControllerRef.current) {
       aiAbortControllerRef.current.abort();
@@ -459,12 +451,13 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     setSpeakingMuted(false);
     isMutedRef.current = false;
     setIsMuted(false);
+    setIsSessionActive(false);
     setIsListening(false);
     setIsSpeaking(false);
     setIsProcessing(false);
     setHasError(false);
     setErrorNotice(null);
-    setPendingMessageDraft(null);
+    setPendingAction(null);
     setVoiceModeQuiet('voiceview', false);
     setStatusMessage('Voice interaction stopped.');
     onCancelSession?.();
@@ -477,8 +470,8 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     return () => window.removeEventListener('zuzu-voice-stop', onStop);
   }, []);
 
-  // Keep all app-generated UI/haptic/notification sounds muted while Voice Mode is active, and notify parent shell
-  const isVoiceConversationActive = isListening || isProcessing || isSpeaking || isMuted;
+  // Keep all app-generated UI/haptic/notification sounds muted across the ENTIRE active voice session (zero 320ms quiet gaps!)
+  const isVoiceConversationActive = isSessionActive || isListening || isProcessing || isSpeaking || isMuted;
   useEffect(() => {
     setVoiceModeQuiet('voiceview', isVoiceConversationActive);
     const liveStatus = isMuted
@@ -498,6 +491,32 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     isMutedRef.current = nextMuted;
     setIsMuted(nextMuted);
     setSpeakingMuted(nextMuted);
+  };
+
+  // Schedule continuous next listening turn cleanly
+  const scheduleNextListeningTurn = () => {
+    if (
+      isContinuousRef.current &&
+      !isCancelledRef.current &&
+      !suppressContinuousOnceRef.current &&
+      !(typeof document !== 'undefined' && document.hidden)
+    ) {
+      if (continuousRestartTimerRef.current) {
+        clearTimeout(continuousRestartTimerRef.current);
+      }
+      continuousRestartTimerRef.current = setTimeout(() => {
+        continuousRestartTimerRef.current = null;
+        if (
+          !isCancelledRef.current &&
+          !suppressContinuousOnceRef.current &&
+          !(typeof document !== 'undefined' && document.hidden)
+        ) {
+          void startListening();
+        }
+      }, 220);
+    } else {
+      setIsSessionActive(false);
+    }
   };
 
   // Speak response using expressive Gemini TTS or calibrated native/browser fallback
@@ -531,46 +550,32 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       volume: latestSettings.volume ?? 1.0,
       onStart: () => {
         if (isCancelledRef.current) return;
+        markVoiceTurnStage(currentTurnDiagRef.current, 'tts_first_audio');
         setIsSpeaking(true);
       },
       onEnd: () => {
+        markVoiceTurnStage(currentTurnDiagRef.current, 'tts_complete');
         setIsSpeaking(false);
         setStatusMessage('Listening finished.');
         onFinishCallback?.();
-
-        if (
-          isContinuousRef.current &&
-          !isCancelledRef.current &&
-          !suppressContinuousOnceRef.current &&
-          !(typeof document !== 'undefined' && document.hidden)
-        ) {
-          if (continuousRestartTimerRef.current) {
-            clearTimeout(continuousRestartTimerRef.current);
-          }
-          continuousRestartTimerRef.current = setTimeout(() => {
-            continuousRestartTimerRef.current = null;
-            if (
-              !isCancelledRef.current &&
-              !suppressContinuousOnceRef.current &&
-              !(typeof document !== 'undefined' && document.hidden)
-            ) {
-              void startListening();
-            }
-          }, 320);
-        }
+        scheduleNextListeningTurn();
       },
       onError: (err) => {
         console.warn('Speech playback error:', err);
+        markVoiceTurnStage(currentTurnDiagRef.current, 'turn_error', String(err?.message || 'playback error'));
         setIsSpeaking(false);
         setIsProcessing(false);
+        setIsSessionActive(false);
         setHasError(true);
         setErrorNotice(String(err?.message || err?.error || 'Audio playback failed.'));
         setStatusMessage('Audio error • Tap orb to retry');
       }
     }).catch((err: any) => {
       if (isCancelledRef.current) return;
+      markVoiceTurnStage(currentTurnDiagRef.current, 'turn_error', String(err?.message || 'playback failed'));
       setIsSpeaking(false);
       setIsProcessing(false);
+      setIsSessionActive(false);
       setHasError(true);
       setErrorNotice(String(err?.message || 'Audio playback failed.'));
       setStatusMessage('Audio error • Tap orb to retry');
@@ -581,6 +586,23 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   const handleUserVoiceInput = async (spokenText: string) => {
     if (!spokenText.trim() || isCancelledRef.current || isProcessingRef.current) return;
 
+    const latestSettings = settingsRef.current;
+    const currentId = activeIdentityRef.current;
+
+    // Validate transcript sanity before processing/calling LLM
+    const validation = validateVoiceTranscript(spokenText, latestSettings.recognitionLanguage);
+    if (!validation.valid) {
+      const clarify = validation.clarifyPrompt || "I didn't catch that clearly — could you say it again?";
+      setAiReplyText(clarify);
+      speakZuzuResponse(clarify, currentId);
+      return;
+    }
+
+    const cleanSpokenText = validation.cleanedText;
+    const diagId = currentTurnDiagRef.current || beginVoiceTurnDiagnostics('voice_view');
+    currentTurnDiagRef.current = diagId;
+    markVoiceTurnStage(diagId, 'transcript_validated');
+
     isProcessingRef.current = true;
     setHasError(false);
     setErrorNotice(null);
@@ -589,16 +611,13 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     setLastSources([]);
 
     try {
-      const currentId = activeIdentityRef.current;
-      const latestSettings = settingsRef.current;
-
       // 0. Check "Bye Zuzu" / "Sleep Zuzu" Standby Command
-      const sleepIntent = detectSleepStopIntent(spokenText, latestSettings.assistantNickname || 'Zuzu');
+      const sleepIntent = detectSleepStopIntent(cleanSpokenText, latestSettings.assistantNickname || 'Zuzu');
       if (sleepIntent.isSleepCommand) {
         suppressContinuousOnceRef.current = true;
         appendVoiceMessage({
           sender: 'user',
-          text: spokenText,
+          text: cleanSpokenText,
           timestamp: Date.now(),
           voiceIdentity: currentId
         });
@@ -611,6 +630,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         setIsProcessing(false);
         setAiReplyText(sleepIntent.confirmationSpoken);
         speakZuzuResponse(sleepIntent.confirmationSpoken, currentId, () => {
+          setIsSessionActive(false);
           setStatusMessage('Standby mode • Tap orb anytime');
         });
         return;
@@ -696,22 +716,27 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         return;
       }
 
-      // 1.2 Natural Language Voice Command Action Intents (Apps, Notes CRUD, Reminders Lifecycle, Messages)
-      const actionIntent = await detectVoiceActionIntentSmart(spokenText, settingsRef.current.customGeminiApiKey);
+      // 1.2 Natural Language Voice Command Action Intents (Apps, Notes, Reminders, Calls, YouTube, Messages)
+      const actionIntent = await detectVoiceActionIntentSmart(cleanSpokenText, settingsRef.current.customGeminiApiKey);
       if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
         if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
           pendingClarificationRef.current = actionIntent.pendingClarification;
         }
-        if (actionIntent.requiresConfirmation && actionIntent.messageDraft) {
-          setPendingMessageDraft(actionIntent.messageDraft);
+        if (actionIntent.requiresConfirmation) {
+          const built = buildPendingActionFromIntent(actionIntent, /[\u0980-\u09FF]/.test(cleanSpokenText));
+          setPendingAction(built);
+          if (built) {
+            // Pause continuous restart until user confirms or cancels banner action if needed, or keep listening cleanly
+            suppressContinuousOnceRef.current = true;
+          }
         } else {
-          setPendingMessageDraft(null);
+          setPendingAction(null);
         }
 
         appendVoiceMessage({
           sender: 'user',
-          text: spokenText,
+          text: cleanSpokenText,
           timestamp: Date.now(),
           voiceIdentity: currentId
         });
@@ -731,33 +756,34 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       }
 
       // Case C: Standard Voice Query / Conversation / Live Internet Search
-      appendVoiceMessage({
-        sender: 'user',
-        text: spokenText,
-        timestamp: Date.now(),
-        voiceIdentity: currentId
-      });
-
-      const session = sessionRef.current;
-      const historyContext = (session?.messages || []).map(m => ({
+      // Collect prior history BEFORE appending current turn so user message is NEVER duplicated
+      const priorSession = sessionRef.current;
+      const priorHistoryContext = (priorSession?.messages || []).map(m => ({
         sender: m.sender,
         text: m.text,
         usedRealtimeSearch: m.usedRealtimeSearch
       }));
 
+      appendVoiceMessage({
+        sender: 'user',
+        text: cleanSpokenText,
+        timestamp: Date.now(),
+        voiceIdentity: currentId
+      });
+
       const activeMemories = latestSettings.memoryEnabled ? getMemories() : [];
 
       if (latestSettings.memoryEnabled) {
-        const lowerVoice = spokenText.toLowerCase().trim();
+        const lowerVoice = cleanSpokenText.toLowerCase().trim();
         if (
           lowerVoice.startsWith('remember that') ||
           lowerVoice.startsWith('remember this') ||
           lowerVoice.startsWith('remember:') ||
           lowerVoice.startsWith('please remember') ||
-          /মনে রেখো/i.test(spokenText) ||
-          /মনে রাখবা/i.test(spokenText)
+          /মনে রেখো/i.test(cleanSpokenText) ||
+          /মনে রাখবা/i.test(cleanSpokenText)
         ) {
-          const memoryContent = spokenText
+          const memoryContent = cleanSpokenText
             .replace(/^(remember that|remember this|remember:|please remember|মনে রেখো|মনে রাখবা)\s*:?/i, '')
             .trim();
           if (memoryContent) {
@@ -777,26 +803,78 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       const controller = new AbortController();
       aiAbortControllerRef.current = controller;
 
+      // Start pipelined streaming TTS session so Sentence 1 synthesizes immediately while LLM streams
+      const resolvedVoice = resolveGeminiVoiceForSettings(latestSettings.geminiVoiceName, currentId);
+      const voiceName =
+        resolvedVoice.gender === currentId
+          ? resolvedVoice.id
+          : getDefaultGeminiVoiceForIdentity(currentId).id;
+
+      let ttsStartedPlaying = false;
+      const streamingTts = createStreamingTtsSession({
+        voiceIdentity: currentId,
+        voiceName,
+        customGeminiKey: latestSettings.customGeminiApiKey,
+        personality: latestSettings.activePersonality,
+        gfIntensity: latestSettings.gfIntensity,
+        languageHint: latestSettings.recognitionLanguage,
+        speechRate: latestSettings.speechRate,
+        volume: latestSettings.volume ?? 1.0,
+        onFirstAudio: () => {
+          markVoiceTurnStage(diagId, 'tts_first_audio');
+        },
+        onStart: () => {
+          if (isCancelledRef.current) return;
+          ttsStartedPlaying = true;
+          setIsProcessing(false);
+          setIsSpeaking(true);
+          setStatusMessage(`Speaking as ${VOICE_IDENTITIES[currentId].name}...`);
+        },
+        onEnd: () => {
+          markVoiceTurnStage(diagId, 'tts_complete');
+          streamingTtsRef.current = null;
+          setIsSpeaking(false);
+          setStatusMessage('Listening finished.');
+          scheduleNextListeningTurn();
+        }
+      });
+      streamingTtsRef.current = streamingTts;
+
+      let recordedFirstToken = false;
       const aiResult = await streamUnifiedAiChat({
-        messages: [...historyContext, { sender: 'user', text: spokenText }],
+        messages: [...priorHistoryContext, { sender: 'user', text: cleanSpokenText }],
         settings: latestSettings,
         memories: activeMemories,
         isVoiceMode: true,
+        contextMode: 'voice',
         signal: controller.signal,
         onDelta: (accumulated) => {
           if (!controller.signal.aborted && !isCancelledRef.current) {
+            if (!recordedFirstToken) {
+              recordedFirstToken = true;
+              markVoiceTurnStage(diagId, 'llm_first_token');
+            }
             setAiReplyText(accumulated);
+            streamingTts.pushText(accumulated);
           }
         }
       });
 
+      markVoiceTurnStage(diagId, 'llm_complete');
+
       if (controller.signal.aborted || isCancelledRef.current) {
+        streamingTts.cancel();
+        streamingTtsRef.current = null;
         setIsProcessing(false);
         return;
       }
 
       if (aiResult.isError) {
+        streamingTts.cancel();
+        streamingTtsRef.current = null;
+        markVoiceTurnStage(diagId, 'turn_error', aiResult.reply);
         setIsProcessing(false);
+        setIsSessionActive(false);
         setHasError(true);
         setErrorNotice(aiResult.reply);
         setStatusMessage('Gemini API error • Tap orb to retry');
@@ -826,14 +904,22 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
 
       setIsProcessing(false);
       setAiReplyText(aiReply);
+      if (!ttsStartedPlaying) {
+        setIsSpeaking(true);
+        setStatusMessage(`Speaking as ${VOICE_IDENTITIES[currentId].name}...`);
+      }
 
-      speakZuzuResponse(aiReply, currentId, undefined, resolvedEmotion);
+      await streamingTts.finish(aiReply, resolvedEmotion);
     } catch (err: any) {
       if (err?.name === 'AbortError' || isCancelledRef.current) {
         setIsProcessing(false);
         return;
       }
+      streamingTtsRef.current?.cancel();
+      streamingTtsRef.current = null;
+      markVoiceTurnStage(diagId, 'turn_error', err?.message || 'voice failed');
       setIsProcessing(false);
+      setIsSessionActive(false);
       setHasError(true);
       setErrorNotice(err?.message || 'Failed to get AI voice response.');
       setStatusMessage('Error • Tap orb to retry');
@@ -850,7 +936,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     if (isListening || isSpeaking || isProcessing || isStartingRef.current || captureControllerRef.current !== null) {
       handleCancel();
     } else {
-      emptyRetryCountRef.current = 0;
       void ensurePermissionAndStart();
     }
   };
@@ -904,7 +989,6 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
               ) {
                 handleCancel();
               } else {
-                emptyRetryCountRef.current = 0;
                 void ensurePermissionAndStart();
               }
             }}
@@ -931,35 +1015,16 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           </p>
         </div>
 
-        {/* Pending Message Confirmation Banner */}
-        {pendingMessageDraft && (
-          <div className="w-full max-w-sm mt-2.5 p-3 bg-purple-50 border border-purple-200 rounded-2xl shadow-sm flex items-center justify-between gap-2">
-            <div className="min-w-0 text-xs text-purple-900">
-              <div className="text-[10px] font-bold uppercase text-purple-600">
-                {pendingMessageDraft.app} Draft to {pendingMessageDraft.recipient}
-              </div>
-              <div className="truncate font-medium">"{pendingMessageDraft.text}"</div>
-            </div>
-            <div className="flex items-center gap-1.5 flex-shrink-0">
-              <button
-                onClick={() => {
-                  executeConfirmedMessageIntent(pendingMessageDraft);
-                  setPendingMessageDraft(null);
-                }}
-                className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1"
-              >
-                <Send className="w-3 h-3" />
-                <span>Send</span>
-              </button>
-              <button
-                onClick={() => setPendingMessageDraft(null)}
-                className="px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-600 text-xs font-bold"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
+        {/* Pending Smart Phone Action Confirmation Banner (Calls, YouTube, Messages) */}
+        <div className="w-full max-w-sm">
+          <SmartActionBanner
+            action={pendingAction}
+            onDismiss={() => setPendingAction(null)}
+            onExecuted={(statusMessage) => {
+              setAiReplyText(statusMessage);
+            }}
+          />
+        </div>
 
         {errorNotice && (
           <div className="mt-3 p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs space-y-2 max-w-sm w-full">

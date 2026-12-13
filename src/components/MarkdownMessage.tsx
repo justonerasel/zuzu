@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
 import { getNativeZuzuPlugin } from '../utils/permission';
+import { parseEmotionTaggedResponse } from '../utils/conversationEngine';
 
 interface MarkdownMessageProps {
   text: string;
@@ -167,7 +168,8 @@ const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, cod
 };
 
 export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ text, isStreaming }) => {
-  const normalized = String(text || '').replace(/\r\n/g, '\n');
+  const sanitized = parseEmotionTaggedResponse(String(text || ''), Boolean(isStreaming)).cleanText;
+  const normalized = sanitized.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
   const blocks: React.ReactNode[] = [];
 

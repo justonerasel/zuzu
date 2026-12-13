@@ -29,6 +29,7 @@ import { getVoiceSessions, deleteVoiceSession, clearVoiceHistory } from '../util
 import { speakText, stopSpeaking, playHapticSound } from '../utils/audio';
 import { getNativeZuzuPlugin } from '../utils/permission';
 import { formatSourcePublicationTime } from '../utils/sourceFormat';
+import { stripSpeechControlArtifacts } from '../utils/conversationEngine';
 
 interface HistoryViewProps {
   settings: AppSettings;
@@ -108,7 +109,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ settings }) => {
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
     const matchesTitle = session.title.toLowerCase().includes(q);
-    const matchesContent = session.messages.some(m => m.text.toLowerCase().includes(q));
+    const matchesContent = session.messages.some(m =>
+      stripSpeechControlArtifacts(m.text).toLowerCase().includes(q)
+    );
     return matchesTitle || matchesContent;
   });
 
@@ -362,7 +365,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ settings }) => {
                           </div>
 
                           <p className="text-slate-200 text-xs italic">
-                            "{msg.text}"
+                            "{stripSpeechControlArtifacts(msg.text)}"
                           </p>
 
                           {!isUser && msg.sources && msg.sources.length > 0 && (

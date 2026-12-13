@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+
+const store = new Map<string, string>();
+const openedUrls: string[] = [];
+const nativeActions: Array<{ method: string; payload: any }> = [];
+
+const mockStorage = {
+  getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+  setItem: (k: string, v: string) => {
+    store.set(k, String(v));
+  },
+  removeItem: (k: string) => {
+    store.delete(k);
+  },
+  clear: () => {
+    store.clear();
+  },
+  key: (idx: number) => Array.from(store.keys())[idx] ?? null,
+  get length() {
+    return store.size;
+  }
+};
+
+const mockWindow: Record<string, any> = {
+  localStorage: mockStorage,
+  open: (url: string) => {
+    openedUrls.push(url);
+    return null;
+  },
+  dispatchEvent: () => true,
+  Capacitor: {
+    isNativePlatform: () => true,
+    Plugins: {
+      ZuzuNative: {
+        dialPhoneNumber: async (payload: any) => {
+          nativeActions.push({ method: 'dialPhoneNumber', payload });
+          return { opened: true, phoneNumber: payload.phoneNumber };
+        },
+        openYouTubeSearch: async (payload: any) => {
+          nativeActions.push({ method: 'openYouTubeSearch', payload });
+          return { opened: true, query: payload.query };
+        },
+        openMessagingDraft: async (payload: any) => {
+          nativeActions.push({ method: 'openMessagingDraft', payload });
+          return {
+            opened: true,
+            app: payload.app,
+            platformLimitationNote:
+              payload.app === 'messenger'
+                ? 'Meta Messenger does not allow third-party apps to silently auto-send messages. Tap Send inside Messenger.'
+                : ''
+          };
+        }
+      }
+    }
+  }
+};
+
+(globalThis as any).window = mockWindow;
+(globalThis as any).localStorage = mockStorage;
+if (typeof (globalThis as any).CustomEvent === 'undefined') {
+  (globalThis as any).CustomEvent = class MockCustomEvent {
+    type: string;
+    detail: any;
+    constructor(type: string, init?: { detail?: any }) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  };
+}
+
+async function run() {
+  const { GEMINI_TTS_CANDIDATES } = await import('../src/utils/apiConfig.ts');
+  const {
+    PROTECTED_VOICE_CONFIG,
+    verifyProtectedVoiceProfileIntegrity
+  } = await import('../src/constants/protectedVoiceProfile.ts');
+  const {
+    parseEmotionTaggedResponse,
+    stripSpeechControlArtifacts,
+    validateVoiceTranscript,
+    buildCrossModeContextHint
+  } = await import('../src/utils/conversationEngine.ts');
+  const { detectVoiceActionIntent } = await import('../src/utils/intentDetector.ts');
+  const {
+    buildPendingActionFromIntent,
+    executeConfirmedPhoneAction,
+    MESSENGER_HONEST_LIMITATION_EN
+  } = await import('../src/utils/actionSystem.ts');
+  const {
+    beginVoiceTurnDiagnostics,
+    markVoiceTurnStage,
+    getRecentVoiceDiagnostics,
+    summarizeVoiceLatencyMs
+  } = await import('../src/utils/voiceDiagnostics.ts');
+
+  let passed = 0;
+  const check = async (label: string, fn: () => void | Promise<void>) => {
+    await fn();
+    passed += 1;
+    console.log(`PASS: ${label}`);
+  };
+
+  await check('Protected voice personality, models, voices & 11 emotion styles remain intact', () => {
+    const report = verifyProtectedVoiceProfileIntegrity({ ttsCandidates: GEMINI_TTS_CANDIDATES });
+    assert.equal(report.ok, true, `Protected voice drift: ${report.failures.join('; ')}`);
+    assert.equal(PROTECTED_VOICE_CONFIG.primaryTtsModel, 'gemini-3.8-flash-tts');
+    assert.equal(PROTECTED_VOICE_CONFIG.fallbackTtsModel, 'gemini-3.8-flash-lite-tts');
+  });
+
+  await check('Leaked bare & prefixed emotion tags stripped cleanly while preserving markdown links', () => {
+    const p1 = parseEmotionTaggedResponse('[[EMOTION:romantic_flirty]] হ্যাঁ বলো জান, [Open BBC](https://bbc.com) দেখো!', false);
+    assert.equal(p1.emotionStyle, 'romantic_flirty');
+    assert.equal(p1.cleanText, 'হ্যাঁ বলো জান, [Open BBC](https://bbc.com) দেখো!');
+
+    const p2 = parseEmotionTaggedResponse('[[playful_teasing]] আরে তুমি তো দারুণ দুষ্টু! [warm_caring]', false);
+    assert.equal(p2.emotionStyle, 'playful_teasing');
+    assert.equal(p2.cleanText, 'আরে তুমি তো দারুণ দুষ্টু!');
+
+    const partialHold = parseEmotionTaggedResponse('[[playful_tea', true);
+    assert.equal(partialHold.cleanText, '');
+
+    assert.equal(
+      stripSpeechControlArtifacts('(softly) Say this in a warm tone: কেমন আছো তুমি?'),
+      'কেমন আছো তুমি?'
+    );
+  });
+
+  await check('Voice transcript validator rejects noise/empty/garbage and accepts valid short EN/BN words', () => {
+    assert.equal(validateVoiceTranscript('', 'auto').valid, false);
+    assert.equal(validateVoiceTranscript('... --- !!', 'auto').valid, false);
+    assert.equal(validateVoiceTranscript('ummm', 'auto').valid, false);
+    assert.equal(validateVoiceTranscript('kkk', 'auto').valid, false);
+    assert.equal(validateVoiceTranscript('a', 'en-US').valid, false);
+
+    assert.equal(validateVoiceTranscript('hi', 'en-US').valid, true);
+    assert.equal(validateVoiceTranscript('ok', 'en-US').valid, true);
+    assert.equal(validateVoiceTranscript('হ্যাঁ', 'bn-BD').valid, true);
+    assert.equal(validateVoiceTranscript('কী করছো জুজু?', 'bn-BD').valid, true);
+  });
+
+  await check('Cross-mode context hint bridges text chat and voice sessions without merging storage arrays', () => {
+    mockStorage.clear();
+    mockStorage.setItem(
+      'zuzu_chat_history_v2',
+      JSON.stringify([
+        { id: 'c1', sender: 'user', text: 'I have a dentist appointment at 5 PM', timestamp: 1000 },
+        { id: 'c2', sender: 'assistant', text: '[[EMOTION:warm_caring]] Got it, good luck!', timestamp: 1100 }
+      ])
+    );
+    mockStorage.setItem(
+      'zuzu_voice_sessions_v2',
+      JSON.stringify([
+        {
+          id: 'v1',
+          messages: [
+            { id: 'vm1', sender: 'user', text: 'Remind me what tea I like', timestamp: 2000 },
+            { id: 'vm2', sender: 'assistant', text: 'You love ginger tea.', timestamp: 2100 }
+          ]
+        }
+      ])
+    );
+
+    const voiceContext = buildCrossModeContextHint('voice', 4);
+    assert.match(voiceContext, /dentist appointment at 5 PM/);
+    assert.doesNotMatch(voiceContext, /\[\[EMOTION/);
+    assert.doesNotMatch(voiceContext, /ginger tea/);
+
+    const textContext = buildCrossModeContextHint('text', 4);
+    assert.match(textContext, /ginger tea/);
+    assert.doesNotMatch(textContext, /dentist appointment/);
+  });
+
+  await check('Smart phone actions: call_phone (ACTION_DIAL), youtube_play, and Messenger honest limitation', async () => {
+    nativeActions.length = 0;
+
+    // 1. Call with number -> requires confirmation + ACTION_DIAL
+    const callIntent = detectVoiceActionIntent('Call 01712345678');
+    assert.equal(callIntent.hasActionIntent, true);
+    assert.equal(callIntent.intentType, 'call_phone');
+    assert.equal(callIntent.requiresConfirmation, true);
+    const callAction = buildPendingActionFromIntent(callIntent, false);
+    assert.ok(callAction && callAction.kind === 'call_phone');
+    const callExec = await executeConfirmedPhoneAction(callAction);
+    assert.equal(callExec.ok, true);
+    assert.equal(nativeActions[0].method, 'dialPhoneNumber');
+    assert.equal(nativeActions[0].payload.phoneNumber, '01712345678');
+
+    // 2. Call without number -> asks politely instead of guessing or requesting Contacts permission
+    const ambiguousCall = detectVoiceActionIntent('Call Mom');
+    assert.equal(ambiguousCall.hasActionIntent, true);
+    assert.equal(ambiguousCall.intentType, 'call_phone');
+    assert.equal(Boolean(ambiguousCall.requiresConfirmation), false);
+    assert.match(ambiguousCall.spokenConfirmation, /number/i);
+
+    // 3. YouTube play -> requires confirmation + search query, never claims ad skip
+    const ytIntent = detectVoiceActionIntent('Play lo-fi chill beats on YouTube');
+    assert.equal(ytIntent.hasActionIntent, true);
+    assert.equal(ytIntent.intentType, 'youtube_play');
+    assert.equal(ytIntent.requiresConfirmation, true);
+    const ytAction = buildPendingActionFromIntent(ytIntent, false);
+    assert.ok(ytAction && ytAction.kind === 'youtube_play');
+    assert.match(ytAction.query.toLowerCase(), /lo-fi chill beats/);
+    const ytExec = await executeConfirmedPhoneAction(ytAction);
+    assert.equal(ytExec.ok, true);
+    assert.equal(nativeActions[1].method, 'openYouTubeSearch');
+
+    // 4. Messenger draft -> requires confirmation + honest platform limitation note
+    const msgIntent = detectVoiceActionIntent('Send message on Messenger to Rahim saying I reached home');
+    assert.equal(msgIntent.hasActionIntent, true);
+    assert.equal(msgIntent.intentType, 'send_message');
+    assert.equal(msgIntent.requiresConfirmation, true);
+    const msgAction = buildPendingActionFromIntent(msgIntent, false);
+    assert.ok(msgAction && msgAction.kind === 'send_message');
+    assert.equal(msgAction.limitationNote, MESSENGER_HONEST_LIMITATION_EN);
+    const msgExec = await executeConfirmedPhoneAction(msgAction);
+    assert.equal(msgExec.ok, true);
+    assert.equal(nativeActions[2].method, 'openMessagingDraft');
+  });
+
+  await check('Internal voice diagnostics record stages without touching UI state', () => {
+    const id = beginVoiceTurnDiagnostics('dashboard_inline');
+    markVoiceTurnStage(id, 'speech_end');
+    markVoiceTurnStage(id, 'llm_first_token');
+    markVoiceTurnStage(id, 'tts_first_request');
+    markVoiceTurnStage(id, 'tts_first_audio');
+    markVoiceTurnStage(id, 'tts_complete');
+
+    const recent = getRecentVoiceDiagnostics();
+    const last = recent[recent.length - 1];
+    assert.equal(last.turnId, id);
+    assert.equal(last.mode, 'dashboard_inline');
+    assert.equal(last.ttsChunkCount, 1);
+    const summary = summarizeVoiceLatencyMs(last);
+    assert.equal(typeof summary.speechEndToAudioMs, 'number');
+  });
+
+  console.log(`\nALL ${passed} UPGRADE VERIFICATION TESTS PASSED.`);
+}
+
+run()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('TEST FAILURE:', err);
+    process.exit(1);
+  });

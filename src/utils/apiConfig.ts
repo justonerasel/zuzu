@@ -11,6 +11,7 @@ import {
 import { fetchGoogleNewsRssClient } from './newsRssClient';
 import { getNativeZuzuPlugin } from './permission';
 import {
+  buildCrossModeContextHint,
   buildUnifiedSystemInstruction,
   detectExplicitLanguageSwitch,
   detectMessageLanguage,
@@ -41,7 +42,7 @@ const GEMINI_TEXT_CANDIDATES = [
   'gemini-3.1-flash-lite',
   'gemini-4-hydrogen'
 ] as const;
-const GEMINI_TTS_CANDIDATES = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
+export const GEMINI_TTS_CANDIDATES = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
 const GEMINI_TRANSCRIBE_CANDIDATES = ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 const GEMINI_IMAGE_CANDIDATES = ['gemini-3.1-flash-lite-image', 'gemini-nano-banana-2.1'] as const;
 const HIGH_DEMAND_RETRY_DELAYS_MS = [1200, 2500] as const;
@@ -350,10 +351,11 @@ function buildSystemInstruction(
   settings: AppSettings,
   memories: UserMemory[],
   isVoiceMode: boolean,
-  latestUserMsg = ''
+  latestUserMsg = '',
+  contextMode?: 'text' | 'voice' | 'dashboard'
 ): string {
   const detectedLang = detectMessageLanguage(latestUserMsg, settings.recognitionLanguage);
-  return buildUnifiedSystemInstruction({
+  const base = buildUnifiedSystemInstruction({
     personality: settings.activePersonality,
     gfIntensity: settings.gfIntensity || 'sweet',
     voiceIdentity: settings.activeIdentity,
@@ -365,6 +367,8 @@ function buildSystemInstruction(
     recognitionLanguage: settings.recognitionLanguage,
     detectedLanguage: detectedLang
   });
+  const modeForBridge = contextMode || (isVoiceMode ? 'voice' : 'text');
+  return `${base}${buildCrossModeContextHint(modeForBridge)}`;
 }
 
 function formatMessagesForGeminiRest(
@@ -900,6 +904,7 @@ export async function streamUnifiedAiChat(params: {
   settings: AppSettings;
   memories: UserMemory[];
   isVoiceMode: boolean;
+  contextMode?: 'text' | 'voice' | 'dashboard';
   signal?: AbortSignal;
   onDelta?: (accumulatedText: string, delta: string) => void;
 }): Promise<UnifiedChatResult> {
@@ -973,7 +978,7 @@ export async function streamUnifiedAiChat(params: {
 
     // Standalone APK with local Gemini key: stream directly to Gemini with matching native RSS results (zero server needed!)
     if (hasUserGeminiKey) {
-      const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg);
+      const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg, params.contextMode);
       try {
         const directRes = await directGeminiStreamContent({
           apiKey: settings.customGeminiApiKey,
@@ -1152,7 +1157,7 @@ export async function streamUnifiedAiChat(params: {
       strictNewsItems = rssFallback.items.slice(0, MAX_NEWS_RSS_RESULTS);
     }
 
-    const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg);
+    const sysPrompt = buildSystemInstruction(settings, params.memories, params.isVoiceMode, latestUserMsg, params.contextMode);
     const t0 = performance.now();
     let firstMs = -1;
     const timedOnDelta = (acc: string) => {

@@ -10,7 +10,8 @@ import {
   ExternalLink,
   StickyNote,
   Bell,
-  Send
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { ActiveTab, AppSettings, EmotionStyleId, RecognitionLanguage, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
@@ -21,11 +22,14 @@ import {
 import { ParticleOrb, OrbState } from './ParticleOrb';
 import { WeatherCard } from './WeatherCard';
 import {
+  createStreamingTtsSession,
   playHapticSound,
   resumeAudioContextOnGesture,
+  setSpeakingMuted,
   setVoiceModeQuiet,
   speakText,
-  stopSpeaking
+  stopSpeaking,
+  StreamingTtsSession
 } from '../utils/audio';
 import { checkMicrophonePermission, requestMicrophonePermission, getNativeZuzuPlugin, MicrophonePermissionState } from '../utils/permission';
 import { MicrophonePermissionModal } from './MicrophonePermissionModal';
@@ -38,12 +42,15 @@ import {
 import { saveVoiceSession, getMemories, saveMemory } from '../utils/storage';
 import { getPersonalizedGreeting, nextDashboardGreetingNonce } from '../utils/greetingHelper';
 import { ScreenAssistantModal } from './ScreenAssistantModal';
-import { NotesRemindersModal, getNotes, getReminders, executeConfirmedMessageIntent } from './NotesRemindersModal';
+import { NotesRemindersModal, getNotes, getReminders } from './NotesRemindersModal';
 import { getReminderCategory } from '../utils/assistantStore';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { formatSourcePublicationTime } from '../utils/sourceFormat';
-import { SUPPORTED_LANGUAGES, parseEmotionTaggedResponse } from '../utils/conversationEngine';
+import { SUPPORTED_LANGUAGES, parseEmotionTaggedResponse, validateVoiceTranscript } from '../utils/conversationEngine';
+import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
+import { SmartActionBanner } from './SmartActionBanner';
+import { beginVoiceTurnDiagnostics, markVoiceTurnStage } from '../utils/voiceDiagnostics';
 
 interface DashboardViewProps {
   settings: AppSettings;
@@ -82,6 +89,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [lastAiResponse, setLastAiResponse] = useState<string | null>(null);
   const [lastSources, setLastSources] = useState<SearchSourceItem[]>([]);
   const [isVoiceActive, setIsVoiceActive] = useState<boolean>(false);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
   const [showPermissionModal, setShowPermissionModal] = useState<boolean>(false);
   const [micModalState, setMicModalState] = useState<MicrophonePermissionState>('prompt');
 
@@ -97,23 +105,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [overdueCount, setOverdueCount] = useState<number>(() =>
     getReminders().filter((r) => getReminderCategory(r) === 'overdue').length
   );
-  const [pendingMessageDraft, setPendingMessageDraft] = useState<{
-    recipient: string;
-    text: string;
-    app: 'messenger' | 'whatsapp' | 'sms';
-  } | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingPhoneAction | null>(null);
 
   // Audio & Speech Recognition Refs
   const captureControllerRef = useRef<VoiceCaptureController | null>(null);
   const aiAbortControllerRef = useRef<AbortController | null>(null);
+  const streamingTtsRef = useRef<StreamingTtsSession | null>(null);
+  const currentTurnDiagRef = useRef<string | null>(null);
   const pendingClarificationRef = useRef<PendingReminderClarification | null>(null);
   const suppressContinuousOnceRef = useRef<boolean>(false);
   const currentSessionRef = useRef<VoiceSession | null>(null);
   const isCancelledRef = useRef<boolean>(false);
   const isStartingVoiceRef = useRef<boolean>(false);
   const isProcessingSpeechRef = useRef<boolean>(false);
+  const isMutedRef = useRef<boolean>(false);
   const continuousRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
+  const stopVoiceRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -123,6 +131,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   useEffect(() => {
     setVoiceModeQuiet('dashboard_voice', isVoiceActive);
   }, [isVoiceActive]);
+
+  // Mutual exclusion: stop Dashboard inline voice immediately when dedicated VoiceView or another flow starts
+  useEffect(() => {
+    const onStopDashboardVoice = () => {
+      stopVoiceRef.current();
+    };
+    window.addEventListener('zuzu-dashboard-voice-stop', onStopDashboardVoice);
+    return () => window.removeEventListener('zuzu-dashboard-voice-stop', onStopDashboardVoice);
+  }, []);
 
   // Respect Android background microphone restrictions when app enters background
   useEffect(() => {
@@ -165,10 +182,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       window.removeEventListener('zuzu-workspace-switched', syncCounts);
       aiAbortControllerRef.current?.abort();
       aiAbortControllerRef.current = null;
+      streamingTtsRef.current?.cancel();
+      streamingTtsRef.current = null;
       captureControllerRef.current?.cancel();
       captureControllerRef.current = null;
       forceCancelAllVoiceCapture();
       stopSpeaking();
+      setSpeakingMuted(false);
       setVoiceModeQuiet('dashboard_voice', false);
     };
   }, []);
@@ -237,6 +257,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       continuousRestartTimerRef.current = null;
     }
 
+    try {
+      window.dispatchEvent(new Event('zuzu-voice-stop'));
+    } catch {}
+
+    streamingTtsRef.current?.cancel();
+    streamingTtsRef.current = null;
+
     const latestSettings = settingsRef.current;
     if (!currentSessionRef.current) {
       currentSessionRef.current = {
@@ -250,6 +277,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       };
     }
 
+    const diagId = beginVoiceTurnDiagnostics('dashboard_inline');
+    currentTurnDiagRef.current = diagId;
     let sessionEnded = false;
     try {
       setDebugError(null);
@@ -275,9 +304,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           sessionEnded = true;
           captureControllerRef.current = null;
           setTranscriptText(finalText);
+          markVoiceTurnStage(diagId, 'speech_end');
           if (!isCancelledRef.current && finalText.trim().length > 0) {
             void handleProcessSpeech(finalText.trim());
           } else {
+            markVoiceTurnStage(diagId, 'turn_cancelled', 'empty_result');
             setOrbState('idle');
             setIsVoiceActive(false);
             setStatusText("I didn't hear anything, tap to try again");
@@ -286,6 +317,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onEmptyEnd: () => {
           sessionEnded = true;
           captureControllerRef.current = null;
+          markVoiceTurnStage(diagId, 'turn_cancelled', 'empty_speech');
           setIsVoiceActive(false);
           setOrbState('idle');
           setDebugError(null);
@@ -294,6 +326,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onPermissionDenied: async () => {
           sessionEnded = true;
           captureControllerRef.current = null;
+          markVoiceTurnStage(diagId, 'turn_error', 'permission_denied');
           setIsVoiceActive(false);
           try {
             const latestPerm = await checkMicrophonePermission();
@@ -309,6 +342,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onError: (msg) => {
           sessionEnded = true;
           captureControllerRef.current = null;
+          markVoiceTurnStage(diagId, 'turn_error', msg || 'recognition_error');
           setIsVoiceActive(false);
           const exactMsg = msg || 'Speech recognition failed. Tap the orb to try again.';
           setOrbState('error');
@@ -325,6 +359,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     } catch (err: any) {
       sessionEnded = true;
       captureControllerRef.current = null;
+      markVoiceTurnStage(diagId, 'turn_error', err?.message || 'start_error');
       setIsVoiceActive(false);
       const exactMsg = err?.message || 'Could not start voice capture. Tap the Orb to retry.';
       setOrbState('error');
@@ -341,6 +376,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     isStartingVoiceRef.current = true;
 
     try {
+      window.dispatchEvent(new Event('zuzu-voice-stop'));
+    } catch {}
+
+    try {
       isCancelledRef.current = false;
       suppressContinuousOnceRef.current = false;
       if (continuousRestartTimerRef.current) {
@@ -351,6 +390,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setTranscriptText('');
       setLastAiResponse(null);
       setLastSources([]);
+      setPendingAction(null);
+      streamingTtsRef.current?.cancel();
+      streamingTtsRef.current = null;
       stopSpeaking();
 
       if (aiAbortControllerRef.current) {
@@ -419,6 +461,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     isStartingVoiceRef.current = false;
     isProcessingSpeechRef.current = false;
     suppressContinuousOnceRef.current = true;
+    markVoiceTurnStage(currentTurnDiagRef.current, 'turn_cancelled', 'user_stopped');
+    currentTurnDiagRef.current = null;
     if (continuousRestartTimerRef.current) {
       clearTimeout(continuousRestartTimerRef.current);
       continuousRestartTimerRef.current = null;
@@ -427,17 +471,40 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       aiAbortControllerRef.current.abort();
       aiAbortControllerRef.current = null;
     }
+    streamingTtsRef.current?.cancel();
+    streamingTtsRef.current = null;
     if (captureControllerRef.current) {
       captureControllerRef.current.cancel();
       captureControllerRef.current = null;
     }
     forceCancelAllVoiceCapture();
     stopSpeaking();
+    setSpeakingMuted(false);
+    isMutedRef.current = false;
+    setIsMuted(false);
+    setPendingAction(null);
     setOrbState('idle');
     setDebugError(null);
     setStatusText('ZUZU AI OFF • TAP TO START');
     setIsVoiceActive(false);
     setVoiceModeQuiet('dashboard_voice', false);
+  };
+  stopVoiceRef.current = stopVoiceInteraction;
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMutedRef.current;
+    isMutedRef.current = nextMuted;
+    setIsMuted(nextMuted);
+    setSpeakingMuted(nextMuted);
+    if (nextMuted) {
+      stopSpeaking();
+      if (orbState === 'speaking') {
+        setOrbState('idle');
+      }
+      setStatusText('MUTED • TAP TO UNMUTE');
+    } else {
+      setStatusText(isVoiceActive ? 'LISTENING...' : 'ZUZU AI OFF • TAP TO START');
+    }
   };
 
   // Tapping the Orb stops an active loop or starts a new voice loop
@@ -457,11 +524,41 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     void startVoiceInteraction();
   };
 
+  const scheduleNextDashboardTurn = () => {
+    setOrbState('idle');
+    if (
+      settingsRef.current.continuousListening &&
+      !isCancelledRef.current &&
+      !suppressContinuousOnceRef.current &&
+      !(typeof document !== 'undefined' && document.hidden)
+    ) {
+      setIsVoiceActive(true);
+      setStatusText('LISTENING AGAIN...');
+      if (continuousRestartTimerRef.current) {
+        clearTimeout(continuousRestartTimerRef.current);
+      }
+      continuousRestartTimerRef.current = setTimeout(() => {
+        continuousRestartTimerRef.current = null;
+        if (
+          !isCancelledRef.current &&
+          !suppressContinuousOnceRef.current &&
+          !(typeof document !== 'undefined' && document.hidden)
+        ) {
+          void beginMicCapture();
+        }
+      }, 320);
+    } else {
+      setIsVoiceActive(false);
+      setStatusText('ZUZU AI OFF • TAP TO START');
+    }
+  };
+
   // Process User Speech
   const handleProcessSpeech = async (spoken: string) => {
     if (!spoken.trim() || isCancelledRef.current || isProcessingSpeechRef.current) return;
     isProcessingSpeechRef.current = true;
     const latestSettings = settingsRef.current;
+    const diagId = currentTurnDiagRef.current;
     setDebugError(null);
     setOrbState('thinking');
     setStatusText('THINKING...');
@@ -471,8 +568,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const currentId = latestSettings.activeIdentity;
       const nickname = (latestSettings.assistantNickname || 'Zuzu').trim();
 
+      // Reject empty / noise-only / garbage transcripts politely before hitting AI or commands
+      const validation = validateVoiceTranscript(spoken, latestSettings.recognitionLanguage);
+      if (!validation.valid) {
+        const clarify = validation.clarifyPrompt || "I didn't catch that clearly — could you say it again?";
+        markVoiceTurnStage(diagId, 'turn_cancelled', `invalid_transcript:${validation.reason}`);
+        setLastAiResponse(clarify);
+        speakSpokenReply(clarify, currentId);
+        return;
+      }
+      markVoiceTurnStage(diagId, 'transcript_validated');
+
       // 0. Check "Bye Zuzu" / "Sleep Zuzu" standby command
-      const sleepIntent = detectSleepStopIntent(spoken, nickname);
+      const sleepIntent = detectSleepStopIntent(validation.cleanedText, nickname);
       if (sleepIntent.isSleepCommand) {
         suppressContinuousOnceRef.current = true;
         setLastAiResponse(sleepIntent.confirmationSpoken);
@@ -486,7 +594,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         Date.now() - pendingClarificationRef.current.createdAt < 3 * 60 * 1000
       ) {
         const resolved = resolvePendingReminderClarification(
-          spoken,
+          validation.cleanedText,
           pendingClarificationRef.current
         );
         pendingClarificationRef.current = resolved.pendingClarification || null;
@@ -497,7 +605,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       pendingClarificationRef.current = null;
 
       // 0.2 Handle Custom Assistant Nickname wake-words
-      let cleanedSpoken = spoken.trim();
+      let cleanedSpoken = validation.cleanedText.trim();
       const escapedNick = nickname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const wakeRegex = new RegExp(`^(hey|hi|hello)?\\s*(${escapedNick}|zuzu|stonic)\\b[,:\\s]*`, 'i');
       if (wakeRegex.test(cleanedSpoken)) {
@@ -535,17 +643,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         return;
       }
 
-      // 1.1 Check Natural Language Voice Action Intents (Apps, Notes CRUD, Reminders Lifecycle, Messages)
+      // 1.1 Check Natural Language Voice Action Intents (Apps, Notes, Reminders, Calls, YouTube, Messages)
       const actionIntent = await detectVoiceActionIntentSmart(cleanedSpoken, settingsRef.current.customGeminiApiKey);
       if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
         if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
           pendingClarificationRef.current = actionIntent.pendingClarification;
         }
-        if (actionIntent.requiresConfirmation && actionIntent.messageDraft) {
-          setPendingMessageDraft(actionIntent.messageDraft);
+        if (actionIntent.requiresConfirmation) {
+          const built = buildPendingActionFromIntent(actionIntent, /[\u0980-\u09FF]/.test(cleanedSpoken));
+          setPendingAction(built);
+          if (built) {
+            suppressContinuousOnceRef.current = true;
+          }
         } else {
-          setPendingMessageDraft(null);
+          setPendingAction(null);
         }
         setLastAiResponse(actionIntent.spokenConfirmation);
         speakSpokenReply(actionIntent.spokenConfirmation, currentId);
@@ -576,13 +688,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         }
       }
 
+      // Collect prior history BEFORE recording the current turn so user message is NEVER duplicated
+      const priorHistoryContext = (currentSessionRef.current?.messages || []).map(m => ({
+        sender: m.sender,
+        text: m.text,
+        usedRealtimeSearch: m.usedRealtimeSearch
+      }));
+
       // Record user message in Voice Session
       const userVoiceMsg: VoiceMessage = {
         id: `vox-${Date.now()}`,
         conversation_type: 'voice',
         sessionId: currentSessionRef.current?.id || 'vox',
         sender: 'user',
-        text: spoken,
+        text: cleanedSpoken,
         timestamp: Date.now(),
         voiceIdentity: currentId
       };
@@ -591,39 +710,83 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         saveVoiceSession(currentSessionRef.current);
       }
 
-      // 3. Request AI Response via fast unified Gemini streaming pipeline
-      const historyContext = (currentSessionRef.current?.messages || []).map(m => ({
-        sender: m.sender,
-        text: m.text,
-        usedRealtimeSearch: m.usedRealtimeSearch
-      }));
-
+      // 3. Request AI Response via fast unified Gemini streaming pipeline + pipelined TTS
       if (aiAbortControllerRef.current) {
         aiAbortControllerRef.current.abort();
       }
       const controller = new AbortController();
       aiAbortControllerRef.current = controller;
 
+      const resolvedVoice = resolveGeminiVoiceForSettings(latestSettings.geminiVoiceName, currentId);
+      const voiceName =
+        resolvedVoice.gender === currentId
+          ? resolvedVoice.id
+          : getDefaultGeminiVoiceForIdentity(currentId).id;
+
+      let ttsStartedPlaying = false;
+      const streamingTts = createStreamingTtsSession({
+        voiceIdentity: currentId,
+        voiceName,
+        customGeminiKey: latestSettings.customGeminiApiKey,
+        personality: latestSettings.activePersonality,
+        gfIntensity: latestSettings.gfIntensity,
+        languageHint: latestSettings.recognitionLanguage,
+        speechRate: latestSettings.speechRate,
+        volume: latestSettings.volume ?? 1.0,
+        onFirstAudio: () => {
+          markVoiceTurnStage(diagId, 'tts_first_audio');
+        },
+        onStart: () => {
+          if (isCancelledRef.current) return;
+          ttsStartedPlaying = true;
+          setDebugError(null);
+          setOrbState('speaking');
+          setStatusText(isMutedRef.current ? 'MUTED...' : 'SPEAKING... • TAP TO STOP');
+          setIsVoiceActive(true);
+        },
+        onEnd: () => {
+          markVoiceTurnStage(diagId, 'tts_complete');
+          streamingTtsRef.current = null;
+          scheduleNextDashboardTurn();
+        }
+      });
+      streamingTtsRef.current = streamingTts;
+
+      let recordedFirstToken = false;
       const aiResult = await streamUnifiedAiChat({
-        messages: historyContext.length > 0 ? historyContext : [{ sender: 'user', text: cleanedSpoken }],
+        messages: [...priorHistoryContext, { sender: 'user', text: cleanedSpoken }],
         settings: latestSettings,
         memories: activeMemories,
         isVoiceMode: true,
+        contextMode: 'dashboard',
         signal: controller.signal,
         onDelta: (accumulated) => {
           if (!controller.signal.aborted && !isCancelledRef.current) {
-            setLastAiResponse(accumulated);
+            if (!recordedFirstToken) {
+              recordedFirstToken = true;
+              markVoiceTurnStage(diagId, 'llm_first_token');
+            }
+            const cleanStreamPreview = parseEmotionTaggedResponse(accumulated, true).cleanText;
+            setLastAiResponse(cleanStreamPreview);
+            streamingTts.pushText(accumulated);
           }
         }
       });
 
+      markVoiceTurnStage(diagId, 'llm_complete');
+
       if (controller.signal.aborted || isCancelledRef.current) {
+        streamingTts.cancel();
+        streamingTtsRef.current = null;
         setOrbState('idle');
         setIsVoiceActive(false);
         return;
       }
 
       if (aiResult.isError) {
+        streamingTts.cancel();
+        streamingTtsRef.current = null;
+        markVoiceTurnStage(diagId, 'turn_error', aiResult.reply);
         setLastAiResponse(aiResult.reply);
         setOrbState('error');
         setDebugError(aiResult.reply);
@@ -635,7 +798,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         return;
       }
 
-      const cleanReply = parseEmotionTaggedResponse(aiResult.reply, false).cleanText;
+      const parsedReply = parseEmotionTaggedResponse(aiResult.reply, false);
+      const cleanReply = parsedReply.cleanText;
+      const resolvedEmotion =
+        aiResult.emotionStyle && aiResult.emotionStyle !== 'neutral'
+          ? aiResult.emotionStyle
+          : parsedReply.emotionStyle;
       const sources = Array.isArray(aiResult.sources) ? aiResult.sources : [];
       setLastAiResponse(cleanReply);
       setLastSources(sources);
@@ -657,13 +825,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         saveVoiceSession(currentSessionRef.current);
       }
 
-      speakSpokenReply(cleanReply, currentId, aiResult.emotionStyle);
+      if (!ttsStartedPlaying && !isMutedRef.current) {
+        setOrbState('speaking');
+        setStatusText('SPEAKING... • TAP TO STOP');
+      }
+      await streamingTts.finish(cleanReply, resolvedEmotion);
     } catch (err: any) {
       if (err?.name === 'AbortError' || isCancelledRef.current) {
         setOrbState('idle');
         setIsVoiceActive(false);
         return;
       }
+      streamingTtsRef.current?.cancel();
+      streamingTtsRef.current = null;
+      markVoiceTurnStage(diagId, 'turn_error', err?.message || 'voice_error');
       const exactMsg = err?.message || 'Could not process voice request.';
       setOrbState('error');
       setDebugError(exactMsg);
@@ -685,7 +860,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     setDebugError(null);
     setOrbState('speaking');
-    setStatusText('SPEAKING... • TAP TO STOP');
+    setStatusText(isMutedRef.current ? 'MUTED...' : 'SPEAKING... • TAP TO STOP');
     setIsVoiceActive(true);
 
     speakText({
@@ -702,34 +877,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       onStart: () => {
         if (isCancelledRef.current) return;
         setOrbState('speaking');
-        setStatusText('SPEAKING... • TAP TO STOP');
+        setStatusText(isMutedRef.current ? 'MUTED...' : 'SPEAKING... • TAP TO STOP');
       },
       onEnd: () => {
-        setOrbState('idle');
-        if (
-          settingsRef.current.continuousListening &&
-          !isCancelledRef.current &&
-          !suppressContinuousOnceRef.current &&
-          !(typeof document !== 'undefined' && document.hidden)
-        ) {
-          setStatusText('LISTENING AGAIN...');
-          if (continuousRestartTimerRef.current) {
-            clearTimeout(continuousRestartTimerRef.current);
-          }
-          continuousRestartTimerRef.current = setTimeout(() => {
-            continuousRestartTimerRef.current = null;
-            if (
-              !isCancelledRef.current &&
-              !suppressContinuousOnceRef.current &&
-              !(typeof document !== 'undefined' && document.hidden)
-            ) {
-              void beginMicCapture();
-            }
-          }, 320);
-        } else {
-          setIsVoiceActive(false);
-          setStatusText('ZUZU AI OFF • TAP TO START');
-        }
+        scheduleNextDashboardTurn();
       },
       onError: (err) => {
         const msg = err?.message || err?.error || 'Audio playback error.';
@@ -888,8 +1039,46 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span className="block text-[10px] text-rose-600 mt-0.5">{debugError}</span>
             ) : null}
           </div>
+
+          {/* Inline Mute / End Conversation Controls when Dashboard Voice is Active */}
+          {(isVoiceActive || orbState !== 'idle' || isMuted) && (
+            <div className="flex items-center justify-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                className={`px-3 py-1 rounded-full text-[11px] font-bold border shadow-xs flex items-center gap-1.5 transition-all active:scale-95 ${
+                  isMuted
+                    ? 'bg-rose-500 text-white border-rose-400'
+                    : 'bg-white/90 text-slate-700 border-purple-200 hover:bg-white'
+                }`}
+                title={isMuted ? 'Unmute voice reply' : 'Mute voice reply'}
+              >
+                {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                <span>{isMuted ? 'Unmute' : 'Mute'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={stopVoiceInteraction}
+                className="px-3 py-1 rounded-full text-[11px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 shadow-xs flex items-center gap-1 transition-all active:scale-95"
+                title="End inline voice conversation"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>End Voice</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
+
+      {/* Standalone Smart Action Banner if triggered before transcript/reply renders */}
+      {pendingAction && !transcriptText && !lastAiResponse && (
+        <SmartActionBanner
+          action={pendingAction}
+          onDismiss={() => setPendingAction(null)}
+          onExecuted={(msg) => setLastAiResponse(msg)}
+        />
+      )}
 
       {/* Spoken Transcript & AI Reply Card */}
       {(transcriptText || lastAiResponse) && (
@@ -913,6 +1102,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   setTranscriptText('');
                   setLastAiResponse(null);
                   setLastSources([]);
+                  setPendingAction(null);
                 }}
                 className="p-1 text-slate-400 hover:text-slate-600"
               >
@@ -929,7 +1119,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           {lastAiResponse && (
             <div className="text-xs text-slate-800 font-semibold leading-relaxed pt-1 whitespace-pre-wrap">
-              {lastAiResponse}
+              {parseEmotionTaggedResponse(lastAiResponse, false).cleanText}
             </div>
           )}
 
@@ -968,32 +1158,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
 
-          {pendingMessageDraft && (
-            <div className="mt-2 p-2.5 rounded-xl bg-purple-50 border border-purple-200 flex items-center justify-between gap-2">
-              <div className="text-[11px] text-purple-900 min-w-0">
-                <div className="font-bold uppercase text-[9px] text-purple-600">{pendingMessageDraft.app} Draft to {pendingMessageDraft.recipient}</div>
-                <div className="truncate font-medium">"{pendingMessageDraft.text}"</div>
-              </div>
-              <div className="flex items-center gap-1 flex-shrink-0">
-                <button
-                  onClick={() => {
-                    executeConfirmedMessageIntent(pendingMessageDraft);
-                    setPendingMessageDraft(null);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[10px] font-bold flex items-center gap-1"
-                >
-                  <Send className="w-3 h-3" />
-                  <span>Confirm</span>
-                </button>
-                <button
-                  onClick={() => setPendingMessageDraft(null)}
-                  className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-500 text-[10px] font-bold"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
+          <SmartActionBanner
+            action={pendingAction}
+            onDismiss={() => setPendingAction(null)}
+            onExecuted={(msg) => setLastAiResponse(msg)}
+          />
         </div>
       )}
 
