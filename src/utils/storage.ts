@@ -1,7 +1,78 @@
 import { AppSettings, ChatMessage, VoiceSession, VoiceMessage, VoiceIdentity, PersonalityId, UserMemory, NotebookNote, UserReminder } from '../types';
-import { getGeminiVoiceByName, getDefaultGeminiVoiceForIdentity, PERSONALITIES } from '../constants/personalities';
+import { getGeminiVoiceByName, getDefaultGeminiVoiceForIdentity, LEGACY_VOICE_IDENTITY_HINTS, PERSONALITIES } from '../constants/personalities';
 import { getNotesList, setNotesList, getRemindersList, setRemindersList } from './assistantStore';
 import { stripSpeechControlArtifacts } from './conversationEngine';
+import { getNativeZuzuPlugin } from './permission';
+
+const SECURE_GEMINI_KEY_ALIAS = 'gemini_api_key';
+let nativeHydratedApiKey = '';
+let nativeKeyHydrated = false;
+
+function hasNativeSecureStore(): boolean {
+  const plugin = getNativeZuzuPlugin();
+  return Boolean(plugin?.setSecureCredential && plugin?.getSecureCredential);
+}
+
+function syncApiKeyToNativeKeystore(apiKey: string): void {
+  const plugin = getNativeZuzuPlugin();
+  if (!plugin) return;
+  const clean = (apiKey || '').trim();
+  nativeHydratedApiKey = clean;
+  nativeKeyHydrated = true;
+  if (clean) {
+    plugin.setSecureCredential?.({ key: SECURE_GEMINI_KEY_ALIAS, value: clean }).catch(() => {});
+  } else {
+    plugin.removeSecureCredential?.({ key: SECURE_GEMINI_KEY_ALIAS }).catch(() => {});
+  }
+}
+
+export async function hydrateNativeSecureApiKey(): Promise<AppSettings> {
+  const plugin = getNativeZuzuPlugin();
+  const current = getAppSettings();
+  if (!plugin?.getSecureCredential) {
+    return current;
+  }
+  try {
+    const res = await plugin.getSecureCredential({ key: SECURE_GEMINI_KEY_ALIAS });
+    const storedSecret = typeof res?.value === 'string' ? res.value.trim() : '';
+    if (storedSecret) {
+      nativeHydratedApiKey = storedSecret;
+      nativeKeyHydrated = true;
+      // Ensure any plaintext legacy key in localStorage is wiped once safely inside Keystore
+      scrubPlaintextApiKeyFromLocalSettings();
+    } else if (current.customGeminiApiKey && current.customGeminiApiKey.trim()) {
+      // One-time migration of legacy plaintext key into Android Keystore
+      await plugin.setSecureCredential?.({
+        key: SECURE_GEMINI_KEY_ALIAS,
+        value: current.customGeminiApiKey.trim()
+      });
+      nativeHydratedApiKey = current.customGeminiApiKey.trim();
+      nativeKeyHydrated = true;
+      scrubPlaintextApiKeyFromLocalSettings();
+    } else {
+      nativeHydratedApiKey = '';
+      nativeKeyHydrated = true;
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('zuzu-workspace-switched'));
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return getAppSettings();
+}
+
+function scrubPlaintextApiKeyFromLocalSettings(): void {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.customGeminiApiKey === 'string' && parsed.customGeminiApiKey.length > 0) {
+      parsed.customGeminiApiKey = '';
+      localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(parsed));
+    }
+  } catch {}
+}
 
 function normalizePersonalityId(raw: unknown): PersonalityId {
   if (typeof raw === 'string' && raw in PERSONALITIES) {
@@ -34,7 +105,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Unified Google Gemini AI Configuration (powers both Text & Voice)
   geminiEnabled: true,
   customGeminiApiKey: '',
-  geminiVoiceName: 'Orus',
+  geminiVoiceName: 'Fenrir',
 
   // Voice Calibration & Speech Preferences
   speechRate: 1.0,
@@ -411,8 +482,8 @@ export function getAppSettings(): AppSettings {
       const legacyMap: Record<string, string> = {
         kore_firm: 'Kore',
         sarah_soft: 'Aoede',
-        aria_expressive: 'Zephyr',
-        brian_deep: 'Orus',
+        aria_expressive: 'Kore',
+        brian_deep: 'Fenrir',
         george_warm: 'Charon'
       };
       combined.geminiVoiceName = legacyMap[legacyStyleId] || getDefaultGeminiVoiceForIdentity(combined.activeIdentity).id;
@@ -421,13 +492,21 @@ export function getAppSettings(): AppSettings {
 
     const matchedVoice = getGeminiVoiceByName(combined.geminiVoiceName);
     if (!matchedVoice) {
-      combined.geminiVoiceName = getDefaultGeminiVoiceForIdentity(combined.activeIdentity).id;
+      const cleanLegacy = String(combined.geminiVoiceName || '').trim().toLowerCase();
+      const targetIdentity = LEGACY_VOICE_IDENTITY_HINTS[cleanLegacy] || combined.activeIdentity;
+      const migrated = getDefaultGeminiVoiceForIdentity(targetIdentity);
+      combined.activeIdentity = migrated.gender;
+      combined.geminiVoiceName = migrated.id;
       needsResave = true;
     } else if (!parsed.geminiVoiceName || parsed.activeIdentity !== matchedVoice.gender) {
       // Keep activeIdentity aligned with the active Gemini voice gender
       combined.geminiVoiceName = matchedVoice.id;
       combined.activeIdentity = matchedVoice.gender;
       needsResave = true;
+    }
+
+    if (nativeKeyHydrated && hasNativeSecureStore()) {
+      combined.customGeminiApiKey = nativeHydratedApiKey;
     }
 
     // Strip retired multi-provider, Grok, ElevenLabs, and hardcoded model fields
@@ -508,7 +587,15 @@ export function saveAppSettings(settings: Partial<AppSettings>): AppSettings {
     nextPatch.previousPersonality = current.activePersonality;
   }
   const updated: AppSettings = { ...current, ...nextPatch };
-  localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(updated));
+  if (hasNativeSecureStore()) {
+    if (nextPatch.customGeminiApiKey !== undefined) {
+      syncApiKeyToNativeKeystore(nextPatch.customGeminiApiKey);
+    }
+    const localSafeCopy: AppSettings = { ...updated, customGeminiApiKey: '' };
+    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(localSafeCopy));
+  } else {
+    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(updated));
+  }
   notifyZuDataChanged();
   return updated;
 }
@@ -738,6 +825,7 @@ export function getAllBackupPayload(): ZuzuBackupSnapshot {
   const {
     zuToken: _omitToken,
     zuVaultKey: _omitVaultKey,
+    customGeminiApiKey: _omitApiKey,
     ...syncableSettings
   } = settings;
   return {
@@ -892,6 +980,9 @@ export function resetWorkspaceToCleanGuestState(): AppSettings {
     customGeminiApiKey: ''
   };
   localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(cleanSettings));
+  if (hasNativeSecureStore()) {
+    syncApiKeyToNativeKeystore('');
+  }
   setStoredActiveAuthUid(null);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('zuzu-workspace-switched'));

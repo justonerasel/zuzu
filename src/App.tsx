@@ -5,7 +5,8 @@ import {
   saveAppSettings, 
   performHistoryMigration, 
   getChatMessages, 
-  getVoiceSessions 
+  getVoiceSessions,
+  hydrateNativeSecureApiKey
 } from './utils/storage';
 import { AndroidFrame } from './components/AndroidFrame';
 import { TopBar } from './components/TopBar';
@@ -44,8 +45,7 @@ import { FirebaseUserProfile } from './types';
 import { subscribeFirebaseAuthState } from './utils/authService';
 import {
   hydrateUserIsolatedWorkspace,
-  loadOrCreateUserProfile,
-  pushActiveVaultToCloud
+  loadOrCreateUserProfile
 } from './utils/userCloudVault';
 import { AuthModal } from './components/AuthModal';
 import { SettingsCategoryId } from './components/SettingsView';
@@ -97,9 +97,12 @@ export default function App() {
     onResume?: () => void;
   }>({ isOpen: false });
 
-  // Initialize, configure edge-to-edge StatusBar, sync AlarmManager reminders, check Force Update & migrate history
+  // Initialize, hydrate Keystore credentials, configure StatusBar, sync reminders, check Update & migrate history
   useEffect(() => {
     performHistoryMigration();
+    void hydrateNativeSecureApiKey().then((hydrated) => {
+      setSettings(hydrated);
+    });
     updateCounts();
     syncRemindersToNative().catch(() => {});
 
@@ -175,30 +178,7 @@ export default function App() {
   }, []);
 
 
-  // Auto-sync authenticated user's private Firebase Cloud vault in background when local data changes
-  useEffect(() => {
-    if (!firebaseUser) return;
-    let syncTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const triggerDebouncedSync = () => {
-      if (syncTimer) clearTimeout(syncTimer);
-      syncTimer = setTimeout(() => {
-        pushActiveVaultToCloud(firebaseUser, true).catch(() => {});
-      }, 3000);
-    };
-
-    window.addEventListener('zuzu-zu-data-changed', triggerDebouncedSync);
-    return () => {
-      if (syncTimer) clearTimeout(syncTimer);
-      window.removeEventListener('zuzu-zu-data-changed', triggerDebouncedSync);
-    };
-  }, [
-    firebaseUser,
-    textMessageCount,
-    voiceSessionCount,
-    settings.userNickname,
-    settings.activePersonality
-  ]);
+  // Keep conversations, voice sessions, preferences, and API keys strictly local on device (no automatic background upload).
 
   // Update counts whenever tab switches or sessions update
   const updateCounts = () => {

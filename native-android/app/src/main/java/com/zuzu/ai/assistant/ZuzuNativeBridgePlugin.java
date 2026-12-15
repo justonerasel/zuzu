@@ -28,12 +28,19 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
@@ -75,6 +82,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -1084,13 +1092,26 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
     private void startIntentSafely(Intent intent) {
         if (intent == null) return;
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         Activity activity = getActivity();
         if (activity != null && !activity.isFinishing()) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             activity.startActivity(intent);
         } else {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             getContext().startActivity(intent);
+        }
+    }
+
+    private boolean isPackageInstalled(PackageManager pm, String packageName) {
+        if (packageName == null || packageName.isEmpty()) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0));
+            } else {
+                pm.getPackageInfo(packageName, 0);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -1115,20 +1136,32 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         Context ctx = getContext();
         PackageManager pm = ctx.getPackageManager();
 
+        String installedPkgDetected = "";
+        String lastLaunchError = "";
+
         try {
             List<String> candidatePackages = new ArrayList<>();
             if (!explicitPackage.isEmpty()) {
                 candidatePackages.add(explicitPackage);
             }
             if (!appName.isEmpty()) {
-                candidatePackages.addAll(resolveKnownPackageCandidates(appName.toLowerCase(Locale.US)));
+                for (String cand : resolveKnownPackageCandidates(appName.toLowerCase(Locale.US))) {
+                    if (!candidatePackages.contains(cand)) {
+                        candidatePackages.add(cand);
+                    }
+                }
             }
 
             for (String targetPkg : candidatePackages) {
                 if (targetPkg == null || targetPkg.isEmpty()) continue;
 
+                if (installedPkgDetected.isEmpty() && isPackageInstalled(pm, targetPkg)) {
+                    installedPkgDetected = targetPkg;
+                }
+
                 Intent launchIntent = pm.getLaunchIntentForPackage(targetPkg);
                 if (launchIntent != null) {
+                    installedPkgDetected = targetPkg;
                     try {
                         startIntentSafely(launchIntent);
                         JSObject ret = new JSObject();
@@ -1138,7 +1171,9 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                         ret.put("matchedLabel", appName.isEmpty() ? targetPkg : appName);
                         call.resolve(ret);
                         return;
-                    } catch (Exception ignored) {}
+                    } catch (Exception launchErr) {
+                        lastLaunchError = launchErr.getMessage() != null ? launchErr.getMessage() : launchErr.getClass().getSimpleName();
+                    }
                 }
 
                 // OEM/split-APK fallback: inspect ACTION_MAIN + CATEGORY_LAUNCHER explicitly for this package
@@ -1146,10 +1181,11 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 if (pkgActivities != null && !pkgActivities.isEmpty()) {
                     ResolveInfo firstRi = pkgActivities.get(0);
                     if (firstRi != null && firstRi.activityInfo != null) {
+                        installedPkgDetected = firstRi.activityInfo.packageName;
                         try {
                             Intent explicitLaunch = new Intent(Intent.ACTION_MAIN);
                             explicitLaunch.addCategory(Intent.CATEGORY_LAUNCHER);
-                            explicitLaunch.setClassName(firstRi.activityInfo.packageName, firstRi.activityInfo.name);
+                            explicitLaunch.setComponent(new android.content.ComponentName(firstRi.activityInfo.packageName, firstRi.activityInfo.name));
                             startIntentSafely(explicitLaunch);
                             CharSequence labelSeq = firstRi.loadLabel(pm);
                             JSObject ret = new JSObject();
@@ -1159,7 +1195,9 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                             ret.put("matchedLabel", labelSeq != null ? labelSeq.toString() : targetPkg);
                             call.resolve(ret);
                             return;
-                        } catch (Exception ignored) {}
+                        } catch (Exception launchErr) {
+                            lastLaunchError = launchErr.getMessage() != null ? launchErr.getMessage() : launchErr.getClass().getSimpleName();
+                        }
                     }
                 }
             }
@@ -1180,16 +1218,16 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                     String normPkg = ri.activityInfo.packageName != null ? ri.activityInfo.packageName.toLowerCase(Locale.US) : "";
 
                     int score = 0;
-                    if (!normLabel.isEmpty()) {
+                    if (!normLabel.isEmpty() && !needle.isEmpty()) {
                         if (normLabel.equals(needle)) {
                             score = 100;
-                        } else if (normLabel.startsWith(needle) || needle.startsWith(normLabel)) {
+                        } else if (needle.length() >= 3 && (normLabel.startsWith(needle) || needle.startsWith(normLabel))) {
                             score = 80;
-                        } else if (normLabel.contains(needle)) {
+                        } else if (needle.length() >= 3 && normLabel.contains(needle)) {
                             score = 60;
                         }
                     }
-                    if (score == 0 && !needle.isEmpty() && normPkg.contains(needle.replace(" ", ""))) {
+                    if (score == 0 && needle.length() >= 3 && normPkg.contains(needle.replace(" ", ""))) {
                         score = 40;
                     }
                     if (score > bestScore) {
@@ -1201,17 +1239,22 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 }
 
                 if (bestMatch != null && bestMatch.activityInfo != null) {
-                    Intent explicitLaunch = new Intent(Intent.ACTION_MAIN);
-                    explicitLaunch.addCategory(Intent.CATEGORY_LAUNCHER);
-                    explicitLaunch.setClassName(bestMatch.activityInfo.packageName, bestMatch.activityInfo.name);
-                    startIntentSafely(explicitLaunch);
-                    JSObject ret = new JSObject();
-                    ret.put("launched", true);
-                    ret.put("installed", true);
-                    ret.put("packageName", bestMatch.activityInfo.packageName);
-                    ret.put("matchedLabel", bestLabel);
-                    call.resolve(ret);
-                    return;
+                    installedPkgDetected = bestMatch.activityInfo.packageName;
+                    try {
+                        Intent explicitLaunch = new Intent(Intent.ACTION_MAIN);
+                        explicitLaunch.addCategory(Intent.CATEGORY_LAUNCHER);
+                        explicitLaunch.setComponent(new android.content.ComponentName(bestMatch.activityInfo.packageName, bestMatch.activityInfo.name));
+                        startIntentSafely(explicitLaunch);
+                        JSObject ret = new JSObject();
+                        ret.put("launched", true);
+                        ret.put("installed", true);
+                        ret.put("packageName", bestMatch.activityInfo.packageName);
+                        ret.put("matchedLabel", bestLabel);
+                        call.resolve(ret);
+                        return;
+                    } catch (Exception launchErr) {
+                        lastLaunchError = launchErr.getMessage() != null ? launchErr.getMessage() : launchErr.getClass().getSimpleName();
+                    }
                 }
             }
 
@@ -1220,7 +1263,7 @@ public class ZuzuNativeBridgePlugin extends Plugin {
                 startIntentSafely(viewIntent);
                 JSObject ret = new JSObject();
                 ret.put("launched", true);
-                ret.put("installed", false);
+                ret.put("installed", !installedPkgDetected.isEmpty());
                 ret.put("fallbackUrl", fallbackUrl);
                 call.resolve(ret);
                 return;
@@ -1228,13 +1271,24 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
             JSObject ret = new JSObject();
             ret.put("launched", false);
-            ret.put("installed", false);
-            ret.put("reason", (appName.isEmpty() ? "App" : appName) + " is not installed or blocked from launching on this device.");
+            if (!installedPkgDetected.isEmpty()) {
+                ret.put("installed", true);
+                ret.put("packageName", installedPkgDetected);
+                ret.put("reason", lastLaunchError.isEmpty()
+                        ? "No launchable main activity exported for " + installedPkgDetected
+                        : lastLaunchError);
+            } else {
+                ret.put("installed", false);
+                ret.put("reason", (appName.isEmpty() ? "App" : appName) + " is not installed on this device.");
+            }
             call.resolve(ret);
         } catch (Exception e) {
             JSObject failRet = new JSObject();
             failRet.put("launched", false);
-            failRet.put("installed", false);
+            failRet.put("installed", !installedPkgDetected.isEmpty());
+            if (!installedPkgDetected.isEmpty()) {
+                failRet.put("packageName", installedPkgDetected);
+            }
             failRet.put("reason", "Could not launch " + (appName.isEmpty() ? "app" : appName) + ": " + e.getMessage());
             call.resolve(failRet);
         }
@@ -1249,20 +1303,28 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         Map<String, String[]> known = new HashMap<>();
         known.put("facebook", new String[]{"com.facebook.katana", "com.facebook.lite"});
         known.put("fb", new String[]{"com.facebook.katana", "com.facebook.lite"});
+        known.put("ফেসবুক", new String[]{"com.facebook.katana", "com.facebook.lite"});
+        known.put("ফেইসবুক", new String[]{"com.facebook.katana", "com.facebook.lite"});
         known.put("facebook lite", new String[]{"com.facebook.lite", "com.facebook.katana"});
         known.put("youtube", new String[]{"com.google.android.youtube"});
         known.put("yt", new String[]{"com.google.android.youtube"});
+        known.put("ইউটিউব", new String[]{"com.google.android.youtube"});
         known.put("whatsapp", new String[]{"com.whatsapp", "com.whatsapp.w4b"});
         known.put("wa", new String[]{"com.whatsapp", "com.whatsapp.w4b"});
+        known.put("হোয়াটসঅ্যাপ", new String[]{"com.whatsapp", "com.whatsapp.w4b"});
+        known.put("হোয়াটসঅ্যাপ", new String[]{"com.whatsapp", "com.whatsapp.w4b"});
         known.put("whatsapp business", new String[]{"com.whatsapp.w4b", "com.whatsapp"});
         known.put("messenger", new String[]{"com.facebook.orca", "com.facebook.mlite"});
         known.put("fb messenger", new String[]{"com.facebook.orca", "com.facebook.mlite"});
+        known.put("মেসেঞ্জার", new String[]{"com.facebook.orca", "com.facebook.mlite"});
         known.put("messenger lite", new String[]{"com.facebook.mlite", "com.facebook.orca"});
         known.put("chrome", new String[]{"com.android.chrome"});
         known.put("browser", new String[]{"com.android.chrome"});
         known.put("instagram", new String[]{"com.instagram.android", "com.instagram.lite"});
         known.put("insta", new String[]{"com.instagram.android", "com.instagram.lite"});
         known.put("ig", new String[]{"com.instagram.android", "com.instagram.lite"});
+        known.put("ইনস্টাগ্রাম", new String[]{"com.instagram.android", "com.instagram.lite"});
+        known.put("ইন্সটাগ্রাম", new String[]{"com.instagram.android", "com.instagram.lite"});
         known.put("instagram lite", new String[]{"com.instagram.lite", "com.instagram.android"});
         known.put("telegram", new String[]{"org.telegram.messenger", "org.telegram.plus"});
         known.put("tg", new String[]{"org.telegram.messenger", "org.telegram.plus"});
@@ -2070,6 +2132,123 @@ public class ZuzuNativeBridgePlugin extends Plugin {
         ret.put("width", ZuzuScreenShareService.getCaptureWidth());
         ret.put("height", ZuzuScreenShareService.getCaptureHeight());
         ret.put("timestampMs", ZuzuScreenShareService.getLatestFrameTimestampMs());
+        call.resolve(ret);
+    }
+
+    private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
+    private static final String SECURE_KEY_ALIAS = "zuzu_keystore_v1_aes";
+    private static final String SECURE_PREFS_NAME = "zuzu_secure_prefs_v1";
+    private static final String AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding";
+    private static final int GCM_TAG_BITS = 128;
+
+    private synchronized SecretKey getOrCreateSecureKey() throws Exception {
+        KeyStore keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER);
+        keyStore.load(null);
+        if (keyStore.containsAlias(SECURE_KEY_ALIAS)) {
+            KeyStore.Entry entry = keyStore.getEntry(SECURE_KEY_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+        }
+        KeyGenerator keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER);
+        KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+                SECURE_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+        )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build();
+        keyGenerator.init(spec);
+        return keyGenerator.generateKey();
+    }
+
+    @PluginMethod
+    public void setSecureCredential(PluginCall call) {
+        String credKey = call.getString("key", "");
+        String credValue = call.getString("value", "");
+        if (credKey == null || credKey.trim().isEmpty()) {
+            call.reject("Credential key is required.", "SECURE_STORE_INVALID_KEY");
+            return;
+        }
+        String cleanKey = credKey.trim();
+        SharedPreferences prefs = getContext().getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE);
+        if (credValue == null || credValue.trim().isEmpty()) {
+            prefs.edit().remove(cleanKey).apply();
+            JSObject ret = new JSObject();
+            ret.put("stored", false);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            SecretKey secretKey = getOrCreateSecureKey();
+            Cipher cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION);
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey);
+            byte[] iv = cipher.getIV();
+            byte[] cipherText = cipher.doFinal(credValue.trim().getBytes(StandardCharsets.UTF_8));
+            JSONObject envelope = new JSONObject();
+            envelope.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP));
+            envelope.put("data", Base64.encodeToString(cipherText, Base64.NO_WRAP));
+            prefs.edit().putString(cleanKey, envelope.toString()).apply();
+
+            JSObject ret = new JSObject();
+            ret.put("stored", true);
+            ret.put("encrypted", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Failed to store credential securely in Android Keystore.", "SECURE_STORE_ERROR");
+        }
+    }
+
+    @PluginMethod
+    public void getSecureCredential(PluginCall call) {
+        String credKey = call.getString("key", "");
+        if (credKey == null || credKey.trim().isEmpty()) {
+            call.reject("Credential key is required.", "SECURE_STORE_INVALID_KEY");
+            return;
+        }
+        String cleanKey = credKey.trim();
+        SharedPreferences prefs = getContext().getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE);
+        String rawEnvelope = prefs.getString(cleanKey, null);
+        if (rawEnvelope == null || rawEnvelope.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("found", false);
+            ret.put("value", "");
+            call.resolve(ret);
+            return;
+        }
+        try {
+            JSONObject envelope = new JSONObject(rawEnvelope);
+            byte[] iv = Base64.decode(envelope.getString("iv"), Base64.NO_WRAP);
+            byte[] cipherText = Base64.decode(envelope.getString("data"), Base64.NO_WRAP);
+            SecretKey secretKey = getOrCreateSecureKey();
+            Cipher cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION);
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] plainBytes = cipher.doFinal(cipherText);
+            String plainValue = new String(plainBytes, StandardCharsets.UTF_8);
+
+            JSObject ret = new JSObject();
+            ret.put("found", true);
+            ret.put("encrypted", true);
+            ret.put("value", plainValue);
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("found", false);
+            ret.put("value", "");
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void removeSecureCredential(PluginCall call) {
+        String credKey = call.getString("key", "");
+        if (credKey != null && !credKey.trim().isEmpty()) {
+            SharedPreferences prefs = getContext().getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().remove(credKey.trim()).apply();
+        }
+        JSObject ret = new JSObject();
+        ret.put("removed", true);
         call.resolve(ret);
     }
 

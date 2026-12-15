@@ -11,7 +11,8 @@ import {
   StickyNote,
   Bell,
   Volume2,
-  VolumeX
+  VolumeX,
+  Check
 } from 'lucide-react';
 import { ActiveTab, AppSettings, EmotionStyleId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
@@ -54,14 +55,15 @@ import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { formatSourcePublicationTime } from '../utils/sourceFormat';
 import {
-  SUPPORTED_LANGUAGES,
+  DASHBOARD_LANGUAGE_OPTIONS,
   parseEmotionTaggedResponse,
   resolveSupportedLanguageInfo,
+  setSessionLanguageOverride,
   validateVoiceTranscript
 } from '../utils/conversationEngine';
 import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
 import { SmartActionBanner } from './SmartActionBanner';
-import { beginVoiceTurnDiagnostics, markVoiceTurnStage } from '../utils/voiceDiagnostics';
+import { beginVoiceTurnDiagnostics, markVoiceTurnStage, updateVoiceTurnMeta } from '../utils/voiceDiagnostics';
 
 interface DashboardViewProps {
   settings: AppSettings;
@@ -107,6 +109,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // 3. Quick Action Modals
   const [showScreenModal, setShowScreenModal] = useState<boolean>(false);
   const [screenStreamActive, setScreenStreamActive] = useState<boolean>(false);
+  const [showLanguageModal, setShowLanguageModal] = useState<boolean>(false);
   const [showNotesModal, setShowNotesModal] = useState<boolean>(false);
   const [notesModalTab, setNotesModalTab] = useState<'notes' | 'reminders'>('notes');
   const [notesCount, setNotesCount] = useState<number>(() => getNotes().length);
@@ -321,6 +324,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onPartial: (partial) => {
           if (sessionEnded || isCancelledRef.current) return;
           setTranscriptText(partial);
+        },
+        onSttMetadata: (meta) => {
+          updateVoiceTurnMeta(diagId, { sttSource: meta.source });
+          if (meta.firstPartialAt) {
+            markVoiceTurnStage(diagId, 'speech_first_partial');
+          }
         },
         onResult: (finalText) => {
           sessionEnded = true;
@@ -668,7 +677,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
 
       // 1.1 Check Natural Language Voice Action Intents (Apps, Notes, Reminders, Calls, YouTube, Messages)
+      markVoiceTurnStage(diagId, 'intent_check_start');
       const actionIntent = await detectVoiceActionIntentSmart(cleanedSpoken, settingsRef.current.customGeminiApiKey);
+      markVoiceTurnStage(diagId, 'intent_check_end');
       if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
         let finalSpoken = actionIntent.spokenConfirmation;
@@ -773,6 +784,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         languageHint: latestSettings.recognitionLanguage,
         speechRate: latestSettings.speechRate,
         volume: latestSettings.volume ?? 1.0,
+        onFirstRequest: () => {
+          markVoiceTurnStage(diagId, 'tts_first_request');
+        },
         onFirstAudio: () => {
           markVoiceTurnStage(diagId, 'tts_first_audio');
         },
@@ -791,6 +805,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         },
         onError: (err) => {
           if (isCancelledRef.current) return;
+          suppressContinuousOnceRef.current = true;
           const msg = err?.message || 'Selected Gemini voice playback failed.';
           markVoiceTurnStage(diagId, 'turn_error', msg);
           streamingTtsRef.current = null;
@@ -803,6 +818,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       streamingTtsRef.current = streamingTts;
 
       let recordedFirstToken = false;
+      markVoiceTurnStage(diagId, 'llm_request_start');
       const aiResult = await streamUnifiedAiChat({
         messages: [...priorHistoryContext, { sender: 'user', text: cleanedSpoken }],
         settings: latestSettings,
@@ -811,6 +827,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         contextMode: 'dashboard',
         screenFrameBase64,
         signal: controller.signal,
+        onResponse: () => {
+          markVoiceTurnStage(diagId, 'api_response_received');
+        },
         onDelta: (accumulated, _delta, emotionStyle) => {
           if (!controller.signal.aborted && !isCancelledRef.current) {
             if (!recordedFirstToken) {
@@ -824,6 +843,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         }
       });
 
+      if (aiResult.diag) {
+        updateVoiceTurnMeta(diagId, {
+          modelUsed: aiResult.diag.model,
+          retriesDelta: aiResult.diag.retries || 0,
+          backoffMsDelta: aiResult.diag.backoffMs || 0,
+          quotaScope: aiResult.diag.quotaScope,
+          errorCode: aiResult.diag.httpStatus
+        });
+      }
+
       markVoiceTurnStage(diagId, 'llm_complete');
 
       if (controller.signal.aborted || isCancelledRef.current) {
@@ -835,6 +864,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
 
       if (aiResult.isError) {
+        suppressContinuousOnceRef.current = true;
         streamingTts.cancel();
         streamingTtsRef.current = null;
         markVoiceTurnStage(diagId, 'turn_error', aiResult.reply);
@@ -925,16 +955,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       languageHint: latestSettings.recognitionLanguage,
       speechRate: latestSettings.speechRate,
       volume: latestSettings.volume ?? 1.0,
+      onFirstRequest: () => {
+        markVoiceTurnStage(currentTurnDiagRef.current, 'tts_first_request');
+      },
       onStart: () => {
         if (isCancelledRef.current) return;
+        markVoiceTurnStage(currentTurnDiagRef.current, 'tts_first_audio');
         setOrbState('speaking');
         setStatusText(isMutedRef.current ? 'MUTED...' : 'SPEAKING... • TAP TO STOP');
       },
       onEnd: () => {
+        markVoiceTurnStage(currentTurnDiagRef.current, 'tts_complete');
         scheduleNextDashboardTurn();
       },
       onError: (err) => {
+        suppressContinuousOnceRef.current = true;
         const msg = err?.message || err?.error || 'Audio playback error.';
+        markVoiceTurnStage(currentTurnDiagRef.current, 'turn_error', String(msg));
         setOrbState('error');
         setDebugError(String(msg));
         setStatusText('AUDIO ERROR • TAP TO RETRY');
@@ -942,7 +979,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
     }).catch((err: any) => {
       if (isCancelledRef.current) return;
+      suppressContinuousOnceRef.current = true;
       const msg = err?.message || 'Audio playback failed.';
+      markVoiceTurnStage(currentTurnDiagRef.current, 'turn_error', String(msg));
       setOrbState('error');
       setDebugError(String(msg));
       setStatusText('AUDIO ERROR • TAP TO RETRY');
@@ -958,12 +997,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  // Cycle Language smoothly across configured primary & regional recognition locales
-  const handleToggleLanguage = () => {
-    const idx = SUPPORTED_LANGUAGES.findIndex((l) => l.code === settings.recognitionLanguage);
-    const nextLang = SUPPORTED_LANGUAGES[(idx + 1) % SUPPORTED_LANGUAGES.length].code;
+  // Open Language Selection panel showing 12 curated languages together
+  const handleOpenLanguagePanel = () => {
     playHapticSound('switch');
-    onUpdateSettings({ recognitionLanguage: nextLang });
+    setShowLanguageModal(true);
+  };
+
+  const handleSelectDashboardLanguage = (langCode: string) => {
+    playHapticSound('switch');
+    setSessionLanguageOverride(langCode === 'auto' ? null : langCode);
+    onUpdateSettings({ recognitionLanguage: langCode });
+    setShowLanguageModal(false);
   };
 
   const handleOpenSourceLink = (e: React.MouseEvent, url: string) => {
@@ -1238,9 +1282,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </button>
 
         <button
-          onClick={handleToggleLanguage}
+          onClick={handleOpenLanguagePanel}
           className="p-2.5 rounded-2xl bg-white/70 hover:bg-white/90 backdrop-blur-xl border border-white/80 shadow-xs transition-all active:scale-95 text-left flex flex-col justify-between h-20 group"
-          title="Tap to toggle language"
+          title="Select language for Chat & Voice"
         >
           <div className="w-7 h-7 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shadow-inner group-hover:scale-105 transition-transform">
             <Globe2 className="w-3.5 h-3.5" />
@@ -1303,6 +1347,70 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <ChevronRight className="w-4 h-4 text-slate-400" />
         </button>
       </div>
+
+      {showLanguageModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in select-none"
+          onClick={() => setShowLanguageModal(false)}
+        >
+          <div
+            className="bg-white/95 backdrop-blur-2xl border border-purple-200 rounded-3xl p-5 max-w-sm w-full shadow-2xl space-y-3.5 text-slate-800"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center flex-shrink-0">
+                  <Globe2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 leading-tight">
+                    Select Language
+                  </h3>
+                  <p className="text-[10px] text-slate-500">
+                    Applies to both Chat &amp; Voice conversations
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLanguageModal(false)}
+                className="p-1.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+                aria-label="Close language selector"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 max-h-[60vh] overflow-y-auto pr-0.5">
+              {DASHBOARD_LANGUAGE_OPTIONS.map((lang) => {
+                const isSelected = settings.recognitionLanguage === lang.code;
+                return (
+                  <button
+                    key={lang.code}
+                    type="button"
+                    onClick={() => handleSelectDashboardLanguage(lang.code)}
+                    className={`min-h-[46px] p-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-1.5 ${
+                      isSelected
+                        ? 'bg-sky-50 border-sky-400 text-sky-900 shadow-xs ring-1 ring-sky-300/50'
+                        : 'bg-slate-50/90 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold truncate">{lang.nativeLabel}</div>
+                      <div className="text-[10px] text-slate-500 truncate">{lang.label}</div>
+                    </div>
+                    {isSelected && <Check className="w-3.5 h-3.5 text-sky-600 stroke-[3] flex-shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="text-[10px] text-slate-500 leading-relaxed pt-1 border-t border-slate-100">
+              Automatic detection remains active—you can still write, speak, or ask Zuzu to switch to any language anytime.
+            </p>
+          </div>
+        </div>
+      )}
 
       <NotesRemindersModal
         isOpen={showNotesModal}

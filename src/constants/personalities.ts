@@ -90,8 +90,8 @@ export const VOICE_IDENTITIES: Record<VoiceIdentity, VoiceIdentityConfig> = {
     tagline: 'Firm, articulate, balanced & warm',
     description: 'Natural male resonance powered by Gemini neural voice with crisp clarity.',
     genderBadge: '♂ MALE',
-    defaultVoiceId: 'Orus',
-    voiceName: 'Orus (Gemini Voice)',
+    defaultVoiceId: 'Fenrir',
+    voiceName: 'Fenrir (Gemini Voice)',
     avatarGradient: 'from-cyan-500 via-blue-600 to-indigo-900',
     orbColorPrimary: '#00f2fe',
     orbColorSecondary: '#4facfe',
@@ -129,89 +129,30 @@ export interface GeminiVoiceOption {
 }
 
 export const GEMINI_VOICE_OPTIONS: GeminiVoiceOption[] = [
-  // Female Gemini Prebuilt Voices
+  {
+    id: 'Aoede',
+    name: 'Aoede',
+    gender: 'female',
+    toneTag: 'Warm & Melodic',
+    description: 'Light, warm feminine conversational voice with expressive emotional nuance.',
+    previewSample: "Hey! I'm Aoede. Nice to talk with you — what's on your mind right now?"
+  },
   {
     id: 'Kore',
     name: 'Kore',
     gender: 'female',
-    toneTag: 'Firm & Melodic',
+    toneTag: 'Firm & Poised',
     description: 'Confident, poised feminine voice with warm clarity and natural rhythm.',
     previewSample: "Hi there! I'm Kore. Whenever you're ready, just ask and we'll figure it out together.",
     featured: true
   },
   {
-    id: 'Aoede',
-    name: 'Aoede',
-    gender: 'female',
-    toneTag: 'Breezy & Warm',
-    description: 'Light, effortless conversational warmth suited for everyday chat.',
-    previewSample: "Hey! I'm Aoede. Nice to talk with you — what's on your mind right now?"
-  },
-  {
-    id: 'Zephyr',
-    name: 'Zephyr',
-    gender: 'female',
-    toneTag: 'Bright & Vibrant',
-    description: 'Energetic, upbeat tone that feels lively and encouraging.',
-    previewSample: "Hey! I'm Zephyr, bright and ready to help with whatever you're working on today!"
-  },
-  {
-    id: 'Leda',
-    name: 'Leda',
-    gender: 'female',
-    toneTag: 'Youthful & Natural',
-    description: 'Fresh, approachable feminine timbre with smooth pacing.',
-    previewSample: "Hi! I'm Leda. Let's keep things easy and get straight to what you need."
-  },
-  {
-    id: 'Callirrhoe',
-    name: 'Callirrhoe',
-    gender: 'female',
-    toneTag: 'Easy-going',
-    description: 'Relaxed, calm presence for gentle late-night or study conversations.',
-    previewSample: "Hello there, I'm Callirrhoe. Take your time — I'm right here listening."
-  },
-  {
-    id: 'Autonoe',
-    name: 'Autonoe',
-    gender: 'female',
-    toneTag: 'Bright & Clear',
-    description: 'Crisp, articulate delivery great for quick explanations and facts.',
-    previewSample: "Hi, I'm Autonoe. Ask me anything and I'll walk you through it clearly."
-  },
-  {
-    id: 'Despina',
-    name: 'Despina',
-    gender: 'female',
-    toneTag: 'Smooth & Poised',
-    description: 'Velvety, reassuring tone with expressive emotional nuance.',
-    previewSample: "Hello! I'm Despina. Let's make today feel a little smoother together."
-  },
-  {
-    id: 'Erinome',
-    name: 'Erinome',
-    gender: 'female',
-    toneTag: 'Clear & Expressive',
-    description: 'Dynamic, story-friendly voice with balanced vocal warmth.',
-    previewSample: "Hey there, I'm Erinome. Tell me what you're curious about today!"
-  },
-  {
-    id: 'Sulafat',
-    name: 'Sulafat',
-    gender: 'female',
-    toneTag: 'Warm & Caring',
-    description: 'Gentle, supportive companion voice with comforting warmth.',
-    previewSample: "হ্যালো! আমি সুলাফাত। আপনার যেকোনো কথায় আমি পাশে আছি।"
-  },
-
-  // Male Gemini Prebuilt Voices
-  {
-    id: 'Orus',
-    name: 'Orus',
+    id: 'Fenrir',
+    name: 'Fenrir',
     gender: 'male',
-    toneTag: 'Firm & Crisp',
-    description: 'Grounded, crisp male voice built for clear everyday assistance.',
-    previewSample: "Hey there, I'm Orus. Everything is ready whenever you want to dive in.",
+    toneTag: 'Energetic & Warm',
+    description: 'Expressive, warm male voice with lively conversational momentum.',
+    previewSample: "Hey! I'm Fenrir. Ready when you are — let's get things moving!",
     featured: true
   },
   {
@@ -226,51 +167,31 @@ export const GEMINI_VOICE_OPTIONS: GeminiVoiceOption[] = [
     id: 'Charon',
     name: 'Charon',
     gender: 'male',
-    toneTag: 'Informative & Deep',
-    description: 'Rich, calm baritone well-suited for deep explanations and focus.',
+    toneTag: 'Deep & Calm',
+    description: 'Rich, calm male baritone well-suited for deep explanations and focus.',
     previewSample: "Good to hear from you. I'm Charon — let's explore whatever you need."
-  },
-  {
-    id: 'Fenrir',
-    name: 'Fenrir',
-    gender: 'male',
-    toneTag: 'Energetic',
-    description: 'Expressive, bold tone with lively conversational momentum.',
-    previewSample: "Hey! I'm Fenrir. Ready when you are — let's get things moving!"
-  },
-  {
-    id: 'Iapetus',
-    name: 'Iapetus',
-    gender: 'male',
-    toneTag: 'Clear & Steady',
-    description: 'Clean, composed male voice with crisp pronunciation.',
-    previewSample: "Hello, I'm Iapetus. Ask away and I'll give you a clear answer."
-  },
-  {
-    id: 'Umbriel',
-    name: 'Umbriel',
-    gender: 'male',
-    toneTag: 'Easy-going',
-    description: 'Laid-back, natural friend-like male tone without stiffness.',
-    previewSample: "Hey, I'm Umbriel. Just tell me what you're thinking and we'll sort it out."
-  },
-  {
-    id: 'Algieba',
-    name: 'Algieba',
-    gender: 'male',
-    toneTag: 'Smooth & Warm',
-    description: 'Warm, even-toned male companion voice with pleasant resonance.',
-    previewSample: "Hi there, I'm Algieba. Let me know how I can help out today."
-  },
-  {
-    id: 'Enceladus',
-    name: 'Enceladus',
-    gender: 'male',
-    toneTag: 'Soft & Calm',
-    description: 'Gentle, low-key breathy voice ideal for quiet conversations.',
-    previewSample: "হ্যালো! আমি এন্সেলাডাস। একদম শান্তভাবে বলুন, কী নিয়ে কথা বলব?"
   }
 ];
+
+export const LEGACY_VOICE_IDENTITY_HINTS: Record<string, VoiceIdentity> = {
+  orus: 'male',
+  iapetus: 'male',
+  umbriel: 'male',
+  algieba: 'male',
+  enceladus: 'male',
+  brian_deep: 'male',
+  george_warm: 'male',
+  zephyr: 'female',
+  leda: 'female',
+  callirrhoe: 'female',
+  autonoe: 'female',
+  despina: 'female',
+  erinome: 'female',
+  sulafat: 'female',
+  sarah_soft: 'female',
+  aria_expressive: 'female',
+  kore_firm: 'female'
+};
 
 export function getGeminiVoiceByName(voiceName?: string): GeminiVoiceOption | undefined {
   if (!voiceName) return undefined;
@@ -281,13 +202,14 @@ export function getGeminiVoiceByName(voiceName?: string): GeminiVoiceOption | un
 export function getDefaultGeminiVoiceForIdentity(identity: VoiceIdentity): GeminiVoiceOption {
   return identity === 'female'
     ? GEMINI_VOICE_OPTIONS.find(v => v.id === 'Kore')!
-    : GEMINI_VOICE_OPTIONS.find(v => v.id === 'Orus')!;
+    : GEMINI_VOICE_OPTIONS.find(v => v.id === 'Fenrir')!;
 }
 
 export function resolveGeminiVoiceForSettings(voiceName: string | undefined, identity: VoiceIdentity): GeminiVoiceOption {
   const matched = getGeminiVoiceByName(voiceName);
   if (matched) return matched;
-  return getDefaultGeminiVoiceForIdentity(identity);
+  const clean = (voiceName || '').trim().toLowerCase();
+  const hintedIdentity = clean ? LEGACY_VOICE_IDENTITY_HINTS[clean] || identity : identity;
+  return getDefaultGeminiVoiceForIdentity(hintedIdentity);
 }
-
 

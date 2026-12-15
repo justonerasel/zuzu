@@ -74,11 +74,17 @@
         <package android:name="com.google.android.calculator" />
         <package android:name="com.google.android.deskclock" />
         <package android:name="com.android.dialer" />
+        <package android:name="com.google.android.dialer" />
         <package android:name="com.android.vending" />
         <package android:name="com.google.android.apps.photos" />
         <package android:name="com.zhiliaoapp.musically" />
         <package android:name="com.bKash.customerapp" />
         <package android:name="com.konasl.nagad" />
+        <package android:name="com.dbbl.mbs.apps.main" />
+        <package android:name="com.pathao.user" />
+        <package android:name="com.global.foodpanda.android" />
+        <package android:name="com.daraz.android" />
+        <package android:name="com.ubercab" />
     </queries>
 
     <application

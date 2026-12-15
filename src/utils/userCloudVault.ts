@@ -46,6 +46,7 @@ function buildSanitizedVaultFields(uid: string) {
     zuPhone: _legacyPhone,
     zuToken: _legacyToken,
     zuVaultKey: _legacyVaultKey,
+    customGeminiApiKey: _omitApiKey,
     ...cleanSettings
   } = raw.settings || {};
 
@@ -252,14 +253,13 @@ export async function hydrateUserIsolatedWorkspace(user: User): Promise<{
     return { profile, settings: restoredSettings, restoredFromCloud: true };
   }
 
-  // Case 2: First-ever Firebase Auth login on this device — check if there is a cached local snapshot for THIS uid
+  // Case 2: Cached local snapshot for THIS uid — keep conversations local on device without automatic cloud upload
   const localUidSnapshot = getUserNamespaceSnapshot(uid);
   if (localUidSnapshot) {
     const restoredSettings = restoreAllBackupPayload(localUidSnapshot, {
       userNickname: profile.displayName
     });
     setStoredActiveAuthUid(uid);
-    await pushActiveVaultToCloud(user, true).catch(() => {});
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('zuzu-workspace-switched'));
       window.dispatchEvent(new CustomEvent('zuzu-notes-reminders-changed'));
@@ -269,7 +269,7 @@ export async function hydrateUserIsolatedWorkspace(user: User): Promise<{
 
   // Case 3: Brand-new Firebase account.
   // If another account was previously active on device, do NOT carry over their workspace.
-  // If current workspace holds pre-login guest data (no previous uid), preserve & migrate it cleanly into this new account!
+  // Keep conversations strictly local on device; cloud upload only happens if the user explicitly triggers backup.
   if (previousActiveUid && previousActiveUid !== uid) {
     resetWorkspaceToCleanGuestState();
   } else if (!hasMeaningfulPreLoginUserData()) {
@@ -280,7 +280,6 @@ export async function hydrateUserIsolatedWorkspace(user: User): Promise<{
     userNickname: profile.displayName
   });
   setStoredActiveAuthUid(uid);
-  await pushActiveVaultToCloud(user, true).catch(() => {});
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('zuzu-workspace-switched'));
     window.dispatchEvent(new CustomEvent('zuzu-notes-reminders-changed'));

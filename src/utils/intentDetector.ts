@@ -359,11 +359,22 @@ export async function executeAppLaunchIntent(
           message: isBengali ? `ঠিক আছে, ${matched} ওপেন করছি।` : `Opening ${matched} for you.`
         };
       }
+      const installed = Boolean(res?.installed);
+      const nativeReason = String(res?.reason || '').trim();
+      if (installed) {
+        return {
+          executed: false,
+          installed: true,
+          message: isBengali
+            ? `${displayApp} আপনার ফোনে ইনস্টল করা আছে, কিন্তু এখন ওপেন করা যায়নি${nativeReason ? `: ${nativeReason}` : '। অনুগ্রহ করে ডিভাইস পারমিশন বা অ্যাপ স্ট্যাটাস দেখুন।'}`
+            : `${displayApp} is installed on your device, but Android blocked or failed launching it${nativeReason ? ` (${nativeReason})` : '.'}`
+        };
+      }
       return {
         executed: false,
         installed: false,
         message: isBengali
-          ? `আপনার ফোনে ${displayApp} অ্যাপটি ইনস্টল করা নেই।`
+          ? `আপনার ফোনে ${displayApp} অ্যাপটি ইনস্টল করা নেই${nativeReason ? ` (${nativeReason})` : '।'}`
           : `${displayApp} is not installed on your device.`
       };
     }
@@ -650,17 +661,22 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
     .replace(/^(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|please\s+|just\s+|kindly\s+)+/i, '')
     .trim();
   const enOpenMatch = cleanedOpenText.match(
-    /^(?:open|launch|start)\s+(?:up\s+)?(?:the\s+|my\s+)?(.+?)(?:\s+app)?(?:\s+(?:for\s+me|on\s+my\s+phone|right\s+now|now|please))?[.!?]*$/i
+    /^(?:open|launch|start)\s+(?:up\s+)?(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|for\s+me|on\s+my\s+phone|right\s+now|now|please))*[.!?]*$/i
   );
-  const bnOpenMatch = isBengali
+  const bnNounFirstOpenMatch = isBengali
     ? text.match(
-        /^(?:দয়া করে\s+|একটু\s+|প্লিজ\s+|আমার\s+|ফোনের\s+)*(.+?)\s*(?:অ্যাপ(?:টি|টা)?\s*)?(?:ওপেন\s*করো|ওপেন\s*কর|ওপেন|চালু\s*করো|চালু\s*কর|খোলো|খুলো|খুলুন|খুলে\s*দাও)[.!?।]*$/i
+        /^(?:দয়া করে\s+|একটু\s+|প্লিজ\s+|আমার\s+|ফোনের\s+)*(.+?)\s*(?:অ্যাপ(?:টি|টা)?\s*)?(?:ওপেন\s*(?:করে\s*দাও|করো|করুন|কর)|চালু\s*(?:করে\s*দাও|করো|করুন|কর)|খোলো|খুলো|খুলুন|খুলে\s*(?:দাও|দে))(?:\s*(?:তো|না|প্লিজ|ভাই))?[.!?।]*$/i
+      )
+    : null;
+  const bnVerbFirstOpenMatch = isBengali
+    ? text.match(
+        /^(?:দয়া করে\s+|একটু\s+|প্লিজ\s+)*(?:ওপেন\s*(?:করে\s*দাও|করো|করুন|কর)|চালু\s*(?:করে\s*দাও|করো|করুন|কর)|খোলো|খুলো|খুলুন|খুলে\s*(?:দাও|দে))\s+(?:আমার\s+|ফোনের\s+)?(.+?)(?:\s*অ্যাপ(?:টি|টা)?)?(?:\s*(?:তো|না|প্লিজ|ভাই))?[.!?।]*$/i
       )
     : null;
 
-  const openCandidate = (enOpenMatch?.[1] || bnOpenMatch?.[1] || '')
+  const openCandidate = (enOpenMatch?.[1] || bnNounFirstOpenMatch?.[1] || bnVerbFirstOpenMatch?.[1] || '')
     .replace(/^(?:my|the)\s+/i, '')
-    .replace(/\s+(?:app|অ্যাপ(?:টি|টা)?)$/i, '')
+    .replace(/(?:\s+(?:app|for\s+me|on\s+my\s+phone|right\s+now|now|please|অ্যাপ(?:টি|টা)?))+$/i, '')
     .trim();
   const nonAppTargets =
     /^(?:a\s+chat|new\s+chat|chat|conversation|voice\s+mode|screen\s+share|a\s+link|this|that|it|the\s+door|the\s+window|my\s+eyes|your\s+eyes|google\s+(?:and|to)\s+search|browser\s+(?:and|to)\s+search|notes?|reminders?|history)$/i;
@@ -672,11 +688,11 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
     let url = '';
     let special: string | undefined;
 
-    if (/\bmessenger\b|fb\s+messenger|মেসেঞ্জার/i.test(rawApp)) {
+    if (/\bmessenger\b|fb\s+messenger|মেসেঞ্জার|ম্যাসেঞ্জার/i.test(rawApp)) {
       appName = 'Messenger';
       packageName = 'com.facebook.orca';
       url = 'https://www.messenger.com';
-    } else if (/\b(?:facebook|fb)\b|ফেসবুক/i.test(rawApp)) {
+    } else if (/\b(?:facebook|fb)\b|ফেসবুক|ফেইসবুক/i.test(rawApp)) {
       appName = 'Facebook';
       packageName = 'com.facebook.katana';
       url = 'https://www.facebook.com';
@@ -684,7 +700,7 @@ export function detectVoiceActionIntent(rawTranscript: string): VoiceActionInten
       appName = 'YouTube';
       packageName = 'com.google.android.youtube';
       url = 'https://www.youtube.com';
-    } else if (/\b(?:whatsapp|wa)\b|হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ/i.test(rawApp)) {
+    } else if (/\b(?:whatsapp|wa)\b|হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ|হোয়াটস্যাপ|হোয়াটস্যাপ/i.test(rawApp)) {
       appName = 'WhatsApp';
       packageName = 'com.whatsapp';
       url = 'https://wa.me';

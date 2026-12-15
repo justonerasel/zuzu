@@ -44,7 +44,7 @@ import {
 import { MicrophonePermissionModal } from './MicrophonePermissionModal';
 import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
 import { SmartActionBanner } from './SmartActionBanner';
-import { beginVoiceTurnDiagnostics, markVoiceTurnStage } from '../utils/voiceDiagnostics';
+import { beginVoiceTurnDiagnostics, markVoiceTurnStage, updateVoiceTurnMeta } from '../utils/voiceDiagnostics';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
 import { captureFreshScreenFrame, stopScreenShare, subscribeScreenShare } from '../utils/screenShare';
@@ -276,6 +276,12 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         onPartial: (partialText) => {
           if (sessionEnded || isCancelledRef.current) return;
           setTranscript(partialText);
+        },
+        onSttMetadata: (meta) => {
+          updateVoiceTurnMeta(diagId, { sttSource: meta.source });
+          if (meta.firstPartialAt) {
+            markVoiceTurnStage(diagId, 'speech_first_partial');
+          }
         },
         onResult: (finalText) => {
           sessionEnded = true;
@@ -563,6 +569,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       languageHint: latestSettings.recognitionLanguage,
       speechRate: latestSettings.speechRate,
       volume: latestSettings.volume ?? 1.0,
+      onFirstRequest: () => {
+        markVoiceTurnStage(currentTurnDiagRef.current, 'tts_first_request');
+      },
       onStart: () => {
         if (isCancelledRef.current) return;
         markVoiceTurnStage(currentTurnDiagRef.current, 'tts_first_audio');
@@ -577,6 +586,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       },
       onError: (err) => {
         console.warn('Speech playback error:', err);
+        suppressContinuousOnceRef.current = true;
         markVoiceTurnStage(currentTurnDiagRef.current, 'turn_error', String(err?.message || 'playback error'));
         setIsSpeaking(false);
         setIsProcessing(false);
@@ -587,6 +597,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       }
     }).catch((err: any) => {
       if (isCancelledRef.current) return;
+      suppressContinuousOnceRef.current = true;
       markVoiceTurnStage(currentTurnDiagRef.current, 'turn_error', String(err?.message || 'playback failed'));
       setIsSpeaking(false);
       setIsProcessing(false);
@@ -732,7 +743,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       }
 
       // 1.2 Natural Language Voice Command Action Intents (Apps, Notes, Reminders, Calls, YouTube, Messages)
+      markVoiceTurnStage(diagId, 'intent_check_start');
       const actionIntent = await detectVoiceActionIntentSmart(cleanSpokenText, settingsRef.current.customGeminiApiKey);
+      markVoiceTurnStage(diagId, 'intent_check_end');
       if (isCancelledRef.current) return;
       if (actionIntent.hasActionIntent) {
         let finalSpoken = actionIntent.spokenConfirmation;
@@ -850,6 +863,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         languageHint: latestSettings.recognitionLanguage,
         speechRate: latestSettings.speechRate,
         volume: latestSettings.volume ?? 1.0,
+        onFirstRequest: () => {
+          markVoiceTurnStage(diagId, 'tts_first_request');
+        },
         onFirstAudio: () => {
           markVoiceTurnStage(diagId, 'tts_first_audio');
         },
@@ -869,6 +885,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         },
         onError: (err) => {
           if (isCancelledRef.current) return;
+          suppressContinuousOnceRef.current = true;
           const msg = err?.message || 'Selected Gemini voice playback failed.';
           markVoiceTurnStage(diagId, 'turn_error', msg);
           streamingTtsRef.current = null;
@@ -883,6 +900,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       streamingTtsRef.current = streamingTts;
 
       let recordedFirstToken = false;
+      markVoiceTurnStage(diagId, 'llm_request_start');
       const aiResult = await streamUnifiedAiChat({
         messages: [...priorHistoryContext, { sender: 'user', text: cleanSpokenText }],
         settings: latestSettings,
@@ -891,6 +909,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         contextMode: 'voice',
         screenFrameBase64,
         signal: controller.signal,
+        onResponse: () => {
+          markVoiceTurnStage(diagId, 'api_response_received');
+        },
         onDelta: (accumulated, _delta, emotionStyle) => {
           if (!controller.signal.aborted && !isCancelledRef.current) {
             if (!recordedFirstToken) {
@@ -903,6 +924,16 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         }
       });
 
+      if (aiResult.diag) {
+        updateVoiceTurnMeta(diagId, {
+          modelUsed: aiResult.diag.model,
+          retriesDelta: aiResult.diag.retries || 0,
+          backoffMsDelta: aiResult.diag.backoffMs || 0,
+          quotaScope: aiResult.diag.quotaScope,
+          errorCode: aiResult.diag.httpStatus
+        });
+      }
+
       markVoiceTurnStage(diagId, 'llm_complete');
 
       if (controller.signal.aborted || isCancelledRef.current) {
@@ -913,6 +944,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       }
 
       if (aiResult.isError) {
+        suppressContinuousOnceRef.current = true;
         streamingTts.cancel();
         streamingTtsRef.current = null;
         markVoiceTurnStage(diagId, 'turn_error', aiResult.reply);

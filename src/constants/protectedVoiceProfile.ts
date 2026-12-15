@@ -14,7 +14,7 @@ import {
  * ---------------------------------------------------------------------------
  * Do NOT weaken, replace, or simplify the protected voice configuration:
  * - TTS Models: gemini-3.8-flash-tts & gemini-3.8-flash-lite-tts
- * - Default Voices: Orus (male) & Kore (female), plus full 17 Gemini voices
+ * - Approved 5 Gemini Voices: Aoede, Kore (female), Fenrir, Puck, Charon (male)
  * - GF Mode prompt + 4 intensity directives (sweet, romantic, playful, flirty)
  * - 11 Emotion Delivery Styles & natural pauses/rhythm
  *
@@ -25,9 +25,10 @@ export const PROTECTED_VOICE_CONFIG = Object.freeze({
   primaryTtsModel: 'gemini-3.8-flash-tts',
   fallbackTtsModel: 'gemini-3.8-flash-lite-tts',
   ttsApiVersion: 'v1beta',
-  defaultMaleVoice: 'Orus',
+  defaultMaleVoice: 'Fenrir',
   defaultFemaleVoice: 'Kore',
-  minimumGeminiVoicesCount: 17,
+  allowedVoiceIds: Object.freeze(['Aoede', 'Kore', 'Fenrir', 'Puck', 'Charon'] as const),
+  minimumGeminiVoicesCount: 5,
   gfModePromptFingerprint:
     'You are an affectionate, warm, witty, and softly flirtatious girlfriend companion. Vary your emotions naturally—joyful, tender, slightly shy at compliments, playfully pouting when teased, and deeply empathetic when needed. Never call the user Sir, never repeat canned pet names or robotic phrases, and keep everything respectful.',
   protectedPersonalityIds: Object.freeze([
@@ -76,8 +77,13 @@ export function verifyProtectedVoiceProfileIntegrity(params?: {
   if (VOICE_IDENTITIES.female.defaultVoiceId !== PROTECTED_VOICE_CONFIG.defaultFemaleVoice) {
     failures.push(`Female default voice drifted: ${VOICE_IDENTITIES.female.defaultVoiceId}`);
   }
-  if (GEMINI_VOICE_OPTIONS.length < PROTECTED_VOICE_CONFIG.minimumGeminiVoicesCount) {
-    failures.push(`Gemini voices reduced: ${GEMINI_VOICE_OPTIONS.length}`);
+  const actualVoiceIds = GEMINI_VOICE_OPTIONS.map((v) => v.id);
+  const expectedVoiceIds = [...PROTECTED_VOICE_CONFIG.allowedVoiceIds];
+  if (
+    actualVoiceIds.length !== expectedVoiceIds.length ||
+    expectedVoiceIds.some((id) => !actualVoiceIds.includes(id))
+  ) {
+    failures.push(`Gemini voices mismatch: expected [${expectedVoiceIds.join(', ')}], got [${actualVoiceIds.join(', ')}]`);
   }
   const gfMode = PERSONALITIES['GF Mode'];
   if (!gfMode || gfMode.prompt !== PROTECTED_VOICE_CONFIG.gfModePromptFingerprint) {

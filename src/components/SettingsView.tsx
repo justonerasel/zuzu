@@ -10,7 +10,6 @@ import {
   Play, 
   Globe2, 
   FileText,
-  UserCheck,
   CheckCircle2,
   Mic,
   Cpu,
@@ -50,7 +49,8 @@ import {
   ClipboardPaste,
   Square,
   Bell,
-  Clock
+  Clock,
+  Lock
 } from 'lucide-react';
 import { 
   AppSettings, 
@@ -92,6 +92,8 @@ import {
 import { speakText, stopSpeaking, playHapticSound } from '../utils/audio';
 import { 
   validateGeminiApiKey, 
+  runGeminiLatencyAndConnectionTest,
+  GeminiLatencyAndConnectionReport,
   APP_VERSION 
 } from '../utils/apiConfig';
 import { 
@@ -141,7 +143,6 @@ interface SettingsViewProps {
 export type SettingsCategoryId = 
   | 'profile'
   | 'zuzu_ai'
-  | 'voice_speech'
   | 'personality'
   | 'orb_animation'
   | 'theme'
@@ -196,26 +197,11 @@ const CATEGORIES: CategoryCardInfo[] = [
     }
   },
   {
-    id: 'voice_speech',
-    title: 'Voice Identity & Speech',
-    subtitle: 'Curated Gemini neural voices, preview & playback speed',
-    icon: Volume2,
-    badge: 'Gemini Voices',
-    colorTheme: {
-      bg: 'bg-emerald-50/70 hover:bg-emerald-50',
-      border: 'border-emerald-200/80',
-      iconBg: 'bg-emerald-100 text-emerald-700',
-      iconColor: 'text-emerald-600',
-      pillBg: 'bg-emerald-100/80',
-      pillColor: 'text-emerald-700'
-    }
-  },
-  {
     id: 'personality',
-    title: 'Personality & Mode',
-    subtitle: '7 AI personalities, greeting style, timing, Zen G & GF Mode',
+    title: 'Personality, Voice & Mode',
+    subtitle: '5 Gemini voices, 7 AI modes, playback calibration & greeting',
     icon: Smile,
-    badge: '7 Modes',
+    badge: '5 Voices • 7 Modes',
     colorTheme: {
       bg: 'bg-fuchsia-50/70 hover:bg-fuchsia-50',
       border: 'border-fuchsia-200/80',
@@ -468,12 +454,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSignedOut
 }) => {
   // Navigation State
-  const [activeCategory, setActiveCategory] = useState<SettingsCategoryId | null>(initialCategory);
+  const normalizeCategory = (cat: SettingsCategoryId | string | null): SettingsCategoryId | null => {
+    if (!cat) return null;
+    if (cat === 'voice_speech') return 'personality';
+    return cat as SettingsCategoryId;
+  };
+  const [activeCategory, setActiveCategory] = useState<SettingsCategoryId | null>(() =>
+    normalizeCategory(initialCategory)
+  );
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     if (initialCategory) {
-      setActiveCategory(initialCategory);
+      setActiveCategory(normalizeCategory(initialCategory));
     }
   }, [initialCategory]);
 
@@ -490,17 +483,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [geminiKeyInput, setGeminiKeyInput] = useState(settings.customGeminiApiKey || '');
   const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [testingGemini, setTestingGemini] = useState(false);
+  const [runningLatencyTest, setRunningLatencyTest] = useState(false);
   const [geminiTestStatus, setGeminiTestStatus] = useState<string | null>(null);
   const [geminiLatencyMs, setGeminiLatencyMs] = useState<number | null>(null);
+  const [geminiLatencyReport, setGeminiLatencyReport] = useState<GeminiLatencyAndConnectionReport | null>(null);
   const [geminiValidation, setGeminiValidation] = useState<'idle' | 'validating' | 'valid' | 'failed'>('idle');
 
   useEffect(() => {
     setGeminiKeyInput(settings.customGeminiApiKey || '');
   }, [settings.customGeminiApiKey]);
 
-  // Voice Preview & Filter State
+  // Voice Preview State
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
-  const [voiceGenderFilter, setVoiceGenderFilter] = useState<'all' | 'female' | 'male'>('all');
 
   // Orb Live Preview State & Language Search State
   const [previewOrbState, setPreviewOrbState] = useState<OrbState>('idle');
@@ -679,6 +673,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!keyToTest) {
       setGeminiValidation('idle');
       setGeminiLatencyMs(null);
+      setGeminiLatencyReport(null);
       setGeminiTestStatus('Please enter a Gemini API key first.');
       playHapticSound('listen_stop');
       return;
@@ -709,6 +704,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       playHapticSound('listen_stop');
     } finally {
       setTestingGemini(false);
+    }
+  };
+
+  const handleRunLatencyTest = async () => {
+    const keyToTest = geminiKeyInput.trim() || settings.customGeminiApiKey.trim();
+    if (!keyToTest) {
+      setGeminiValidation('idle');
+      setGeminiLatencyReport(null);
+      setGeminiTestStatus('Please enter a Gemini API key first to run the Latency Test.');
+      playHapticSound('listen_stop');
+      return;
+    }
+
+    const activeVoice = resolveGeminiVoiceForSettings(settings.geminiVoiceName, settings.activeIdentity);
+    setRunningLatencyTest(true);
+    setGeminiValidation('validating');
+    setGeminiLatencyReport(null);
+    setGeminiTestStatus(`Running live Auth, Text Streaming, ${activeVoice.name} Voice TTS & Live API latency test...`);
+    playHapticSound('message_sent');
+
+    try {
+      const report = await runGeminiLatencyAndConnectionTest({
+        apiKey: keyToTest,
+        voiceName: activeVoice.id,
+        voiceIdentity: activeVoice.gender
+      });
+      setGeminiLatencyReport(report);
+      if (report.success) {
+        setGeminiValidation('valid');
+        setGeminiLatencyMs(report.textFirstTokenMs ?? report.authLatencyMs ?? null);
+        setGeminiTestStatus(report.summary);
+        playHapticSound('listen_start');
+      } else {
+        setGeminiValidation('failed');
+        setGeminiLatencyMs(report.authLatencyMs ?? null);
+        setGeminiTestStatus(report.error || report.summary);
+        playHapticSound('listen_stop');
+      }
+    } catch (err: any) {
+      setGeminiValidation('failed');
+      setGeminiLatencyReport(null);
+      setGeminiTestStatus(err?.message || 'Latency test failed.');
+      playHapticSound('listen_stop');
+    } finally {
+      setRunningLatencyTest(false);
     }
   };
 
@@ -1084,7 +1124,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <div className="text-[10px] text-slate-500 truncate">
                         {firebaseUser
                           ? firebaseUser.email || firebaseUser.phoneNumber || `UID: ${firebaseUser.uid.slice(0, 10)}...`
-                          : 'Offline Local Mode • Sign in for cloud isolation & sync'}
+                          : 'Private Local Mode • Data stays strictly on this device'}
                       </div>
                     </div>
                     {firebaseUser && (
@@ -1216,9 +1256,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </div>
                         )}
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-500 font-semibold">Last synced:</span>
+                          <span className="text-slate-500 font-semibold">Last manual backup:</span>
                           <span className="text-slate-600">
-                            {settings.zuLastSyncedAt ? new Date(settings.zuLastSyncedAt).toLocaleString() : 'Auto-sync active'}
+                            {settings.zuLastSyncedAt ? new Date(settings.zuLastSyncedAt).toLocaleString() : 'Local-only (Manual backup)'}
                           </span>
                         </div>
 
@@ -1327,7 +1367,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </div>
                       )}
 
-                      {/* Sync & Sign Out */}
+                      {/* Manual Backup & Sign Out */}
                       <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
@@ -1346,7 +1386,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 playHapticSound('message_sent');
                               }
                             } catch (err: any) {
-                              setAuthStatusMsg({ type: 'err', text: err?.message || 'Cloud sync failed.' });
+                              setAuthStatusMsg({ type: 'err', text: err?.message || 'Backup failed.' });
                             } finally {
                               setAuthBusyAction(null);
                             }
@@ -1354,7 +1394,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className="min-h-[40px] py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-1 shadow-xs disabled:opacity-50"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${authBusyAction === 'sync' ? 'animate-spin' : ''}`} />
-                          <span>{authBusyAction === 'sync' ? 'Syncing...' : 'Sync Now'}</span>
+                          <span>{authBusyAction === 'sync' ? 'Backing up...' : 'Backup Now'}</span>
                         </button>
 
                         <button
@@ -1365,7 +1405,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             setAuthStatusMsg(null);
                             try {
                               const uid = firebaseUser.uid;
-                              await pushActiveVaultToCloud(firebaseUser, true).catch(() => {});
                               await signOutFirebaseUser();
                               const cleanGuest = performIsolatedSignOutCleanup(uid);
                               onUpdateSettings(cleanGuest);
@@ -1374,7 +1413,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               updateCounts();
                               setAuthStatusMsg({
                                 type: 'ok',
-                                text: 'Signed out cleanly. Private workspace data has been cleared from the active session.'
+                                text: 'Signed out cleanly. Private session data has been cleared.'
                               });
                               playHapticSound('listen_stop');
                             } finally {
@@ -1451,7 +1490,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ) : (
                     <div className="space-y-2.5 pt-2 border-t border-slate-100">
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        Sign in using your verified Google account or SMS Mobile OTP to isolate your personal chats, reminders, notes, memories, and API settings across devices.
+                        Sign in with Google or Mobile OTP only if you want optional profile isolation or manual backup. Conversations remain strictly local on this device and API keys are never uploaded.
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <button
@@ -1755,12 +1794,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </button>
                     </div>
 
-                    {/* Test Connection & Save & Apply Configuration */}
+                    {/* Test Connection, Save & Apply, and Latency Test */}
                     <div className="grid grid-cols-2 gap-2 pt-1">
                       <button
                         type="button"
                         onClick={handleTestGemini}
-                        disabled={testingGemini}
+                        disabled={testingGemini || runningLatencyTest}
                         className="py-2.5 px-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${testingGemini ? 'animate-spin' : ''}`} />
@@ -1770,13 +1809,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         onClick={handleSaveAndApplyGemini}
-                        disabled={testingGemini}
+                        disabled={testingGemini || runningLatencyTest}
                         className="py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
                       >
                         <Check className="w-3.5 h-3.5" />
                         <span>Save &amp; Apply</span>
                       </button>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={handleRunLatencyTest}
+                      disabled={testingGemini || runningLatencyTest}
+                      className="w-full py-2.5 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                    >
+                      <Activity className={`w-3.5 h-3.5 ${runningLatencyTest ? 'animate-pulse' : ''}`} />
+                      <span>{runningLatencyTest ? 'Running Latency Test...' : 'Run Latency Test (Chat, Voice TTS & Live API)'}</span>
+                    </button>
                   </div>
 
                   {/* Status / Diagnostic Message */}
@@ -1800,296 +1849,70 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <span>{geminiTestStatus}</span>
                     </div>
                   )}
-                </div>
 
-                {/* API Key Security Notice */}
-                <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-2xl flex items-start gap-2.5 text-slate-600">
-                  <ShieldCheck className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
-                  <div className="text-[10px] leading-relaxed">
-                    <strong className="text-slate-800">Local Key Storage:</strong> Your Google Gemini API key is saved privately on this device and used for both text chat and voice conversations.
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* ----------------------------------------------------------- */}
-            {/* 3. VOICE & SPEECH SUB-PAGE — CURATED GEMINI VOICES          */}
-            {/* ----------------------------------------------------------- */}
-            {activeCategory === 'voice_speech' && (
-              <div className="space-y-3.5 animate-fade-in text-slate-800">
-                {/* Primary Voice Identity Card */}
-                <div className="p-4 bg-white/90 border border-emerald-100 rounded-2xl shadow-xs space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                      <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Primary Voice Identity</span>
-                    </div>
-                    <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 font-bold">
-                      {resolveGeminiVoiceForSettings(settings.geminiVoiceName, settings.activeIdentity).name}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <button
-                      onClick={() => {
-                        const curr = resolveGeminiVoiceForSettings(settings.geminiVoiceName, 'male');
-                        const nextVoice = curr.gender === 'male' ? curr.id : getDefaultGeminiVoiceForIdentity('male').id;
-                        onUpdateSettings({ activeIdentity: 'male', geminiVoiceName: nextVoice });
-                        playHapticSound('switch');
-                      }}
-                      className={`p-3 rounded-xl border text-left transition-all ${
-                        settings.activeIdentity === 'male'
-                          ? 'bg-blue-50 border-blue-400 text-blue-900 shadow-xs'
-                          : 'bg-slate-50 border-slate-200 text-slate-600'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="font-bold text-xs">♂ Male Zuzu</span>
-                        {settings.activeIdentity === 'male' && <Check className="w-3.5 h-3.5 text-blue-600 stroke-[3]" />}
+                  {/* Detailed Real Latency Breakdown */}
+                  {geminiLatencyReport && (
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                      <div className="flex items-center justify-between text-[10px] font-bold text-slate-700 uppercase tracking-wider">
+                        <span>Live Gemini Latency Breakdown</span>
+                        <span className="font-mono text-indigo-700">{geminiLatencyReport.voiceName} Voice</span>
                       </div>
-                      <p className="text-[10px] text-slate-500">Articulate, warm &amp; grounded</p>
-                    </button>
-
-                    <button
-                      onClick={() => {
-                        const curr = resolveGeminiVoiceForSettings(settings.geminiVoiceName, 'female');
-                        const nextVoice = curr.gender === 'female' ? curr.id : getDefaultGeminiVoiceForIdentity('female').id;
-                        onUpdateSettings({ activeIdentity: 'female', geminiVoiceName: nextVoice });
-                        playHapticSound('switch');
-                      }}
-                      className={`p-3 rounded-xl border text-left transition-all ${
-                        settings.activeIdentity === 'female'
-                          ? 'bg-purple-50 border-purple-400 text-purple-900 shadow-xs'
-                          : 'bg-slate-50 border-slate-200 text-slate-600'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="font-bold text-xs">♀ Female Zuzu</span>
-                        {settings.activeIdentity === 'female' && <Check className="w-3.5 h-3.5 text-purple-600 stroke-[3]" />}
-                      </div>
-                      <p className="text-[10px] text-slate-500">Warm, natural &amp; melodic</p>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Gemini Prebuilt Voices Selector */}
-                <div className="p-4 bg-white/95 border border-emerald-100 rounded-2xl shadow-xs space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Gemini Neural Voices</span>
-                    </div>
-                    <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 font-bold">
-                      {GEMINI_VOICE_OPTIONS.length} Voices
-                    </span>
-                  </div>
-
-                  {/* Gender Filter Tabs */}
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {[
-                      { id: 'all', label: `All (${GEMINI_VOICE_OPTIONS.length})` },
-                      { id: 'female', label: `♀ Female (${GEMINI_VOICE_OPTIONS.filter(v => v.gender === 'female').length})` },
-                      { id: 'male', label: `♂ Male (${GEMINI_VOICE_OPTIONS.filter(v => v.gender === 'male').length})` }
-                    ].map(tab => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setVoiceGenderFilter(tab.id as any)}
-                        className={`py-1.5 px-2 rounded-xl text-[10px] font-bold border transition-all ${
-                          voiceGenderFilter === tab.id
-                            ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
-                    {GEMINI_VOICE_OPTIONS.filter(v => voiceGenderFilter === 'all' || v.gender === voiceGenderFilter).map((voice) => {
-                      const activeVoice = resolveGeminiVoiceForSettings(settings.geminiVoiceName, settings.activeIdentity);
-                      const isSelected = activeVoice.id === voice.id;
-                      const isPreviewing = previewingVoiceId === voice.id;
-                      return (
-                        <div
-                          key={voice.id}
-                          className={`p-3 rounded-xl border transition-all flex items-center justify-between gap-2 ${
-                            isSelected
-                              ? 'bg-emerald-50/90 border-emerald-400 shadow-xs ring-1 ring-emerald-300/40'
-                              : 'bg-slate-50/70 border-slate-200 hover:bg-slate-100/60'
-                          }`}
-                        >
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-xs font-bold text-slate-800">{voice.name}</span>
-                              <span
-                                className={`text-[9px] font-bold px-1.5 py-0.2 rounded border ${
-                                  voice.gender === 'female'
-                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                    : 'bg-blue-50 text-blue-700 border-blue-200'
-                                }`}
-                              >
-                                {voice.gender === 'female' ? '♀ Female' : '♂ Male'}
-                              </span>
-                              <span className="text-[9px] font-mono bg-white px-1.5 py-0.2 rounded border border-slate-200 text-slate-600">
-                                {voice.toneTag}
-                              </span>
-                            </div>
-                            <div className="text-[10px] text-slate-500 mt-0.5">{voice.description}</div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 flex-shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => handlePreviewGeminiVoice(voice)}
-                              className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-colors ${
-                                isPreviewing
-                                  ? 'bg-rose-100 text-rose-800 hover:bg-rose-200'
-                                  : 'bg-emerald-100 hover:bg-emerald-200 text-emerald-800'
-                              }`}
-                              title="Preview this voice"
-                            >
-                              {isPreviewing ? (
-                                <Square className="w-2.5 h-2.5 fill-current" />
-                              ) : (
-                                <Play className="w-2.5 h-2.5 fill-current" />
-                              )}
-                              <span>{isPreviewing ? 'Stop' : 'Preview'}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onUpdateSettings({
-                                  geminiVoiceName: voice.id,
-                                  activeIdentity: voice.gender
-                                });
-                                playHapticSound('switch');
-                              }}
-                              className={`px-3 py-1.5 rounded-lg text-[10px] font-bold border transition-colors ${
-                                isSelected
-                                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                              }`}
-                            >
-                              {isSelected ? 'Active ✓' : 'Select'}
-                            </button>
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-[10px] text-slate-500">Auth / Key Check</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {geminiLatencyReport.authLatencyMs !== null ? `${geminiLatencyReport.authLatencyMs} ms` : '—'}
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-[10px] text-slate-500">First Token (TTFB)</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {geminiLatencyReport.textFirstTokenMs !== null ? `${geminiLatencyReport.textFirstTokenMs} ms` : '—'}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-[10px] text-slate-500">Voice TTS ({geminiLatencyReport.voiceName})</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {geminiLatencyReport.ttsLatencyMs !== null ? `${geminiLatencyReport.ttsLatencyMs} ms` : 'Unavailable'}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-[10px] text-slate-500">Live API ({geminiLatencyReport.liveModel || 'gemini-3.8-live'})</div>
+                          <div className={`font-mono font-bold ${geminiLatencyReport.liveApiOk ? 'text-emerald-700' : 'text-amber-700'}`}>
+                            {geminiLatencyReport.liveApiOk
+                              ? `Ready (${geminiLatencyReport.liveLatencyMs ?? 0} ms)`
+                              : 'Unavailable'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {/* Speech Speed & Volume Playback Calibration */}
-                <div className="p-4 bg-white/90 border border-emerald-100 rounded-2xl shadow-xs space-y-4">
-                  <div className="flex items-center justify-between">
-                    <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                      <Gauge className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Playback Calibration &amp; Dynamic Range</span>
-                    </div>
-                    <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                      Tuned Engine
-                    </span>
+                {/* Privacy & Data Security Architecture Notice */}
+                <div className="p-3.5 bg-slate-50 border border-slate-200/90 rounded-2xl space-y-2 text-slate-600">
+                  <div className="flex items-center gap-2 text-slate-800">
+                    <Lock className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                    <span className="text-xs font-extrabold">Privacy &amp; Data Security</span>
                   </div>
-
-                  {/* Speech Rate Slider & Presets */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-slate-700 flex items-center gap-1">
-                        <span>Speech Speed Rate:</span>
-                      </span>
-                      <span className="font-mono text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                        {settings.speechRate.toFixed(2)}x
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0.75"
-                      max="1.5"
-                      step="0.05"
-                      value={settings.speechRate}
-                      onChange={(e) => onUpdateSettings({ speechRate: parseFloat(e.target.value) })}
-                      className="w-full accent-emerald-600 h-2 bg-slate-200 rounded-lg cursor-pointer"
-                    />
-                    <div className="grid grid-cols-4 gap-1.5 pt-1">
-                      {[
-                        { rate: 0.75, label: '0.75x Calm' },
-                        { rate: 1.0, label: '1.0x Normal' },
-                        { rate: 1.25, label: '1.25x Dynamic' },
-                        { rate: 1.5, label: '1.5x Fast' }
-                      ].map((item) => (
-                        <button
-                          key={item.rate}
-                          onClick={() => {
-                            onUpdateSettings({ speechRate: item.rate });
-                            playHapticSound('switch');
-                          }}
-                          className={`py-1 text-[10px] font-bold rounded-lg border transition-all ${
-                            Math.abs(settings.speechRate - item.rate) < 0.04
-                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                          }`}
-                        >
-                          {item.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Volume Slider & Presets */}
-                  <div className="pt-3 border-t border-slate-100 space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-slate-700 flex items-center gap-1">
-                        <Volume2 className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Speech Volume Level:</span>
-                      </span>
-                      <span className="font-mono text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                        {Math.round((settings.volume ?? 1.0) * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.05"
-                      value={settings.volume ?? 1.0}
-                      onChange={(e) => onUpdateSettings({ volume: parseFloat(e.target.value) })}
-                      className="w-full accent-emerald-600 h-2 bg-slate-200 rounded-lg cursor-pointer"
-                    />
-                    <div className="grid grid-cols-3 gap-1.5 pt-1">
-                      {[
-                        { vol: 0.0, label: 'Mute (0%)' },
-                        { vol: 0.5, label: 'Balanced (50%)' },
-                        { vol: 1.0, label: 'Full (100%)' }
-                      ].map((item) => (
-                        <button
-                          key={item.vol}
-                          onClick={() => {
-                            onUpdateSettings({ volume: item.vol });
-                            playHapticSound('switch');
-                          }}
-                          className={`py-1 text-[10px] font-bold rounded-lg border transition-all ${
-                            Math.abs((settings.volume ?? 1.0) - item.vol) < 0.04
-                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                          }`}
-                        >
-                          {item.label}
-                        </button>
-                      ))}
-                    </div>
+                  <div className="text-[11px] leading-relaxed space-y-1.5">
+                    <p>
+                      <strong className="text-slate-800">Local Device Storage:</strong> Chat history, voice conversations, notes, and API credentials stay on this device (encrypted in Android Keystore on the app; header-authenticated on HTTPS with no query-string key exposure and no automatic conversation uploads).
+                    </p>
+                    <p>
+                      <strong className="text-slate-800">Google Gemini Processing:</strong> When you send a message, speak in Voice mode, or share your screen, your active prompt, audio, or screen frames are sent securely to Google Gemini servers only to generate your reply.
+                    </p>
                   </div>
                 </div>
               </div>
             )}
 
             {/* ----------------------------------------------------------- */}
-            {/* 4. PERSONALITY SUB-PAGE (Requirement 8)                    */}
+            {/* 3. PERSONALITY, VOICE & MODE SUB-PAGE                       */}
             {/* ----------------------------------------------------------- */}
             {activeCategory === 'personality' && (
               <div className="space-y-3.5 animate-fade-in text-slate-800">
+                {/* 7 Personalities Card */}
                 <div className="p-4 bg-white/90 border border-fuchsia-100 rounded-2xl shadow-xs space-y-3">
                   <div className="flex items-center justify-between">
                     <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
@@ -2129,6 +1952,193 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+
+                {/* Voice Selection (5 Verified Gemini Voices) */}
+                <div className="p-4 bg-white/95 border border-fuchsia-100 rounded-2xl shadow-xs space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                      <Volume2 className="w-3.5 h-3.5 text-fuchsia-600" />
+                      <span>Assistant Voice</span>
+                    </div>
+                    <span className="text-[10px] font-mono text-fuchsia-700 bg-fuchsia-50 px-2 py-0.5 rounded-full border border-fuchsia-200 font-bold">
+                      Active: {resolveGeminiVoiceForSettings(settings.geminiVoiceName, settings.activeIdentity).name}
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {GEMINI_VOICE_OPTIONS.map((voice) => {
+                      const activeVoice = resolveGeminiVoiceForSettings(settings.geminiVoiceName, settings.activeIdentity);
+                      const isSelected = activeVoice.id === voice.id;
+                      const isPreviewing = previewingVoiceId === voice.id;
+                      return (
+                        <div
+                          key={voice.id}
+                          className={`p-3 rounded-xl border transition-all flex items-center justify-between gap-2 ${
+                            isSelected
+                              ? 'bg-fuchsia-50/90 border-fuchsia-400 shadow-xs ring-1 ring-fuchsia-300/40'
+                              : 'bg-slate-50/70 border-slate-200 hover:bg-slate-100/60'
+                          }`}
+                        >
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-bold text-slate-800">{voice.name}</span>
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.2 rounded border ${
+                                  voice.gender === 'female'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-blue-50 text-blue-700 border-blue-200'
+                                }`}
+                              >
+                                {voice.gender === 'female' ? 'Female' : 'Male'}
+                              </span>
+                              <span className="text-[9px] font-mono bg-white px-1.5 py-0.2 rounded border border-slate-200 text-slate-600">
+                                {voice.toneTag}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 mt-0.5">{voice.description}</div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handlePreviewGeminiVoice(voice)}
+                              className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-colors ${
+                                isPreviewing
+                                  ? 'bg-rose-100 text-rose-800 hover:bg-rose-200'
+                                  : 'bg-fuchsia-100 hover:bg-fuchsia-200 text-fuchsia-800'
+                              }`}
+                              title="Preview this voice"
+                            >
+                              {isPreviewing ? (
+                                <Square className="w-2.5 h-2.5 fill-current" />
+                              ) : (
+                                <Play className="w-2.5 h-2.5 fill-current" />
+                              )}
+                              <span>{isPreviewing ? 'Stop' : 'Preview'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onUpdateSettings({
+                                  geminiVoiceName: voice.id,
+                                  activeIdentity: voice.gender
+                                });
+                                playHapticSound('switch');
+                              }}
+                              className={`px-3 py-1.5 rounded-lg text-[10px] font-bold border transition-colors ${
+                                isSelected
+                                  ? 'bg-fuchsia-600 text-white border-fuchsia-600 shadow-xs'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                              }`}
+                            >
+                              {isSelected ? 'Active ✓' : 'Select'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Speech Speed & Volume Playback Calibration */}
+                <div className="p-4 bg-white/90 border border-fuchsia-100 rounded-2xl shadow-xs space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                      <Gauge className="w-3.5 h-3.5 text-fuchsia-600" />
+                      <span>Playback Calibration</span>
+                    </div>
+                    <span className="text-[10px] font-mono text-fuchsia-700 bg-fuchsia-50 px-2 py-0.5 rounded-full border border-fuchsia-200">
+                      {settings.speechRate.toFixed(2)}x • {Math.round((settings.volume ?? 1.0) * 100)}%
+                    </span>
+                  </div>
+
+                  {/* Speech Rate Slider & Presets */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-700">Speech Speed Rate:</span>
+                      <span className="font-mono text-fuchsia-700 font-bold bg-fuchsia-50 px-2 py-0.5 rounded border border-fuchsia-200">
+                        {settings.speechRate.toFixed(2)}x
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.75"
+                      max="1.5"
+                      step="0.05"
+                      value={settings.speechRate}
+                      onChange={(e) => onUpdateSettings({ speechRate: parseFloat(e.target.value) })}
+                      className="w-full accent-fuchsia-600 h-2 bg-slate-200 rounded-lg cursor-pointer"
+                    />
+                    <div className="grid grid-cols-4 gap-1.5 pt-1">
+                      {[
+                        { rate: 0.75, label: '0.75x Calm' },
+                        { rate: 1.0, label: '1.0x Normal' },
+                        { rate: 1.25, label: '1.25x Dynamic' },
+                        { rate: 1.5, label: '1.5x Fast' }
+                      ].map((item) => (
+                        <button
+                          key={item.rate}
+                          onClick={() => {
+                            onUpdateSettings({ speechRate: item.rate });
+                            playHapticSound('switch');
+                          }}
+                          className={`py-1 text-[10px] font-bold rounded-lg border transition-all ${
+                            Math.abs(settings.speechRate - item.rate) < 0.04
+                              ? 'bg-fuchsia-600 text-white border-fuchsia-600 shadow-xs'
+                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Volume Slider & Presets */}
+                  <div className="pt-3 border-t border-slate-100 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-700 flex items-center gap-1">
+                        <Volume2 className="w-3.5 h-3.5 text-fuchsia-600" />
+                        <span>Speech Volume Level:</span>
+                      </span>
+                      <span className="font-mono text-fuchsia-700 font-bold bg-fuchsia-50 px-2 py-0.5 rounded border border-fuchsia-200">
+                        {Math.round((settings.volume ?? 1.0) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={settings.volume ?? 1.0}
+                      onChange={(e) => onUpdateSettings({ volume: parseFloat(e.target.value) })}
+                      className="w-full accent-fuchsia-600 h-2 bg-slate-200 rounded-lg cursor-pointer"
+                    />
+                    <div className="grid grid-cols-3 gap-1.5 pt-1">
+                      {[
+                        { vol: 0.0, label: 'Mute (0%)' },
+                        { vol: 0.5, label: 'Balanced (50%)' },
+                        { vol: 1.0, label: 'Full (100%)' }
+                      ].map((item) => (
+                        <button
+                          key={item.vol}
+                          onClick={() => {
+                            onUpdateSettings({ volume: item.vol });
+                            playHapticSound('switch');
+                          }}
+                          className={`py-1 text-[10px] font-bold rounded-lg border transition-all ${
+                            Math.abs((settings.volume ?? 1.0) - item.vol) < 0.04
+                              ? 'bg-fuchsia-600 text-white border-fuchsia-600 shadow-xs'
+                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 

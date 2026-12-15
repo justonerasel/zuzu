@@ -20,6 +20,17 @@ import {
   setSessionLanguageOverride
 } from './conversationEngine';
 
+import {
+  INTERACTIVE_MAX_BACKOFF_RETRIES,
+  classifyGeminiError,
+  computeExponentialBackoffMs,
+  formatLocalizedGeminiError,
+  trimConversationHistoryForTokenBudget,
+  type GeminiPipelineSource,
+  type GeminiQuotaScope
+} from './geminiQuota';
+import { recordRequestDiagnostics } from './voiceDiagnostics';
+
 /**
  * Centralized Google Gemini API client, streaming SSE pipeline, real-time search grounding,
  * timeout safety, and Android APK routing for Zuzu AI.
@@ -44,14 +55,9 @@ const GEMINI_TEXT_CANDIDATES = [
   'gemini-4-hydrogen'
 ] as const;
 export const GEMINI_TTS_CANDIDATES = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
+export const GEMINI_LIVE_CANDIDATES = ['gemini-3.8-live', 'gemini-3.1-flash-live-preview'] as const;
 const GEMINI_TRANSCRIBE_CANDIDATES = ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 const GEMINI_IMAGE_CANDIDATES = ['gemini-3.1-flash-lite-image', 'gemini-nano-banana-2.1'] as const;
-const HIGH_DEMAND_RETRY_DELAYS_MS = [1200, 2500] as const;
-
-function isRetryableHighDemand(rawMsg: string, status?: number): boolean {
-  if (status === 503 || status === 429) return true;
-  return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|Service Unavailable|quota|rate limit/i.test(rawMsg);
-}
 
 function isModelMissingError(rawMsg: string, status?: number): boolean {
   if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(rawMsg)) return false;
@@ -192,31 +198,18 @@ export async function apiFetch(
   );
 }
 
-export function formatGeminiFriendlyError(rawMessage: string, status?: number): string {
-  let msg = sanitizeErrorText(rawMessage || '');
-  if (msg.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(msg);
-      const inner = parsed?.error?.message || parsed?.message;
-      if (typeof inner === 'string') msg = sanitizeErrorText(inner);
-    } catch {}
-  }
-  if (/API_KEY_INVALID|API key not valid/i.test(msg) || status === 401) {
-    return 'Invalid Gemini API Key. Please double-check your key in Settings > Zuzu AI.';
-  }
-  if (/RESOURCE_EXHAUSTED|quota/i.test(msg) || status === 429) {
-    return 'Gemini API quota exceeded (429). Please wait a moment or check Google AI Studio limits.';
-  }
-  if (/PERMISSION_DENIED/i.test(msg) || status === 403) {
-    return 'Gemini API access denied (403). Enable the Generative Language API for this key.';
-  }
-  if (/503|UNAVAILABLE|high demand|overloaded|Service Unavailable/i.test(msg) || status === 503) {
-    return 'Google Gemini is experiencing temporary high demand. Please try again in a moment.';
-  }
-  if (/Failed to fetch|NetworkError|timed out|timeout|ENOTFOUND/i.test(msg)) {
-    return 'Network timeout or offline: Unable to reach Google Gemini servers.';
-  }
-  return msg || `Google Gemini API error${status ? ` (${status})` : ''}.`;
+export function formatGeminiFriendlyError(
+  rawMessage: string,
+  status?: number,
+  opts?: { isBengali?: boolean; source?: GeminiPipelineSource; retryAfterHeader?: string | null }
+): string {
+  const classified = classifyGeminiError({
+    errorOrMessage: rawMessage,
+    httpStatus: status,
+    retryAfterHeader: opts?.retryAfterHeader,
+    source: opts?.source
+  });
+  return formatLocalizedGeminiError(classified, Boolean(opts?.isBengali));
 }
 
 export async function validateGeminiKeyDirectly(apiKey: string): Promise<{
@@ -231,20 +224,20 @@ export async function validateGeminiKeyDirectly(apiKey: string): Promise<{
 
   const startTime = Date.now();
   try {
-    // Perform real lightweight generation check first, falling back across free Flash/Flash-Lite models or /models list
-    const testModel = GEMINI_TEXT_CANDIDATES[GEMINI_TEXT_CANDIDATES.length - 1];
-    const genUrl = `https://generativelanguage.googleapis.com/v1beta/models/${testModel}:generateContent?key=${encodeURIComponent(trimmed)}`;
+    // Perform real lightweight generation check first using header auth (never ?key= in URL)
+    const testModel = GEMINI_TEXT_CANDIDATES[0];
+    const genUrl = `https://generativelanguage.googleapis.com/v1beta/models/${testModel}:generateContent`;
     const genBody: any = {
       contents: [{ role: 'user', parts: [{ text: 'OK' }] }]
     };
-    if (testModel.startsWith('gemini-4')) {
-      genBody.generationConfig = { thinkingConfig: { thinkingLevel: 'LOW' } };
-    }
     const genRes = await fetchWithTimeout(
       genUrl,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': trimmed
+        },
         body: JSON.stringify(genBody)
       },
       10000
@@ -270,10 +263,14 @@ export async function validateGeminiKeyDirectly(apiKey: string): Promise<{
       genRes.status === 429 ||
       /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(rawMsg)
     ) {
-      // Only retry /models if 400 wasn't API_KEY_INVALID
+      // Only check /models if 400 wasn't API_KEY_INVALID
       if (!/API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(rawMsg) && genRes.status !== 401 && genRes.status !== 403 && genRes.status !== 429) {
-        const modelsUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmed)}`;
-        const modelsRes = await fetchWithTimeout(modelsUrl, { method: 'GET' }, 8000);
+        const modelsUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
+        const modelsRes = await fetchWithTimeout(
+          modelsUrl,
+          { method: 'GET', headers: { 'x-goog-api-key': trimmed } },
+          8000
+        );
         if (modelsRes.ok) {
           const totalMs = Date.now() - startTime;
           return { success: true, latencyMs: totalMs, message: `Connected (${totalMs}ms)` };
@@ -283,8 +280,12 @@ export async function validateGeminiKeyDirectly(apiKey: string): Promise<{
     }
 
     // Fallback models list verification for non-auth 404/transient
-    const modelsUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmed)}`;
-    const modelsRes = await fetchWithTimeout(modelsUrl, { method: 'GET' }, 8000);
+    const modelsUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
+    const modelsRes = await fetchWithTimeout(
+      modelsUrl,
+      { method: 'GET', headers: { 'x-goog-api-key': trimmed } },
+      8000
+    );
     if (modelsRes.ok) {
       const totalMs = Date.now() - startTime;
       return { success: true, latencyMs: totalMs, message: `Connected (${totalMs}ms)` };
@@ -313,39 +314,280 @@ export async function validateGeminiApiKey(apiKey: string): Promise<{
     return { success: false, message: 'Gemini API key is required.' };
   }
 
-  // Try backend test endpoint first (keeps proxy parity on Cloud Run)
+  // Try backend test endpoint first (keeps proxy parity on Cloud Run) unless standalone direct mode
+  if (!shouldSkipBackend(Boolean(trimmed))) {
+    try {
+      const res = await apiFetch(
+        '/api/test-provider',
+        {
+          method: 'POST',
+          body: JSON.stringify({ apiKey: trimmed, customGeminiKey: trimmed })
+        },
+        10000
+      );
+
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (res.ok && data.success) {
+          return {
+            success: true,
+            latencyMs: data.latencyMs,
+            message: data.message || `Connected (${data.latencyMs || 120}ms)`
+          };
+        }
+        if (data?.error && res.status >= 400 && res.status < 500) {
+          return {
+            success: false,
+            message: formatGeminiFriendlyError(String(data.error), res.status)
+          };
+        }
+      }
+    } catch {
+      // Backend unreachable; fall through to direct Google Gemini validation
+    }
+  }
+
+  return validateGeminiKeyDirectly(trimmed);
+}
+
+export interface GeminiLatencyAndConnectionReport {
+  success: boolean;
+  testedAt: number;
+  authLatencyMs: number | null;
+  textFirstTokenMs: number | null;
+  textTotalMs: number | null;
+  textModel?: string;
+  ttsLatencyMs: number | null;
+  ttsModel?: string;
+  voiceName: string;
+  liveApiOk: boolean;
+  liveLatencyMs: number | null;
+  liveModel?: string;
+  summary: string;
+  error?: string;
+}
+
+export async function runGeminiLatencyAndConnectionTest(params: {
+  apiKey: string;
+  voiceName?: string;
+  voiceIdentity?: VoiceIdentity;
+}): Promise<GeminiLatencyAndConnectionReport> {
+  const cleanKey = (params.apiKey || '').trim();
+  const activeVoice =
+    (params.voiceName || '').split(/[\s(]/)[0] ||
+    (params.voiceIdentity === 'female' ? 'Kore' : 'Fenrir');
+
+  if (!cleanKey) {
+    return {
+      success: false,
+      testedAt: Date.now(),
+      authLatencyMs: null,
+      textFirstTokenMs: null,
+      textTotalMs: null,
+      ttsLatencyMs: null,
+      voiceName: activeVoice,
+      liveApiOk: false,
+      liveLatencyMs: null,
+      summary: 'Please enter a Gemini API key before running the latency test.',
+      error: 'Gemini API key is required.'
+    };
+  }
+
+  if (!shouldSkipBackend(true)) {
+    try {
+      const res = await apiFetch(
+        '/api/latency-test',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            apiKey: cleanKey,
+            voiceName: activeVoice,
+            voiceIdentity: params.voiceIdentity || 'male'
+          })
+        },
+        25000
+      );
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        return {
+          success: Boolean(data.success),
+          testedAt: Date.now(),
+          authLatencyMs: typeof data.authLatencyMs === 'number' ? data.authLatencyMs : null,
+          textFirstTokenMs: typeof data.textFirstTokenMs === 'number' ? data.textFirstTokenMs : null,
+          textTotalMs: typeof data.textTotalMs === 'number' ? data.textTotalMs : null,
+          textModel: data.textModel,
+          ttsLatencyMs: typeof data.ttsLatencyMs === 'number' ? data.ttsLatencyMs : null,
+          ttsModel: data.ttsModel,
+          voiceName: data.voiceName || activeVoice,
+          liveApiOk: Boolean(data.liveApiOk),
+          liveLatencyMs: typeof data.liveLatencyMs === 'number' ? data.liveLatencyMs : null,
+          liveModel: data.liveModel,
+          summary: String(data.summary || data.message || data.error || 'Latency test complete.'),
+          error: data.error
+        };
+      }
+    } catch {
+      // Fall through to direct Google Gemini benchmark for standalone APK
+    }
+  }
+
+  // Direct standalone benchmark using x-goog-api-key headers
+  const authStart = Date.now();
+  let authLatencyMs: number | null = null;
+  let textFirstTokenMs: number | null = null;
+  let textTotalMs: number | null = null;
+  let ttsLatencyMs: number | null = null;
+  let liveLatencyMs: number | null = null;
+  let liveApiOk = false;
+  let liveModelFound: string | undefined;
+
   try {
-    const res = await apiFetch(
-      '/api/test-provider',
+    const modelsRes = await fetchWithTimeout(
+      'https://generativelanguage.googleapis.com/v1beta/models',
+      { method: 'GET', headers: { 'x-goog-api-key': cleanKey } },
+      8000
+    );
+    authLatencyMs = Date.now() - authStart;
+    if (!modelsRes.ok) {
+      const errJson = await modelsRes.json().catch(() => ({}));
+      const msg = formatGeminiFriendlyError(errJson?.error?.message || `HTTP ${modelsRes.status}`, modelsRes.status);
+      return {
+        success: false,
+        testedAt: Date.now(),
+        authLatencyMs,
+        textFirstTokenMs: null,
+        textTotalMs: null,
+        ttsLatencyMs: null,
+        voiceName: activeVoice,
+        liveApiOk: false,
+        liveLatencyMs: null,
+        summary: msg,
+        error: msg
+      };
+    }
+
+    const modelsJson = await modelsRes.json().catch(() => ({}));
+    const catalogNames: string[] = Array.isArray(modelsJson?.models)
+      ? modelsJson.models.map((m: any) => String(m?.name || '').replace(/^models\//, ''))
+      : [];
+
+    // 2. Real text streaming test
+    const textModel = GEMINI_TEXT_CANDIDATES[0];
+    const textStart = Date.now();
+    const streamRes = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(textModel)}:streamGenerateContent?alt=sse`,
       {
         method: 'POST',
-        body: JSON.stringify({ apiKey: trimmed, customGeminiKey: trimmed })
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanKey
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'Reply with a single word: Ready.' }] }]
+        })
       },
       10000
     );
 
-    const ct = res.headers.get('content-type') || '';
-    if (ct.includes('application/json')) {
-      const data = await res.json();
-      if (res.ok && data.success) {
-        return {
-          success: true,
-          latencyMs: data.latencyMs,
-          message: data.message || `Connected (${data.latencyMs || 120}ms)`
-        };
-      }
-      if (data?.error && res.status >= 400 && res.status < 500) {
-        return {
-          success: false,
-          message: formatGeminiFriendlyError(String(data.error), res.status)
-        };
+    if (!streamRes.ok) {
+      const errJson = await streamRes.json().catch(() => ({}));
+      const msg = formatGeminiFriendlyError(errJson?.error?.message || `HTTP ${streamRes.status}`, streamRes.status);
+      return {
+        success: false,
+        testedAt: Date.now(),
+        authLatencyMs,
+        textFirstTokenMs: null,
+        textTotalMs: null,
+        textModel,
+        ttsLatencyMs: null,
+        voiceName: activeVoice,
+        liveApiOk: false,
+        liveLatencyMs: null,
+        summary: msg,
+        error: msg
+      };
+    }
+
+    if (streamRes.body) {
+      const reader = streamRes.body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const decoded = decoder.decode(value, { stream: true });
+          if (textFirstTokenMs === null && /"text"\s*:/.test(decoded)) {
+            textFirstTokenMs = Date.now() - textStart;
+          }
+        }
       }
     }
-  } catch {
-    // Backend unreachable; fall through to direct Google Gemini validation
-  }
+    textTotalMs = Date.now() - textStart;
+    if (textFirstTokenMs === null) textFirstTokenMs = textTotalMs;
 
-  return validateGeminiKeyDirectly(trimmed);
+    // 3. Real TTS synthesis check using active selected voice
+    const ttsStart = Date.now();
+    const ttsRes = await directGeminiSpeechGenerateDetailed({
+      apiKey: cleanKey,
+      text: 'Voice connection ready.',
+      voiceName: activeVoice
+    });
+    if (ttsRes.blob && ttsRes.blob.size > 0) {
+      ttsLatencyMs = Date.now() - ttsStart;
+    }
+
+    // 4. Live API availability check against verified Live models
+    const liveStart = Date.now();
+    liveModelFound = GEMINI_LIVE_CANDIDATES.find((candidate) => catalogNames.includes(candidate));
+    if (liveModelFound) {
+      const liveMetaRes = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(liveModelFound)}`,
+        { method: 'GET', headers: { 'x-goog-api-key': cleanKey } },
+        6000
+      );
+      if (liveMetaRes.ok) {
+        liveApiOk = true;
+        liveLatencyMs = Date.now() - liveStart;
+      }
+    }
+
+    const ttsPart = ttsLatencyMs !== null ? `Voice (${activeVoice}): ${ttsLatencyMs}ms` : `Voice (${activeVoice}): unavailable`;
+    const livePart = liveApiOk ? `Live API (${liveModelFound}): ready (${liveLatencyMs}ms)` : 'Live API: unavailable';
+    return {
+      success: Boolean(ttsLatencyMs !== null),
+      testedAt: Date.now(),
+      authLatencyMs,
+      textFirstTokenMs,
+      textTotalMs,
+      textModel,
+      ttsLatencyMs,
+      ttsModel: GEMINI_TTS_CANDIDATES[0],
+      voiceName: activeVoice,
+      liveApiOk,
+      liveLatencyMs,
+      liveModel: liveModelFound,
+      summary: `Auth ${authLatencyMs}ms • First token ${textFirstTokenMs}ms • Text ${textTotalMs}ms • ${ttsPart} • ${livePart}`,
+      error: ttsLatencyMs === null ? ttsRes.error : undefined
+    };
+  } catch (err: any) {
+    const msg = formatGeminiFriendlyError(err?.message || 'Latency test failed');
+    return {
+      success: false,
+      testedAt: Date.now(),
+      authLatencyMs,
+      textFirstTokenMs,
+      textTotalMs,
+      ttsLatencyMs,
+      voiceName: activeVoice,
+      liveApiOk,
+      liveLatencyMs,
+      liveModel: liveModelFound,
+      summary: msg,
+      error: msg
+    };
+  }
 }
 
 function buildSystemInstruction(
@@ -371,7 +613,7 @@ function buildSystemInstruction(
     isScreenSharing
   });
   const modeForBridge = contextMode || (isVoiceMode ? 'voice' : 'text');
-  return `${base}${buildCrossModeContextHint(modeForBridge, 4, latestUserMsg ? [latestUserMsg] : [])}`;
+  return `${base}${buildCrossModeContextHint(modeForBridge, 3, latestUserMsg ? [latestUserMsg] : [])}`;
 }
 
 type GeminiRestPart = { text?: string; inlineData?: { mimeType: string; data: string } };
@@ -380,10 +622,11 @@ function formatMessagesForGeminiRest(
   messages: Array<{ sender: 'user' | 'assistant' | 'model'; text: string }>,
   screenFrameBase64?: string
 ): Array<{ role: 'user' | 'model'; parts: GeminiRestPart[] }> {
-  // Cap conversation context at the last 10 messages for speed
-  const recentMessages = messages
-    .filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0)
-    .slice(-10);
+  // Trim conversation history strictly within token/character budget while keeping latest turn intact
+  const recentMessages = trimConversationHistoryForTokenBudget(
+    messages.filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0),
+    { maxMessages: 8, maxTotalChars: 4800, maxOlderMessageChars: 460 }
+  );
   const contents: Array<{ role: 'user' | 'model'; parts: GeminiRestPart[] }> = [];
   for (const msg of recentMessages) {
     const text = (msg?.text || '').trim();
@@ -487,12 +730,39 @@ async function directGeminiStreamContent(params: {
   isBengali?: boolean;
   isVoiceMode?: boolean;
   asksAboutSports?: boolean;
+  contextMode?: 'text' | 'voice' | 'dashboard';
   signal?: AbortSignal;
+  onResponse?: (apiResponseAt: number) => void;
   onDelta?: (accumulatedText: string, delta: string) => void;
-}): Promise<{ text: string; isCloudAI: boolean; sources?: SearchSourceItem[] }> {
+}): Promise<{
+  text: string;
+  isCloudAI: boolean;
+  sources?: SearchSourceItem[];
+  diag?: {
+    model: string;
+    requestStartAt: number;
+    apiResponseAt: number;
+    firstTokenAt?: number;
+    totalGenerationMs: number;
+    retries: number;
+    backoffMs: number;
+  };
+}> {
   const cleanKey = params.apiKey.trim();
   const contents = formatMessagesForGeminiRest(params.messages, params.screenFrameBase64);
-  let lastErrorMsg = 'Google Gemini request failed.';
+  const isBn = Boolean(params.isBengali);
+  const reqSource: GeminiPipelineSource = params.isVoiceMode ? 'voice_llm' : 'chat';
+  const diagMode =
+    params.contextMode === 'dashboard'
+      ? 'dashboard_inline'
+      : params.isVoiceMode
+      ? 'voice_view'
+      : 'text_chat';
+  let lastErrorMsg = isBn
+    ? 'Google Gemini অনুরোধটি সম্পন্ন করা যায়নি।'
+    : 'Google Gemini request failed.';
+  let lastQuotaScope: GeminiQuotaScope | undefined;
+  let lastStatus: number | undefined;
 
   const hasStrictNews = Array.isArray(params.strictNewsItems) && params.strictNewsItems.length > 0;
   const strictTop8 = hasStrictNews ? params.strictNewsItems!.slice(0, MAX_NEWS_RSS_RESULTS) : [];
@@ -502,7 +772,7 @@ async function directGeminiStreamContent(params: {
   if (hasStrictNews) {
     sysInst += buildStrictNewsRssSystemInstruction(
       strictTop8,
-      Boolean(params.isBengali),
+      isBn,
       Boolean(params.asksAboutSports)
     );
   } else if (enableSearchTool) {
@@ -510,11 +780,17 @@ async function directGeminiStreamContent(params: {
   }
 
   const modelCandidates = params.isVoiceMode ? GEMINI_TEXT_CANDIDATES : GEMINI_CHAT_CANDIDATES;
+  const requestStartAt = Date.now();
+  let apiResponseAt = 0;
+  let firstTokenAt = 0;
+  let totalRetries = 0;
+  let totalBackoffMs = 0;
+  let fallbackSwitches = 0;
 
   for (let i = 0; i < modelCandidates.length; i++) {
     const modelId = modelCandidates[i];
-    const hasMore = i < modelCandidates.length - 1;
-    const maxRetriesForModel = i === 0 ? HIGH_DEMAND_RETRY_DELAYS_MS.length : 0;
+    const hasMore = i < modelCandidates.length - 1 && fallbackSwitches < 2;
+    const maxRetriesForModel = i === 0 ? INTERACTIVE_MAX_BACKOFF_RETRIES : 0;
 
     for (let attempt = 0; attempt <= maxRetriesForModel; attempt++) {
       if (params.signal?.aborted) {
@@ -522,7 +798,7 @@ async function directGeminiStreamContent(params: {
       }
 
       lastDirectModel = modelId;
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(cleanKey)}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse`;
       const body: any = {
         contents,
         systemInstruction: { parts: [{ text: sysInst }] }
@@ -542,37 +818,138 @@ async function directGeminiStreamContent(params: {
           url,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': cleanKey
+            },
             body: JSON.stringify(body)
           },
-          params.enableGoogleSearch ? 15000 : 9000,
+          params.enableGoogleSearch ? 15000 : 10000,
           params.signal
         );
+        apiResponseAt = Date.now();
+        params.onResponse?.(apiResponseAt);
       } catch (netErr: any) {
         if (netErr?.name === 'AbortError' && params.signal?.aborted) {
           throw netErr;
         }
-        lastErrorMsg = formatGeminiFriendlyError(netErr?.message || 'Network timeout reaching Google Gemini');
-        // A model that does not answer in time is skipped at once (no waiting and retrying the same slow model)
-        if (hasMore) break;
+        const classifiedNet = classifyGeminiError({
+          errorOrMessage: netErr?.message || 'Network timeout reaching Google Gemini',
+          source: reqSource
+        });
+        lastErrorMsg = formatLocalizedGeminiError(classifiedNet, isBn);
+        lastQuotaScope = classifiedNet.quotaScope;
+        lastStatus = classifiedNet.status;
+        if (hasMore) {
+          fallbackSwitches += 1;
+          break;
+        }
+        recordRequestDiagnostics({
+          id: `req-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+          mode: diagMode,
+          source: reqSource,
+          requestStartAt,
+          apiResponseAt: apiResponseAt || undefined,
+          completedAt: Date.now(),
+          totalGenerationMs: Date.now() - requestStartAt,
+          retries: totalRetries,
+          backoffMs: totalBackoffMs,
+          modelUsed: modelId,
+          httpStatus: lastStatus,
+          quotaScope: lastQuotaScope,
+          error: lastErrorMsg
+        });
         throw new Error(lastErrorMsg);
       }
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
-        const rawMsg = errJson?.error?.message || `Google Gemini API error (${res.status})`;
-        lastErrorMsg = formatGeminiFriendlyError(rawMsg, res.status);
+        const classified = classifyGeminiError({
+          errorOrMessage: errJson?.error ? { ...errJson.error, status: res.status } : `HTTP ${res.status}`,
+          httpStatus: res.status,
+          retryAfterHeader: res.headers.get('retry-after'),
+          source: reqSource
+        });
+        lastErrorMsg = formatLocalizedGeminiError(classified, isBn);
+        lastQuotaScope = classified.quotaScope;
+        lastStatus = classified.status;
 
-        if (isModelMissingError(rawMsg, res.status)) {
+        if (
+          classified.quotaScope === 'auth' ||
+          classified.quotaScope === 'daily_rpd' ||
+          classified.quotaScope === 'zero_limit_or_billing'
+        ) {
+          recordRequestDiagnostics({
+            id: `req-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+            mode: diagMode,
+            source: reqSource,
+            requestStartAt,
+            apiResponseAt,
+            completedAt: Date.now(),
+            totalGenerationMs: Date.now() - requestStartAt,
+            retries: totalRetries,
+            backoffMs: totalBackoffMs,
+            modelUsed: modelId,
+            httpStatus: lastStatus,
+            quotaScope: lastQuotaScope,
+            error: lastErrorMsg
+          });
+          throw new Error(lastErrorMsg);
+        }
+
+        if (isModelMissingError(classified.rawSanitized, res.status)) {
+          fallbackSwitches += 1;
           break;
         }
-        if (attempt < maxRetriesForModel && isRetryableHighDemand(rawMsg, res.status)) {
-          await sleepWithAbort(HIGH_DEMAND_RETRY_DELAYS_MS[attempt], params.signal);
+        if (attempt < maxRetriesForModel && classified.retryable) {
+          const backoff = computeExponentialBackoffMs({
+            attempt,
+            retryAfterMs: classified.retryAfterMs,
+            baseDelayMs: 900,
+            maxWaitMs: 6500
+          });
+          if (!backoff.shouldWait) {
+            recordRequestDiagnostics({
+              id: `req-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+              mode: diagMode,
+              source: reqSource,
+              requestStartAt,
+              apiResponseAt,
+              completedAt: Date.now(),
+              totalGenerationMs: Date.now() - requestStartAt,
+              retries: totalRetries,
+              backoffMs: totalBackoffMs,
+              modelUsed: modelId,
+              httpStatus: lastStatus,
+              quotaScope: lastQuotaScope,
+              error: lastErrorMsg
+            });
+            throw new Error(lastErrorMsg);
+          }
+          totalRetries += 1;
+          totalBackoffMs += backoff.waitMs;
+          await sleepWithAbort(backoff.waitMs, params.signal);
           continue;
         }
-        if (hasMore && isRetryableHighDemand(rawMsg, res.status)) {
+        if (hasMore && classified.canSwitchModel) {
+          fallbackSwitches += 1;
           break;
         }
+        recordRequestDiagnostics({
+          id: `req-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+          mode: diagMode,
+          source: reqSource,
+          requestStartAt,
+          apiResponseAt,
+          completedAt: Date.now(),
+          totalGenerationMs: Date.now() - requestStartAt,
+          retries: totalRetries,
+          backoffMs: totalBackoffMs,
+          modelUsed: modelId,
+          httpStatus: lastStatus,
+          quotaScope: lastQuotaScope,
+          error: lastErrorMsg
+        });
         throw new Error(lastErrorMsg);
       }
 
@@ -590,6 +967,7 @@ async function directGeminiStreamContent(params: {
             const parsed = JSON.parse(jsonPart);
             const chunkText = (parsed?.candidates?.[0]?.content?.parts || []).map((p: any) => p?.text || '').join('');
             if (chunkText) {
+              if (!firstTokenAt) firstTokenAt = Date.now();
               assembled += chunkText;
               params.onDelta?.(assembled, chunkText);
             }
@@ -597,10 +975,34 @@ async function directGeminiStreamContent(params: {
           } catch {}
         }
         if (assembled.trim()) {
+          const doneAt = Date.now();
+          recordRequestDiagnostics({
+            id: `req-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+            mode: diagMode,
+            source: reqSource,
+            requestStartAt,
+            apiResponseAt,
+            firstTokenAt: firstTokenAt || doneAt,
+            completedAt: doneAt,
+            totalGenerationMs: doneAt - requestStartAt,
+            retries: totalRetries,
+            backoffMs: totalBackoffMs,
+            modelUsed: modelId,
+            httpStatus: 200
+          });
           return {
             text: assembled.trim(),
             isCloudAI: true,
-            sources: hasStrictNews ? strictTop8 : dedupeSources(collectedSources)
+            sources: hasStrictNews ? strictTop8 : dedupeSources(collectedSources),
+            diag: {
+              model: modelId,
+              requestStartAt,
+              apiResponseAt,
+              firstTokenAt: firstTokenAt || doneAt,
+              totalGenerationMs: doneAt - requestStartAt,
+              retries: totalRetries,
+              backoffMs: totalBackoffMs
+            }
           };
         }
         lastErrorMsg = 'Gemini returned an empty response. Please try again.';
@@ -628,6 +1030,7 @@ async function directGeminiStreamContent(params: {
             const parsed = JSON.parse(payload);
             const chunkText = (parsed?.candidates?.[0]?.content?.parts || []).map((p: any) => p?.text || '').join('');
             if (chunkText) {
+              if (!firstTokenAt) firstTokenAt = Date.now();
               accumulated += chunkText;
               params.onDelta?.(accumulated, chunkText);
             }
@@ -639,10 +1042,34 @@ async function directGeminiStreamContent(params: {
       }
 
       if (accumulated.trim()) {
+        const doneAt = Date.now();
+        recordRequestDiagnostics({
+          id: `req-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+          mode: diagMode,
+          source: reqSource,
+          requestStartAt,
+          apiResponseAt,
+          firstTokenAt: firstTokenAt || doneAt,
+          completedAt: doneAt,
+          totalGenerationMs: doneAt - requestStartAt,
+          retries: totalRetries,
+          backoffMs: totalBackoffMs,
+          modelUsed: modelId,
+          httpStatus: 200
+        });
         return {
           text: accumulated.trim(),
           isCloudAI: true,
-          sources: hasStrictNews ? strictTop8 : dedupeSources(collectedSources)
+          sources: hasStrictNews ? strictTop8 : dedupeSources(collectedSources),
+          diag: {
+            model: modelId,
+            requestStartAt,
+            apiResponseAt,
+            firstTokenAt: firstTokenAt || doneAt,
+            totalGenerationMs: doneAt - requestStartAt,
+            retries: totalRetries,
+            backoffMs: totalBackoffMs
+          }
         };
       }
       lastErrorMsg = 'Gemini returned an empty response. Please try again.';
@@ -650,6 +1077,21 @@ async function directGeminiStreamContent(params: {
     }
   }
 
+  recordRequestDiagnostics({
+    id: `req-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+    mode: diagMode,
+    source: reqSource,
+    requestStartAt,
+    apiResponseAt: apiResponseAt || undefined,
+    completedAt: Date.now(),
+    totalGenerationMs: Date.now() - requestStartAt,
+    retries: totalRetries,
+    backoffMs: totalBackoffMs,
+    modelUsed: lastDirectModel || undefined,
+    httpStatus: lastStatus,
+    quotaScope: lastQuotaScope,
+    error: lastErrorMsg
+  });
   throw new Error(lastErrorMsg);
 }
 
@@ -667,7 +1109,7 @@ export async function directGeminiVisionAnalyze(
 
   let lastErr = 'Gemini vision analysis failed.';
   for (const modelId of GEMINI_TEXT_CANDIDATES) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
     const body: any = {
       contents: [
         {
@@ -687,7 +1129,10 @@ export async function directGeminiVisionAnalyze(
       url,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanKey
+        },
         body: JSON.stringify(body)
       },
       15000
@@ -730,12 +1175,15 @@ export async function directGeminiGenerateImage(
   let lastError = 'Image generation failed.';
 
   for (const modelId of GEMINI_IMAGE_CANDIDATES) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
     const res = await fetchWithTimeout(
       url,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanKey
+        },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt.trim() }] }],
           generationConfig: {
@@ -815,19 +1263,34 @@ async function directGeminiSpeechGenerateDetailed(params: {
   text: string;
   voiceName: string;
   stylePrompt?: string;
+  isBengali?: boolean;
   signal?: AbortSignal;
-}): Promise<{ blob: Blob | null; error?: string; fatalAuth?: boolean }> {
+}): Promise<{ blob: Blob | null; error?: string; fatalAuth?: boolean; stopFallback?: boolean }> {
   const cleanKey = params.apiKey.trim();
+  const isBn = Boolean(params.isBengali) || /[\u0980-\u09FF]/.test(params.text || '');
   if (!cleanKey || !params.text.trim()) {
-    return { blob: null, error: 'Gemini API key or spoken text is missing.' };
+    return {
+      blob: null,
+      error: isBn
+        ? 'Gemini API Key অথবা বলার টেক্সট পাওয়া যায়নি।'
+        : 'Gemini API key or spoken text is missing.'
+    };
   }
 
   const trimmedText = params.text.trim().slice(0, 1200);
   const styleText = (params.stylePrompt || '').trim();
-  let lastError = 'Selected Gemini voice is temporarily unavailable. Please try again.';
+  const requestStartAt = Date.now();
+  let apiResponseAt = 0;
+  let totalRetries = 0;
+  let totalBackoffMs = 0;
+  let lastError = isBn
+    ? 'নির্বাচিত Gemini ভয়েসটি এখন পাওয়া যাচ্ছে না। অনুগ্রহ করে আবার চেষ্টা করুন।'
+    : 'Selected Gemini voice is temporarily unavailable. Please try again.';
+  let stopTtsChain = false;
 
-  for (const ttsModel of GEMINI_TTS_CANDIDATES) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+  for (let mi = 0; mi < GEMINI_TTS_CANDIDATES.length && !stopTtsChain; mi++) {
+    const ttsModel = GEMINI_TTS_CANDIDATES[mi];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent`;
     const attemptPayloads: Array<Record<string, any>> = [];
     if (styleText && ttsModel === 'gemini-3.8-flash-tts' && !speechMetadataUnsupported) {
       attemptPayloads.push({
@@ -859,7 +1322,11 @@ async function directGeminiSpeechGenerateDetailed(params: {
     });
 
     for (const payload of attemptPayloads) {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      if (stopTtsChain) break;
+      const isPlainPayload = !payload.contents?.[0]?.parts?.[0]?.speechMetadata;
+      const maxRetries = mi === 0 && isPlainPayload ? INTERACTIVE_MAX_BACKOFF_RETRIES : 1;
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (params.signal?.aborted) {
           throw new DOMException('Request cancelled', 'AbortError');
         }
@@ -869,16 +1336,26 @@ async function directGeminiSpeechGenerateDetailed(params: {
             url,
             {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': cleanKey
+              },
               body: JSON.stringify(payload)
             },
-            13000,
+            11000,
             params.signal
           );
+          apiResponseAt = Date.now();
         } catch (netErr: any) {
           if (netErr?.name === 'AbortError' && params.signal?.aborted) throw netErr;
-          lastError = formatGeminiFriendlyError(netErr?.message || 'Network timeout reaching Gemini Voice');
+          const classifiedNet = classifyGeminiError({
+            errorOrMessage: netErr?.message || 'Network timeout reaching Gemini Voice',
+            source: 'tts'
+          });
+          lastError = formatLocalizedGeminiError(classifiedNet, isBn);
           if (attempt === 0) {
+            totalRetries += 1;
+            totalBackoffMs += 450;
             await sleepWithAbort(450, params.signal);
             continue;
           }
@@ -888,17 +1365,66 @@ async function directGeminiSpeechGenerateDetailed(params: {
         if (!res.ok) {
           const errJson = await res.json().catch(() => ({}));
           const rawMsg = String(errJson?.error?.message || `HTTP ${res.status}`);
-          lastError = formatGeminiFriendlyError(rawMsg, res.status);
           if (res.status === 400 && payload.contents?.[0]?.parts?.[0]?.speechMetadata) {
             speechMetadataUnsupported = true;
             break;
           }
-          if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
-            return { blob: null, error: lastError, fatalAuth: true };
+
+          const classified = classifyGeminiError({
+            errorOrMessage: errJson?.error ? { ...errJson.error, status: res.status } : rawMsg,
+            httpStatus: res.status,
+            retryAfterHeader: res.headers.get('retry-after'),
+            source: 'tts'
+          });
+          lastError = formatLocalizedGeminiError(classified, isBn);
+
+          if (
+            classified.quotaScope === 'auth' ||
+            classified.quotaScope === 'daily_rpd' ||
+            classified.quotaScope === 'zero_limit_or_billing'
+          ) {
+            recordRequestDiagnostics({
+              id: `tts-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+              mode: 'voice_view',
+              source: 'tts',
+              requestStartAt,
+              apiResponseAt,
+              completedAt: Date.now(),
+              totalGenerationMs: Date.now() - requestStartAt,
+              retries: totalRetries,
+              backoffMs: totalBackoffMs,
+              modelUsed: ttsModel,
+              httpStatus: classified.status,
+              quotaScope: classified.quotaScope,
+              error: lastError
+            });
+            return {
+              blob: null,
+              error: lastError,
+              fatalAuth: classified.quotaScope === 'auth',
+              stopFallback: true
+            };
           }
-          if (attempt === 0 && isRetryableHighDemand(rawMsg, res.status)) {
-            await sleepWithAbort(550, params.signal);
+
+          if (attempt < maxRetries && classified.retryable) {
+            const backoff = computeExponentialBackoffMs({
+              attempt,
+              retryAfterMs: classified.retryAfterMs,
+              baseDelayMs: 900,
+              maxWaitMs: 6000
+            });
+            if (!backoff.shouldWait) {
+              stopTtsChain = true;
+              break;
+            }
+            totalRetries += 1;
+            totalBackoffMs += backoff.waitMs;
+            await sleepWithAbort(backoff.waitMs, params.signal);
             continue;
+          }
+
+          if (classified.quotaScope === 'rpm_or_tpm') {
+            stopTtsChain = true;
           }
           break;
         }
@@ -907,7 +1433,9 @@ async function directGeminiSpeechGenerateDetailed(params: {
         const parts = data?.candidates?.[0]?.content?.parts || [];
         const audioPart = parts.find((p: any) => p?.inlineData?.data);
         if (!audioPart?.inlineData?.data) {
-          lastError = 'Gemini voice returned empty audio. Please try again.';
+          lastError = isBn
+            ? 'Gemini ভয়েস থেকে কোনো অডিও পাওয়া যায়নি।'
+            : 'Gemini voice returned empty audio. Please try again.';
           break;
         }
 
@@ -919,6 +1447,20 @@ async function directGeminiSpeechGenerateDetailed(params: {
           bytes[1] === 0x49 &&
           bytes[2] === 0x46 &&
           bytes[3] === 0x46;
+
+        recordRequestDiagnostics({
+          id: `tts-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+          mode: 'voice_view',
+          source: 'tts',
+          requestStartAt,
+          apiResponseAt,
+          completedAt: Date.now(),
+          totalGenerationMs: Date.now() - requestStartAt,
+          retries: totalRetries,
+          backoffMs: totalBackoffMs,
+          modelUsed: ttsModel,
+          httpStatus: 200
+        });
 
         if (mimeType.includes('wav') || isRiffWav) {
           return { blob: new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' }) };
@@ -936,7 +1478,19 @@ async function directGeminiSpeechGenerateDetailed(params: {
     }
   }
 
-  return { blob: null, error: lastError };
+  recordRequestDiagnostics({
+    id: `tts-${requestStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+    mode: 'voice_view',
+    source: 'tts',
+    requestStartAt,
+    apiResponseAt: apiResponseAt || undefined,
+    completedAt: Date.now(),
+    totalGenerationMs: Date.now() - requestStartAt,
+    retries: totalRetries,
+    backoffMs: totalBackoffMs,
+    error: lastError
+  });
+  return { blob: null, error: lastError, stopFallback: stopTtsChain };
 }
 
 export async function directGeminiSpeechGenerate(params: {
@@ -967,11 +1521,16 @@ export async function synthesizeGeminiSpeechClip(params: {
   signal?: AbortSignal;
 }): Promise<Blob> {
   const cleanKey = (params.customGeminiKey || '').trim();
+  const isBn =
+    /[\u0980-\u09FF]/.test(params.text || '') ||
+    String(params.languageHint || '').toLowerCase().startsWith('bn');
   const resolvedVoice =
     (params.voiceName || '').split(/[\s(]/)[0] ||
-    (params.voiceIdentity === 'male' ? 'Orus' : 'Kore');
+    (params.voiceIdentity === 'male' ? 'Fenrir' : 'Kore');
 
-  let lastError = 'Gemini voice synthesis failed. Check your Gemini API key and connection.';
+  let lastError = isBn
+    ? 'Gemini ভয়েস তৈরি করা যায়নি। আপনার API Key এবং ইন্টারনেট যাচাই করুন।'
+    : 'Gemini voice synthesis failed. Check your Gemini API key and connection.';
 
   if (cleanKey) {
     const directRes = await directGeminiSpeechGenerateDetailed({
@@ -979,16 +1538,18 @@ export async function synthesizeGeminiSpeechClip(params: {
       text: params.text,
       voiceName: resolvedVoice,
       stylePrompt: params.stylePrompt,
+      isBengali: isBn,
       signal: params.signal
     });
     if (directRes.blob) return directRes.blob;
     if (directRes.error) lastError = directRes.error;
-    if (directRes.fatalAuth || shouldSkipBackend(true)) {
+    if (directRes.fatalAuth || directRes.stopFallback || shouldSkipBackend(true)) {
       throw new Error(lastError);
     }
   }
 
   // Server-backed TTS proxy (useful when server env key exists or browser proxies Gemini TTS)
+  const reqStart = Date.now();
   try {
     const res = await apiFetch(
       '/api/tts',
@@ -1011,17 +1572,51 @@ export async function synthesizeGeminiSpeechClip(params: {
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (res.ok && contentType.startsWith('audio/')) {
+      recordRequestDiagnostics({
+        id: `tts-srv-${reqStart}`,
+        mode: 'voice_view',
+        source: 'tts',
+        requestStartAt: reqStart,
+        apiResponseAt: Date.now(),
+        completedAt: Date.now(),
+        totalGenerationMs: Date.now() - reqStart,
+        retries: 0,
+        backoffMs: 0,
+        httpStatus: 200
+      });
       return await res.blob();
     }
     const errJson = await res.json().catch(() => null);
     if (errJson?.reason === 'no_api_key' && !cleanKey) {
-      throw new Error('Gemini voice requires a Gemini API key in Settings > Gemini API & Connection.');
+      throw new Error(
+        isBn
+          ? 'Gemini ভয়েস চালানোর জন্য Settings → Gemini API & Connection-এ Gemini API Key যুক্ত করুন।'
+          : 'Gemini voice requires a Gemini API key in Settings > Gemini API & Connection.'
+      );
     }
     if (errJson?.error || errJson?.message) {
       lastError = String(errJson.error || errJson.message);
     } else if (!res.ok) {
-      lastError = formatGeminiFriendlyError(`HTTP ${res.status}`, res.status);
+      lastError = formatGeminiFriendlyError(`HTTP ${res.status}`, res.status, {
+        isBengali: isBn,
+        source: 'tts',
+        retryAfterHeader: res.headers.get('retry-after')
+      });
     }
+    recordRequestDiagnostics({
+      id: `tts-srv-${reqStart}`,
+      mode: 'voice_view',
+      source: 'tts',
+      requestStartAt: reqStart,
+      apiResponseAt: Date.now(),
+      completedAt: Date.now(),
+      totalGenerationMs: Date.now() - reqStart,
+      retries: Number(errJson?.retries || 0),
+      backoffMs: 0,
+      httpStatus: res.status,
+      quotaScope: errJson?.quotaScope,
+      error: lastError
+    });
   } catch (err: any) {
     if (err?.name === 'AbortError' && params.signal?.aborted) throw err;
     if (err?.message && !cleanKey) {
@@ -1041,6 +1636,17 @@ export interface UnifiedChatResult {
   requiresKey?: boolean;
   usedRealtimeSearch?: boolean;
   sources?: SearchSourceItem[];
+  diag?: {
+    model?: string;
+    requestStartAt?: number;
+    apiResponseAt?: number;
+    firstTokenAt?: number;
+    totalGenerationMs?: number;
+    retries?: number;
+    backoffMs?: number;
+    quotaScope?: GeminiQuotaScope;
+    httpStatus?: number;
+  };
 }
 
 /**
@@ -1055,6 +1661,7 @@ export async function streamUnifiedAiChat(params: {
   contextMode?: 'text' | 'voice' | 'dashboard';
   screenFrameBase64?: string;
   signal?: AbortSignal;
+  onResponse?: (apiResponseAt: number) => void;
   onDelta?: (accumulatedText: string, delta: string, emotionStyle?: EmotionStyleId) => void;
 }): Promise<UnifiedChatResult> {
   const latestStored = getAppSettings();
@@ -1064,7 +1671,10 @@ export async function streamUnifiedAiChat(params: {
     customGeminiApiKey: (params.settings.customGeminiApiKey || latestStored.customGeminiApiKey || '').trim()
   };
 
-  const recentMessages = params.messages.slice(-10);
+  const recentMessages = trimConversationHistoryForTokenBudget(
+    params.messages.filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0),
+    { maxMessages: 8, maxTotalChars: 4800, maxOlderMessageChars: 460 }
+  );
   const latestUserMsg = [...recentMessages].reverse().find(m => m.sender === 'user')?.text || '';
   const cleanScreenFrame = typeof params.screenFrameBase64 === 'string'
     ? params.screenFrameBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim()
@@ -1076,6 +1686,13 @@ export async function streamUnifiedAiChat(params: {
     setSessionLanguageOverride(explicitLangSwitch.languageCode === 'auto' ? null : explicitLangSwitch.languageCode);
   }
   const detectedLang = detectMessageLanguage(latestUserMsg, settings.recognitionLanguage);
+  const isBn = /[\u0980-\u09FF]/.test(latestUserMsg) || detectedLang.code.toLowerCase().startsWith('bn');
+  const diagMode =
+    params.contextMode === 'dashboard'
+      ? 'dashboard_inline'
+      : params.isVoiceMode
+      ? 'voice_view'
+      : 'text_chat';
 
   let lastEmittedClean = '';
   const emitSanitizedDelta = (rawAccumulated: string) => {
@@ -1142,7 +1759,9 @@ export async function streamUnifiedAiChat(params: {
           isBengali: searchClassification.isBengali,
           isVoiceMode: params.isVoiceMode,
           asksAboutSports: searchClassification.asksAboutSports,
+          contextMode: params.contextMode,
           signal: params.signal,
+          onResponse: params.onResponse,
           onDelta: (acc) => emitSanitizedDelta(acc)
         });
         const finalParsed = finalizeReply(directRes.text);
@@ -1152,7 +1771,8 @@ export async function streamUnifiedAiChat(params: {
           detectedLanguageCode: detectedLang.code,
           isCloudAI: true,
           usedRealtimeSearch: true,
-          sources: []
+          sources: [],
+          diag: directRes.diag
         };
       } catch (directErr: any) {
         if (directErr?.name === 'AbortError' && params.signal?.aborted) {
@@ -1167,9 +1787,17 @@ export async function streamUnifiedAiChat(params: {
     }
   }
 
-  // 1. Try Backend SSE Stream first (/api/chat/stream) — timeout allows full 2s+4s retries and model fallbacks
+  // 1. Try Backend SSE Stream first (/api/chat/stream) — bounded timeout avoids 60s double-cascade waits
   let backendExplicitError: string | null = null;
   let backendExhaustedFullChain = false;
+  let backendQuotaScope: GeminiQuotaScope | undefined;
+  let backendHttpStatus: number | undefined;
+  let backendRetries = 0;
+  let backendBackoffMs = 0;
+  const backendStartAt = Date.now();
+  let backendApiResponseAt = 0;
+  let backendFirstTokenAt = 0;
+
   try {
     if (shouldSkipBackend(hasUserGeminiKey)) throw new Error('backend-skipped');
     const res = await apiFetch(
@@ -1194,9 +1822,12 @@ export async function streamUnifiedAiChat(params: {
           ...(prefetchedRssError ? { prefetchedRssError } : {})
         })
       },
-      searchClassification.needsSearch ? 50000 : 45000,
+      searchClassification.needsSearch ? 32000 : 28000,
       params.signal
     );
+
+    backendApiResponseAt = Date.now();
+    params.onResponse?.(backendApiResponseAt);
 
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('text/event-stream') && res.body) {
@@ -1209,6 +1840,7 @@ export async function streamUnifiedAiChat(params: {
         requiresKey?: boolean;
         usedRealtimeSearch?: boolean;
         sources?: SearchSourceItem[];
+        diag?: { model?: string; retries?: number; backoffMs?: number };
       } = {};
 
       while (true) {
@@ -1227,9 +1859,14 @@ export async function streamUnifiedAiChat(params: {
             if (payload.error) {
               backendExplicitError = String(payload.error);
               backendExhaustedFullChain = true;
+              backendHttpStatus = typeof payload.status === 'number' ? payload.status : undefined;
+              backendQuotaScope = payload.quotaScope;
+              backendRetries = Number(payload.retries || 0);
+              backendBackoffMs = Number(payload.backoffMs || 0);
               break;
             }
             if (typeof payload.delta === 'string' && payload.delta.length > 0) {
+              if (!backendFirstTokenAt) backendFirstTokenAt = Date.now();
               accumulated += payload.delta;
               emitSanitizedDelta(accumulated);
             }
@@ -1244,6 +1881,24 @@ export async function streamUnifiedAiChat(params: {
 
       if (!backendExplicitError && accumulated.trim().length > 0) {
         if (!hasUserGeminiKey || doneMeta.isCloudAI || !doneMeta.requiresKey) {
+          const doneAt = Date.now();
+          const diagInfo = {
+            model: doneMeta.diag?.model,
+            requestStartAt: backendStartAt,
+            apiResponseAt: backendApiResponseAt,
+            firstTokenAt: backendFirstTokenAt || doneAt,
+            totalGenerationMs: doneAt - backendStartAt,
+            retries: Number(doneMeta.diag?.retries || 0),
+            backoffMs: Number(doneMeta.diag?.backoffMs || 0)
+          };
+          recordRequestDiagnostics({
+            id: `srv-${backendStartAt}-${Math.random().toString(36).slice(2, 6)}`,
+            mode: diagMode,
+            source: params.isVoiceMode ? 'voice_llm' : 'chat',
+            ...diagInfo,
+            completedAt: doneAt,
+            httpStatus: 200
+          });
           const finalParsed = finalizeReply(accumulated);
           return {
             reply: finalParsed.cleanText,
@@ -1252,7 +1907,8 @@ export async function streamUnifiedAiChat(params: {
             isCloudAI: Boolean(doneMeta.isCloudAI),
             requiresKey: Boolean(doneMeta.requiresKey),
             usedRealtimeSearch: Boolean(doneMeta.usedRealtimeSearch),
-            sources: params.isVoiceMode && Array.isArray(doneMeta.sources) ? doneMeta.sources : []
+            sources: params.isVoiceMode && Array.isArray(doneMeta.sources) ? doneMeta.sources : [],
+            diag: diagInfo
           };
         }
       }
@@ -1260,6 +1916,10 @@ export async function streamUnifiedAiChat(params: {
       const errData = await res.json().catch(() => null);
       if (errData?.error) {
         backendExplicitError = String(errData.error);
+        backendHttpStatus = res.status;
+        if (res.status === 401 || res.status === 403 || res.status === 429) {
+          backendExhaustedFullChain = true;
+        }
       }
     }
   } catch (err: any) {
@@ -1269,12 +1929,36 @@ export async function streamUnifiedAiChat(params: {
     // Backend unreachable; fall through to direct Gemini REST stream (essential on standalone APK)
   }
 
-  // If backend already ran the full retry & fallback chain with the same user key and still failed, return that error
+  // If backend already ran the retry/quota check with the active key and hit 429/401/403/explicit error,
+  // NEVER waste another cascade directly against Google.
   if (backendExhaustedFullChain && backendExplicitError) {
+    recordRequestDiagnostics({
+      id: `srv-err-${backendStartAt}`,
+      mode: diagMode,
+      source: params.isVoiceMode ? 'voice_llm' : 'chat',
+      requestStartAt: backendStartAt,
+      apiResponseAt: backendApiResponseAt || undefined,
+      completedAt: Date.now(),
+      totalGenerationMs: Date.now() - backendStartAt,
+      retries: backendRetries,
+      backoffMs: backendBackoffMs,
+      httpStatus: backendHttpStatus,
+      quotaScope: backendQuotaScope,
+      error: backendExplicitError
+    });
     return {
       reply: backendExplicitError,
       isCloudAI: false,
-      isError: true
+      isError: true,
+      diag: {
+        requestStartAt: backendStartAt,
+        apiResponseAt: backendApiResponseAt || undefined,
+        totalGenerationMs: Date.now() - backendStartAt,
+        retries: backendRetries,
+        backoffMs: backendBackoffMs,
+        quotaScope: backendQuotaScope,
+        httpStatus: backendHttpStatus
+      }
     };
   }
 
@@ -1328,10 +2012,12 @@ export async function streamUnifiedAiChat(params: {
         screenFrameBase64: isScreenSharing ? cleanScreenFrame : undefined,
         enableGoogleSearch: withSearchTool,
         strictNewsItems: items,
-        isBengali: searchClassification.isBengali,
+        isBengali: isBn,
         isVoiceMode: params.isVoiceMode,
         asksAboutSports: searchClassification.asksAboutSports,
+        contextMode: params.contextMode,
         signal: params.signal,
+        onResponse: params.onResponse,
         onDelta: timedOnDelta
       });
     try {
@@ -1340,8 +2026,11 @@ export async function streamUnifiedAiChat(params: {
         directRes = await runDirect(strictNewsItems, useSearchTool);
       } catch (firstErr: any) {
         if (firstErr?.name === 'AbortError' && params.signal?.aborted) throw firstErr;
-        if (!useSearchTool) throw firstErr;
-        // The Google Search tool was refused (for example on a free key): use the newest Google News headlines instead
+        const firstClassified = classifyGeminiError({ errorOrMessage: firstErr });
+        // Only fall back from search tool if it wasn't a key/quota exhaustion error
+        if (!useSearchTool || firstClassified.isRateLimit || firstClassified.quotaScope === 'auth') {
+          throw firstErr;
+        }
         firstMs = -1;
         const rss = await fetchGoogleNewsRssClient(searchClassification).catch(() => null);
         if (rss && rss.ok && rss.items.length > 0) {
@@ -1350,7 +2039,7 @@ export async function streamUnifiedAiChat(params: {
           directRes = await runDirect(
             undefined,
             false,
-            searchClassification.isBengali
+            isBn
               ? '\n\nলাইভ ইন্টারনেট তথ্য এখন পাওয়া যাচ্ছে না। সর্বশেষ খবর বা এখনকার তথ্য নিশ্চিত না হলে স্পষ্ট বলুন যে আপনি এটা যাচাই করতে পারছেন না, অনুমান করে বানিয়ে বলবেন না।'
               : "\n\nLive internet data is unavailable right now. If you cannot verify the latest facts, say so clearly and do not guess."
           );
@@ -1370,7 +2059,8 @@ export async function streamUnifiedAiChat(params: {
         detectedLanguageCode: detectedLang.code,
         isCloudAI: true,
         usedRealtimeSearch: searchClassification.needsSearch,
-        sources: []
+        sources: [],
+        diag: directRes.diag
       };
     } catch (directErr: any) {
       if (directErr?.name === 'AbortError' && params.signal?.aborted) {
@@ -1451,6 +2141,8 @@ export async function transcribeAudioWithGemini(params: {
 }): Promise<{ success: boolean; text?: string; error?: string }> {
   const settings = getAppSettings();
   const customGeminiKey = (settings.customGeminiApiKey || '').trim();
+  const isBn = String(params.language || '').toLowerCase().startsWith('bn');
+  const reqStart = Date.now();
 
   // 1. Try backend /api/transcribe first
   try {
@@ -1466,16 +2158,40 @@ export async function transcribeAudioWithGemini(params: {
           customGeminiKey
         })
       },
-      15000,
+      14000,
       params.signal
     );
     const data = await res.json().catch(() => null);
     if (res.ok && data?.success) {
+      recordRequestDiagnostics({
+        id: `stt-srv-${reqStart}`,
+        mode: 'voice_view',
+        source: 'stt',
+        requestStartAt: reqStart,
+        apiResponseAt: Date.now(),
+        completedAt: Date.now(),
+        totalGenerationMs: Date.now() - reqStart,
+        retries: 0,
+        backoffMs: 0,
+        modelUsed: data.model,
+        httpStatus: 200
+      });
       return { success: true, text: String(data.text || '').trim() };
     }
-    if (data?.error && !/requiresKey|API key/i.test(String(data.error))) {
-      // fall through to direct if key exists, else return error
-      if (!customGeminiKey) return { success: false, error: String(data.error) };
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      return {
+        success: false,
+        error:
+          data?.error ||
+          formatGeminiFriendlyError(`HTTP ${res.status}`, res.status, {
+            isBengali: isBn,
+            source: 'stt',
+            retryAfterHeader: res.headers.get('retry-after')
+          })
+      };
+    }
+    if (data?.error && !/requiresKey|API key/i.test(String(data.error)) && !customGeminiKey) {
+      return { success: false, error: String(data.error) };
     }
   } catch (err: any) {
     if (err?.name === 'AbortError') throw err;
@@ -1485,7 +2201,9 @@ export async function transcribeAudioWithGemini(params: {
   if (!customGeminiKey) {
     return {
       success: false,
-      error: 'Voice language pack unavailable locally (Error 12). Add your Gemini API key in Settings for Cloud multilingual speech transcription.'
+      error: isBn
+        ? 'ভয়েস ভাষা প্যাক ডিভাইসে নেই (Error 12)। ক্লাউড ট্রান্সক্রিপশনের জন্য Settings-এ Gemini API Key যুক্ত করুন।'
+        : 'Voice language pack unavailable locally (Error 12). Add your Gemini API key in Settings for Cloud multilingual speech transcription.'
     };
   }
 
@@ -1497,70 +2215,112 @@ export async function transcribeAudioWithGemini(params: {
       : `The speaker may speak ${langInfo.label} (${langInfo.nativeLabel}) or natural mixed ${langInfo.label}-English code-switching. Preserve ${langInfo.label} words in their native script and English words verbatim without translating either.`;
 
   let lastError = '';
+  let totalRetries = 0;
+  let totalBackoff = 0;
+
   for (let mi = 0; mi < GEMINI_TRANSCRIBE_CANDIDATES.length; mi++) {
     const modelId = GEMINI_TRANSCRIBE_CANDIDATES[mi];
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(customGeminiKey)}`;
-      const res = await fetchWithTimeout(
-        url,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          // No systemInstruction here: some transcription models reject it
-          // ("Developer instruction is not enabled for this model"), so the rules go in the prompt.
-          body: JSON.stringify({
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  { inlineData: { mimeType: params.mimeType, data: cleanBase64 } },
-                  {
-                    text: `You are a precise speech-to-text transcriber. ${langHint} Transcribe this audio verbatim. Return ONLY the spoken text (or empty string if silence/noise), nothing else.`
-                  }
-                ]
-              }
-            ]
-          })
-        },
-        15000,
-        params.signal
-      );
+    const maxRetries = mi === 0 ? 1 : 0;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+        const res = await fetchWithTimeout(
+          url,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': customGeminiKey
+            },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    { inlineData: { mimeType: params.mimeType, data: cleanBase64 } },
+                    {
+                      text: `You are a precise speech-to-text transcriber. ${langHint} Transcribe this audio verbatim. Return ONLY the spoken text (or empty string if silence/noise), nothing else.`
+                    }
+                  ]
+                }
+              ]
+            })
+          },
+          12000,
+          params.signal
+        );
 
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        const rawMsg = String(errJson?.error?.message || '');
-        lastError = formatGeminiFriendlyError(rawMsg, res.status);
-        const fatal =
-          res.status === 401 ||
-          res.status === 403 ||
-          res.status === 429 ||
-          /API key not valid|API_KEY_INVALID|quota/i.test(rawMsg);
-        if (fatal) {
-          return { success: false, error: lastError };
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          const rawMsg = String(errJson?.error?.message || '');
+          const classified = classifyGeminiError({
+            errorOrMessage: errJson?.error ? { ...errJson.error, status: res.status } : rawMsg,
+            httpStatus: res.status,
+            retryAfterHeader: res.headers.get('retry-after'),
+            source: 'stt'
+          });
+          lastError = formatLocalizedGeminiError(classified, isBn);
+
+          if (
+            classified.quotaScope === 'auth' ||
+            classified.quotaScope === 'daily_rpd' ||
+            classified.quotaScope === 'zero_limit_or_billing'
+          ) {
+            return { success: false, error: lastError };
+          }
+          if (attempt < maxRetries && classified.retryable) {
+            const backoff = computeExponentialBackoffMs({
+              attempt,
+              retryAfterMs: classified.retryAfterMs,
+              baseDelayMs: 900,
+              maxWaitMs: 5000
+            });
+            if (!backoff.shouldWait) {
+              return { success: false, error: lastError };
+            }
+            totalRetries += 1;
+            totalBackoff += backoff.waitMs;
+            await sleepWithAbort(backoff.waitMs, params.signal);
+            continue;
+          }
+          if (classified.quotaScope === 'rpm_or_tpm') {
+            return { success: false, error: lastError };
+          }
+          break;
         }
-        // Model-specific problem (404, 400, 503...): try the next model
-        continue;
-      }
 
-      const data = await res.json();
-      const transcript = (data?.candidates?.[0]?.content?.parts || []).map((p: any) => p?.text || '').join('').trim();
-      return { success: true, text: transcript };
-    } catch (err: any) {
-      if (err?.name === 'AbortError') throw err;
+        const data = await res.json();
+        const transcript = (data?.candidates?.[0]?.content?.parts || []).map((p: any) => p?.text || '').join('').trim();
+        recordRequestDiagnostics({
+          id: `stt-dir-${reqStart}`,
+          mode: 'voice_view',
+          source: 'stt',
+          requestStartAt: reqStart,
+          apiResponseAt: Date.now(),
+          completedAt: Date.now(),
+          totalGenerationMs: Date.now() - reqStart,
+          retries: totalRetries,
+          backoffMs: totalBackoff,
+          modelUsed: modelId,
+          httpStatus: 200
+        });
+        return { success: true, text: transcript };
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err;
+        break;
+      }
     }
   }
 
-  if (lastError) {
-    return { success: false, error: lastError };
-  }
-  return { success: false, error: 'Cloud speech transcription failed. Check your internet connection or API key.' };
+  return {
+    success: false,
+    error: lastError || 'Cloud speech transcription failed. Check your internet connection or API key.'
+  };
 }
 
-
-
 /**
- * Asks Gemini for a strict JSON answer (used for reminder extraction etc.).
- * Returns null when there is no key, the key is rejected, or no model answered in time.
+ * Asks Gemini for a strict JSON answer (used for smart reminder extraction).
+ * Bounded to at most 1 fast attempt (plus 1 fallback ONLY if model-missing 404), never looping 4 models.
  */
 export async function generateGeminiJson(params: {
   apiKey: string;
@@ -1570,25 +2330,30 @@ export async function generateGeminiJson(params: {
 }): Promise<any | null> {
   const key = (params.apiKey || '').trim();
   if (!key) return null;
-  for (const modelId of GEMINI_TEXT_CANDIDATES) {
+  const maxModels = Math.min(2, GEMINI_TEXT_CANDIDATES.length);
+  for (let i = 0; i < maxModels; i++) {
+    const modelId = GEMINI_TEXT_CANDIDATES[i];
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(key)}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
       const res = await fetchWithTimeout(
         url,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': key
+          },
           body: JSON.stringify({
             contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
             generationConfig: { temperature: 0, responseMimeType: 'application/json' }
           })
         },
-        params.timeoutMs ?? 9000,
+        params.timeoutMs ?? 2800,
         params.signal
       );
       if (!res.ok) {
-        if (res.status === 401 || res.status === 403 || res.status === 429) return null;
-        continue;
+        if (res.status === 404 && i === 0) continue;
+        return null;
       }
       const data = await res.json();
       const text = (data?.candidates?.[0]?.content?.parts || [])
@@ -1598,7 +2363,8 @@ export async function generateGeminiJson(params: {
       const clean = text.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
       return JSON.parse(clean);
     } catch (err: any) {
-      if (err?.name === 'AbortError') throw err;
+      if (err?.name === 'AbortError' && params.signal?.aborted) throw err;
+      return null;
     }
   }
   return null;

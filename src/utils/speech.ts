@@ -6,6 +6,7 @@ export interface VoiceCaptureOptions {
   language: RecognitionLanguage;
   onStart?: () => void;
   onPartial?: (text: string) => void;
+  onSttMetadata?: (meta: { source: 'native_speech' | 'web_speech' | 'cloud_gemini_transcribe'; firstPartialAt?: number }) => void;
   onResult: (finalText: string) => void;
   onEmptyEnd?: () => void;
   onPermissionDenied?: () => void;
@@ -375,6 +376,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     language,
     onStart,
     onPartial,
+    onSttMetadata,
     onResult,
     onEmptyEnd,
     onPermissionDenied,
@@ -396,11 +398,18 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
   let cancelled = false;
   let completed = false;
   let started = false;
+  let firstPartialEmitted = false;
   let switchedToFallback = false;
   let latestTranscript = '';
   let fallbackController: VoiceCaptureController | null = null;
 
   const isStale = () => cancelled || seq !== globalSpeechSeq;
+
+  const notifyPartialMetadata = (source: 'native_speech' | 'web_speech' | 'cloud_gemini_transcribe') => {
+    if (firstPartialEmitted || isStale()) return;
+    firstPartialEmitted = true;
+    onSttMetadata?.({ source, firstPartialAt: Date.now() });
+  };
 
   const notifyStartedOnce = () => {
     if (started || isStale()) return;
@@ -481,9 +490,20 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
       if (isStale()) return;
       fallbackController = await startCloudAudioRecordingFallback({
         language,
-        onListeningStarted: notifyStartedOnce,
-        onPartial,
-        onFinish: (txText) => finishOnce(txText),
+        onListeningStarted: () => {
+          onSttMetadata?.({ source: 'cloud_gemini_transcribe' });
+          notifyStartedOnce();
+        },
+        onPartial: (p) => {
+          if (p && p !== 'Listening...' && p !== 'Transcribing...') {
+            notifyPartialMetadata('cloud_gemini_transcribe');
+          }
+          onPartial?.(p);
+        },
+        onFinish: (txText) => {
+          onSttMetadata?.({ source: 'cloud_gemini_transcribe' });
+          finishOnce(txText);
+        },
         onPermissionDenied: () => {
           completed = true;
           if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
@@ -527,6 +547,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
             const txt = String(data?.text || '');
             if (txt) {
               latestTranscript = txt;
+              notifyPartialMetadata('native_speech');
               onPartial?.(txt);
             }
           })
@@ -541,6 +562,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
           await nativePlugin.addListener('nativeSpeechResult', (data: any) => {
             if (isStale() || switchedToFallback) return;
             cleanupNativeListeners();
+            onSttMetadata?.({ source: 'native_speech' });
             const txt = String(data?.text || latestTranscript || '');
             finishOnce(txt);
           })
@@ -644,9 +666,20 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
       fallbackController = await startCloudAudioRecordingFallback({
         language,
-        onListeningStarted: notifyStartedOnce,
-        onPartial,
-        onFinish: (txText) => finishOnce(txText),
+        onListeningStarted: () => {
+          onSttMetadata?.({ source: 'cloud_gemini_transcribe' });
+          notifyStartedOnce();
+        },
+        onPartial: (p) => {
+          if (p && p !== 'Listening...' && p !== 'Transcribing...') {
+            notifyPartialMetadata('cloud_gemini_transcribe');
+          }
+          onPartial?.(p);
+        },
+        onFinish: (txText) => {
+          onSttMetadata?.({ source: 'cloud_gemini_transcribe' });
+          finishOnce(txText);
+        },
         onPermissionDenied: () => {
           completed = true;
           if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
@@ -702,6 +735,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
   activeCaptureCancelFn = webController.cancel;
 
   recognition.onstart = () => {
+    onSttMetadata?.({ source: 'web_speech' });
     notifyStartedOnce();
   };
 
@@ -714,6 +748,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     }
     latestTranscript = combined;
     if (combined) {
+      notifyPartialMetadata('web_speech');
       onPartial?.(combined);
     }
   };
@@ -728,6 +763,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
       return;
     }
     if (latestTranscript.trim().length > 0) {
+      onSttMetadata?.({ source: 'web_speech' });
       finishOnce(latestTranscript);
       return;
     }
@@ -748,6 +784,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
 
   recognition.onend = () => {
     if (!switchedToFallback) {
+      onSttMetadata?.({ source: 'web_speech' });
       finishOnce(latestTranscript);
     }
   };

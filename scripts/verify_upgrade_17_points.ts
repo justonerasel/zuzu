@@ -56,6 +56,9 @@ const mockWindow: Record<string, any> = {
           if (payload.appName === 'Facebook' || payload.appName === 'YouTube') {
             return { launched: true, installed: true, packageName: payload.packageName || 'com.example', matchedLabel: payload.appName };
           }
+          if (payload.appName === 'BlockedTestApp') {
+            return { launched: false, installed: true, packageName: 'com.blocked.test', reason: 'SecurityException: BAL blocked' };
+          }
           return { launched: false, installed: false, reason: `${payload.appName} is not installed on this device.` };
         }
       }
@@ -103,9 +106,18 @@ async function run() {
   const {
     beginVoiceTurnDiagnostics,
     markVoiceTurnStage,
+    updateVoiceTurnMeta,
     getRecentVoiceDiagnostics,
+    getPerformanceDiagnosticsReport,
     summarizeVoiceLatencyMs
   } = await import('../src/utils/voiceDiagnostics.ts');
+  const {
+    classifyGeminiError,
+    computeExponentialBackoffMs,
+    formatLocalizedGeminiError,
+    trimConversationHistoryForTokenBudget
+  } = await import('../src/utils/geminiQuota.ts');
+  const { looksLikeReminderCreation } = await import('../src/utils/smartIntent.ts');
   const { drawSmartOrb, getOrbPalette, SMART_ORB_STYLE_IDS } = await import('../src/components/smartOrbRenderers.ts');
 
   let passed = 0;
@@ -384,6 +396,201 @@ async function run() {
     assert.match(manifestSrc, /ZuzuScreenShareService/);
     assert.match(manifestSrc, /com\.facebook\.orca/);
     assert.match(manifestSrc, /com\.instagram\.android/);
+  });
+
+  await check('Gemini 429 quota classifier separates RPM/TPM vs RPD vs billing and computes bounded Retry-After backoff', () => {
+    const rpm = classifyGeminiError({
+      httpStatus: 429,
+      retryAfterHeader: '4',
+      errorOrMessage: 'Resource has been exhausted (e.g. check quota). Per minute limit exceeded.',
+      source: 'tts'
+    });
+    assert.equal(rpm.isRateLimit, true);
+    assert.equal(rpm.quotaScope, 'rpm_or_tpm');
+    assert.equal(rpm.retryAfterMs, 4000);
+    assert.equal(rpm.retryable, true);
+    assert.match(formatLocalizedGeminiError(rpm, false), /~?4s\b/i);
+    assert.match(formatLocalizedGeminiError(rpm, true), /অপেক্ষা/);
+
+    const retryInfoErr = classifyGeminiError({
+      httpStatus: 429,
+      errorOrMessage: {
+        message: 'Quota exceeded for quota metric "Generate requests per day". Please retry in 2.5s.',
+        details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '2.5s' }]
+      }
+    });
+    assert.equal(retryInfoErr.quotaScope, 'daily_rpd');
+    assert.equal(retryInfoErr.retryable, false);
+    assert.equal(retryInfoErr.retryAfterMs, 2500);
+    assert.match(formatLocalizedGeminiError(retryInfoErr, false), /daily/i);
+    assert.match(formatLocalizedGeminiError(retryInfoErr, true), /দৈনিক/);
+
+    const zeroLimit = classifyGeminiError({
+      httpStatus: 429,
+      errorOrMessage: 'Quota exceeded: limit: 0 for model gemini-3.8-flash-tts'
+    });
+    assert.equal(zeroLimit.quotaScope, 'zero_limit_or_billing');
+    assert.equal(zeroLimit.retryable, false);
+
+    const b0 = computeExponentialBackoffMs({ attempt: 0, baseDelayMs: 900, maxWaitMs: 8500 });
+    assert.equal(b0.shouldWait, true);
+    assert.ok(b0.waitMs >= 900 && b0.waitMs <= 1600);
+    const bTooLong = computeExponentialBackoffMs({ attempt: 0, retryAfterMs: 45000, maxWaitMs: 8500 });
+    assert.equal(bTooLong.shouldWait, false);
+  });
+
+  await check('Conversation token budget trims older messages while keeping latest prompt intact', () => {
+    const history = Array.from({ length: 14 }, (_, idx) => ({
+      sender: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: idx === 13 ? 'Latest multi-line question about building an app cleanly without hitting quota.' : 'Older detailed turn '.repeat(35)
+    }));
+    const trimmed = trimConversationHistoryForTokenBudget(history, { maxMessages: 8, maxTotalChars: 4800, maxOlderMessageChars: 460 });
+    assert.ok(trimmed.length <= 8);
+    assert.equal(trimmed[trimmed.length - 1].text, history[13].text);
+    const totalChars = trimmed.reduce((s, m) => s + m.text.length, 0);
+    assert.ok(totalChars <= 4800);
+  });
+
+  await check('Multi-sentence 2-4 line prose skips pre-flight reminder JSON check instantaneously', () => {
+    const prose =
+      'Today I visited the library and it reminded me of my college days.\n' +
+      'Can you explain how photosynthesis works in plants and why chlorophyll reflects green light?\n' +
+      'Please give a clear answer with two examples.';
+    assert.equal(looksLikeReminderCreation(prose), false);
+    assert.equal(looksLikeReminderCreation('Remind me to call mom at 8 PM'), true);
+    assert.equal(looksLikeReminderCreation('সকাল ৮টায় ওষুধ খাওয়ার কথা মনে করিয়ে দিও'), true);
+  });
+
+  await check('Verb-first Bengali & stacked-filler English app launch commands + honest installed/blocked reporting', async () => {
+    const stackedEn = detectVoiceActionIntent('Please open the Facebook app now please');
+    assert.equal(stackedEn.intentType, 'open_app');
+    assert.equal(stackedEn.appTarget, 'Facebook');
+
+    const bnVerbFb = detectVoiceActionIntent('খোলো ফেসবুক');
+    assert.equal(bnVerbFb.intentType, 'open_app');
+    assert.equal(bnVerbFb.appTarget, 'Facebook');
+
+    const bnVerbMsg = detectVoiceActionIntent('ওপেন করো মেসেঞ্জার');
+    assert.equal(bnVerbMsg.intentType, 'open_app');
+    assert.equal(bnVerbMsg.appTarget, 'Messenger');
+
+    const bnVerbYt = detectVoiceActionIntent('চালু করো ইউটিউব');
+    assert.equal(bnVerbYt.intentType, 'open_app');
+    assert.equal(bnVerbYt.appTarget, 'YouTube');
+
+    const blockedOutcome = await executeAppLaunchIntent(
+      {
+        hasActionIntent: true,
+        intentType: 'open_app',
+        appTarget: 'BlockedTestApp',
+        appLaunchPayload: { appName: 'BlockedTestApp', packageName: 'com.blocked.test' },
+        spokenConfirmation: ''
+      },
+      false
+    );
+    assert.equal(blockedOutcome.executed, false);
+    assert.equal(blockedOutcome.installed, true);
+    assert.match(blockedOutcome.message, /installed/i);
+    assert.doesNotMatch(blockedOutcome.message, /not installed/i);
+  });
+
+  await check('Text chat diagnostics, retry meta, and honest /api/tts HTTP errors are configured', () => {
+    const cid = beginVoiceTurnDiagnostics('text_chat');
+    markVoiceTurnStage(cid, 'api_response_received');
+    markVoiceTurnStage(cid, 'llm_first_token');
+    updateVoiceTurnMeta(cid, { modelUsed: 'gemini-3.5-flash-lite', retriesDelta: 1, backoffMsDelta: 950, sttSource: 'native_speech' });
+    markVoiceTurnStage(cid, 'llm_complete');
+
+    const report = getPerformanceDiagnosticsReport();
+    const rec = report.turns.find((t) => t.turnId === cid);
+    assert.ok(rec);
+    assert.equal(rec.retries, 1);
+    assert.equal(rec.backoffMs, 950);
+    assert.equal(rec.modelUsed, 'gemini-3.5-flash-lite');
+    assert.equal(typeof rec.summary.apiResponseMs, 'number');
+    assert.equal(typeof rec.summary.totalGenerationMs, 'number');
+
+    const srvSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+    assert.doesNotMatch(srvSrc, /Using device speech synthesis fallback/);
+    assert.match(srvSrc, /X-Accel-Buffering/);
+    assert.match(srvSrc, /Retry-After/);
+    assert.match(srvSrc, /\/api\/latency-test/);
+    assert.match(srvSrc, /\/api\/connection-test/);
+  });
+
+  await check('5 Gemini voices (Aoede, Kore, Fenrir, Puck, Charon), 12 Dashboard languages & merged Settings', async () => {
+    const { GEMINI_VOICE_OPTIONS, getDefaultGeminiVoiceForIdentity } = await import('../src/constants/personalities.ts');
+    const { DASHBOARD_LANGUAGE_OPTIONS, buildUnifiedSystemInstruction, detectMessageLanguage } = await import('../src/utils/conversationEngine.ts');
+
+    assert.deepEqual(
+      GEMINI_VOICE_OPTIONS.map((v) => `${v.id}:${v.gender}`),
+      ['Aoede:female', 'Kore:female', 'Fenrir:male', 'Puck:male', 'Charon:male']
+    );
+    assert.equal(getDefaultGeminiVoiceForIdentity('male').id, 'Fenrir');
+    assert.equal(getDefaultGeminiVoiceForIdentity('female').id, 'Kore');
+
+    assert.equal(DASHBOARD_LANGUAGE_OPTIONS.length, 12);
+    assert.equal(DASHBOARD_LANGUAGE_OPTIONS[0].code, 'auto');
+    assert.ok(DASHBOARD_LANGUAGE_OPTIONS.some((l) => l.code === 'bn-BD'));
+    assert.ok(DASHBOARD_LANGUAGE_OPTIONS.some((l) => l.code === 'ja-JP'));
+
+    // Language preference never locks out other languages user requests or speaks
+    const autoLangPrompt = buildUnifiedSystemInstruction({
+      personality: 'Normal',
+      voiceIdentity: 'male',
+      isVoiceMode: false,
+      recognitionLanguage: 'en-US',
+      detectedLanguage: detectMessageLanguage('Comment allez-vous ?', 'en-US'),
+      memories: []
+    });
+    assert.match(autoLangPrompt, /automatically detect|switch/i);
+
+    const settingsSrc = fs.readFileSync(path.resolve('src/components/SettingsView.tsx'), 'utf8');
+    assert.doesNotMatch(settingsSrc, /id:\s*'voice_speech'/);
+    assert.doesNotMatch(settingsSrc, /activeCategory === 'voice_speech'/);
+    assert.match(settingsSrc, /Run Latency Test/);
+    assert.match(settingsSrc, /Privacy &amp; Data Security/);
+  });
+
+  await check('Header-only Gemini API auth (no ?key= query), no auto cloud upload & Android Keystore synced', async () => {
+    const { getAllBackupPayload } = await import('../src/utils/storage.ts');
+    const apiCfgSrc = fs.readFileSync(path.resolve('src/utils/apiConfig.ts'), 'utf8');
+    const srvSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+    const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+    const vaultSrc = fs.readFileSync(path.resolve('src/utils/userCloudVault.ts'), 'utf8');
+    const settingsSrc = fs.readFileSync(path.resolve('src/components/SettingsView.tsx'), 'utf8');
+
+    assert.doesNotMatch(apiCfgSrc, /generativelanguage[^\n]*\?key=/);
+    assert.doesNotMatch(srvSrc, /generativelanguage[^\n]*\?key=/);
+    assert.match(apiCfgSrc, /'x-goog-api-key'/);
+    assert.match(srvSrc, /'x-goog-api-key'/);
+    assert.match(apiCfgSrc, /runGeminiLatencyAndConnectionTest/);
+
+    // Verify API key is never included in cloud backup payloads and no automatic upload triggers remain
+    mockStorage.clear();
+    mockStorage.setItem('zuzu_settings_v2', JSON.stringify({ customGeminiApiKey: 'AIzaTestSecretShouldNotBackup' }));
+    const backup = getAllBackupPayload();
+    assert.equal('customGeminiApiKey' in backup.settings, false);
+    assert.doesNotMatch(appSrc, /pushActiveVaultToCloud/);
+    const hydrateSlice = vaultSrc.slice(
+      vaultSrc.indexOf('export async function hydrateUserIsolatedWorkspace'),
+      vaultSrc.indexOf('export async function pushActiveVaultToCloud')
+    );
+    assert.doesNotMatch(hydrateSlice, /pushActiveVaultToCloud/);
+    assert.doesNotMatch(settingsSrc, /await pushActiveVaultToCloud\(firebaseUser, true\)\.catch/);
+
+    // Verify Keystore AES-GCM methods exist in both android/ and native-android/ for CI APK builds
+    for (const javaRel of [
+      'android/app/src/main/java/com/zuzu/ai/assistant/ZuzuNativeBridgePlugin.java',
+      'native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuNativeBridgePlugin.java'
+    ]) {
+      const javaSrc = fs.readFileSync(path.resolve(javaRel), 'utf8');
+      assert.match(javaSrc, /AndroidKeyStore/);
+      assert.match(javaSrc, /AES\/GCM\/NoPadding/);
+      assert.match(javaSrc, /setSecureCredential/);
+      assert.match(javaSrc, /getSecureCredential/);
+      assert.match(javaSrc, /removeSecureCredential/);
+    }
   });
 
   console.log(`\nALL ${passed} UPGRADE VERIFICATION TESTS PASSED.`);

@@ -29,6 +29,15 @@ import {
   setSessionLanguageOverride,
   stripSpeechControlArtifacts
 } from './src/utils/conversationEngine.ts';
+import {
+  INTERACTIVE_MAX_BACKOFF_RETRIES,
+  classifyGeminiError,
+  computeExponentialBackoffMs,
+  formatLocalizedGeminiError,
+  trimConversationHistoryForTokenBudget,
+  type GeminiErrorClassification,
+  type GeminiPipelineSource
+} from './src/utils/geminiQuota.ts';
 
 dotenv.config();
 
@@ -64,17 +73,11 @@ const GEMINI_MODELS = {
   textFallbacks: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
   ttsPrimary: 'gemini-3.8-flash-tts',
   ttsFallbacks: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'],
+  liveCandidates: ['gemini-3.8-live', 'gemini-3.1-flash-live-preview'],
   transcribePrimary: 'gemini-3.5-transcribe',
   transcribeFallbacks: ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
   imagePrimary: 'gemini-3.1-flash-lite-image',
 } as const;
-
-const HIGH_DEMAND_RETRY_DELAYS_MS = [700, 1400] as const;
-
-function isTransientHighDemandError(rawMessage: string, status?: number): boolean {
-  if (status === 503 || status === 429) return true;
-  return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|Service Unavailable|quota|rate limit/i.test(rawMessage);
-}
 
 function isFatalAuthError(rawMessage: string, status?: number): boolean {
   if (status === 401 || status === 403) return true;
@@ -103,8 +106,7 @@ function sleepWithCancel(ms: number, shouldStop: () => boolean): Promise<boolean
 }
 
 const ALLOWED_GEMINI_VOICES = new Set([
-  'Aoede', 'Kore', 'Zephyr', 'Leda', 'Callirrhoe', 'Autonoe', 'Despina', 'Erinome', 'Sulafat',
-  'Puck', 'Charon', 'Fenrir', 'Orus', 'Iapetus', 'Umbriel', 'Algieba', 'Enceladus'
+  'Aoede', 'Kore', 'Fenrir', 'Puck', 'Charon'
 ]);
 
 function resolveVoiceName(requestedVoice?: string, voiceIdentity: 'male' | 'female' = 'male'): string {
@@ -114,7 +116,7 @@ function resolveVoiceName(requestedVoice?: string, voiceIdentity: 'male' | 'fema
     );
     if (match) return match;
   }
-  return voiceIdentity === 'female' ? 'Kore' : 'Orus';
+  return voiceIdentity === 'female' ? 'Kore' : 'Fenrir';
 }
 
 function compareSemver(a: string, b: string): number {
@@ -172,24 +174,20 @@ function unwrapGeminiMessage(raw: string): string {
   return sanitized;
 }
 
-function mapGeminiError(err: any): { status: number; message: string } {
-  const raw = unwrapGeminiMessage(err?.message || 'Google Gemini request failed.');
-  if (/API_KEY_INVALID|API key not valid/i.test(raw)) {
-    return { status: 401, message: 'Invalid Gemini API Key. Please check your key in Settings > Gemini API & Connection.' };
-  }
-  if (/RESOURCE_EXHAUSTED|429|quota/i.test(raw)) {
-    return { status: 429, message: 'Gemini API rate limit or quota exceeded. Please try again shortly.' };
-  }
-  if (/PERMISSION_DENIED|403/i.test(raw)) {
-    return { status: 403, message: 'Gemini API access denied (403). Enable the Generative Language API for this key.' };
-  }
-  if (/503|UNAVAILABLE|high demand|overloaded|Service Unavailable/i.test(raw)) {
-    return { status: 503, message: 'Google Gemini is experiencing temporary high demand. Please try again in a moment.' };
-  }
-  if (/timed out|timeout|aborted|fetch failed|ENOTFOUND|ECONNREFUSED/i.test(raw)) {
-    return { status: 504, message: 'Network timeout reaching Google Gemini. Please check your internet connection.' };
-  }
-  return { status: 502, message: raw };
+function mapGeminiError(
+  err: any,
+  opts?: { isBengali?: boolean; source?: GeminiPipelineSource }
+): { status: number; message: string; classification: GeminiErrorClassification } {
+  const classification = classifyGeminiError({
+    errorOrMessage: err,
+    httpStatus: typeof err?.status === 'number' ? err.status : undefined,
+    source: opts?.source
+  });
+  return {
+    status: classification.status,
+    message: formatLocalizedGeminiError(classification, Boolean(opts?.isBengali)),
+    classification
+  };
 }
 
 function buildConfigForModel(
@@ -218,10 +216,11 @@ function formatGeminiHistory(
   fallbackPrompt = 'Hello',
   screenFrameBase64?: string
 ): Array<{ role: 'user' | 'model'; parts: ServerGeminiPart[] }> {
-  // Cap conversation context sent to Gemini at the last 10 messages for speed & token efficiency
-  const validMessages = messages
-    .filter((m: any) => m && typeof m.text === 'string' && m.text.trim().length > 0)
-    .slice(-10);
+  // Trim conversation history strictly within token/character budget while keeping latest turn full
+  const validMessages = trimConversationHistoryForTokenBudget(
+    messages.filter((m: any) => m && typeof m.text === 'string' && m.text.trim().length > 0),
+    { maxMessages: 8, maxTotalChars: 4800, maxOlderMessageChars: 460 }
+  );
   const formatted: Array<{ role: 'user' | 'model'; parts: ServerGeminiPart[] }> = [];
 
   for (const msg of validMessages) {
@@ -312,17 +311,19 @@ async function generateWithGeminiResilience(
     timeoutMs?: number;
     enableGoogleSearch?: boolean;
     modelCandidates?: readonly string[];
+    source?: GeminiPipelineSource;
   }
 ): Promise<{ response: any; usedModel: string }> {
   let lastErr: any = null;
   const candidates = params.modelCandidates && params.modelCandidates.length > 0
     ? params.modelCandidates
     : GEMINI_MODELS.textFallbacks;
+  let fallbackSwitches = 0;
 
   for (let i = 0; i < candidates.length; i++) {
     const modelId = candidates[i];
-    const hasMore = i < candidates.length - 1;
-    const maxRetriesForModel = i === 0 ? HIGH_DEMAND_RETRY_DELAYS_MS.length : 0;
+    const hasMore = i < candidates.length - 1 && fallbackSwitches < 2;
+    const maxRetriesForModel = i === 0 ? INTERACTIVE_MAX_BACKOFF_RETRIES : 0;
 
     for (let attempt = 0; attempt <= maxRetriesForModel; attempt++) {
       let timeoutHandle: NodeJS.Timeout | null = null;
@@ -334,8 +335,8 @@ async function generateWithGeminiResilience(
           ...(Object.keys(config).length > 0 ? { config } : {})
         });
 
-        const baseTimeout = params.enableGoogleSearch ? 18000 : 12000;
-        const timeoutMs = params.timeoutMs ?? (hasMore ? baseTimeout : baseTimeout + 6000);
+        const baseTimeout = params.enableGoogleSearch ? 15000 : 10000;
+        const timeoutMs = params.timeoutMs ?? (hasMore ? baseTimeout : baseTimeout + 3000);
         const response = await Promise.race([
           requestPromise,
           new Promise<never>((_, reject) => {
@@ -353,19 +354,34 @@ async function generateWithGeminiResilience(
         lastErr = err;
         const msg = err?.message || '';
         const status = err?.status;
+        const classified = classifyGeminiError({
+          errorOrMessage: err,
+          httpStatus: typeof status === 'number' ? status : undefined,
+          source: params.source || 'chat'
+        });
 
-        if (isFatalAuthError(msg, status)) {
+        if (classified.quotaScope === 'auth' || classified.quotaScope === 'daily_rpd') {
           throw err;
         }
         if (isModelUnavailableError(msg, status)) {
-          // Immediately fall back to next model
+          fallbackSwitches += 1;
           break;
         }
-        if (attempt < maxRetriesForModel && isTransientHighDemandError(msg, status)) {
-          await sleepWithCancel(HIGH_DEMAND_RETRY_DELAYS_MS[attempt], () => false);
+        if (attempt < maxRetriesForModel && classified.retryable) {
+          const backoff = computeExponentialBackoffMs({
+            attempt,
+            retryAfterMs: classified.retryAfterMs,
+            baseDelayMs: 900,
+            maxWaitMs: 6500
+          });
+          if (!backoff.shouldWait) {
+            throw err;
+          }
+          await sleepWithCancel(backoff.waitMs, () => false);
           continue;
         }
-        if (hasMore && (isTransientHighDemandError(msg, status) || /timed out|timeout/i.test(msg))) {
+        if (hasMore && classified.canSwitchModel) {
+          fallbackSwitches += 1;
           break;
         }
         throw err;
@@ -527,7 +543,8 @@ const handleTestGeminiKey = async (req: express.Request, res: express.Response) 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
       try {
-        const restRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmedKey)}`, {
+        const restRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+          headers: { 'x-goog-api-key': trimmedKey },
           signal: controller.signal
         });
         clearTimeout(timer);
@@ -556,12 +573,172 @@ const handleTestGeminiKey = async (req: express.Request, res: express.Response) 
 
 app.post('/api/test-provider', handleTestGeminiKey);
 app.post('/api/test-ai-key', handleTestGeminiKey);
+app.post('/api/connection-test', handleTestGeminiKey);
+
+// Endpoint: Real End-to-End Gemini Connection, Streaming, Voice TTS & Live API Latency Test
+app.post('/api/latency-test', async (req, res) => {
+  const rawKey = req.body.apiKey || req.body.customGeminiKey || req.body.key || '';
+  const effectiveKey = getEffectiveGeminiKey(typeof rawKey === 'string' ? rawKey : '');
+  const requestedVoice = typeof req.body.voiceName === 'string' ? req.body.voiceName : '';
+  const voiceIdentity = req.body.voiceIdentity === 'female' ? 'female' : 'male';
+  const resolvedVoice = resolveVoiceName(requestedVoice, voiceIdentity);
+
+  if (!effectiveKey) {
+    return res.status(400).json({
+      success: false,
+      voiceName: resolvedVoice,
+      error: 'Gemini API key is required to run latency diagnostics.'
+    });
+  }
+
+  let authLatencyMs: number | null = null;
+  let textFirstTokenMs: number | null = null;
+  let textTotalMs: number | null = null;
+  let ttsLatencyMs: number | null = null;
+  let liveLatencyMs: number | null = null;
+  let liveApiOk = false;
+  let liveModelFound: string | undefined;
+
+  try {
+    // 1. Auth & Models Catalog
+    const authStart = Date.now();
+    const modelsRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      headers: { 'x-goog-api-key': effectiveKey },
+      signal: AbortSignal.timeout(8000)
+    });
+    authLatencyMs = Date.now() - authStart;
+
+    if (!modelsRes.ok) {
+      const errJson = await modelsRes.json().catch(() => ({}));
+      const mapped = mapGeminiError({ status: modelsRes.status, message: errJson?.error?.message || `HTTP ${modelsRes.status}` });
+      return res.status(mapped.status).json({
+        success: false,
+        authLatencyMs,
+        voiceName: resolvedVoice,
+        summary: mapped.message,
+        error: mapped.message
+      });
+    }
+
+    const client = createGeminiClient(effectiveKey);
+
+    // 2. Text Streaming First-Token + Total Latency
+    const textModel = GEMINI_MODELS.textPrimary;
+    const textStart = Date.now();
+    const stream = await client.models.generateContentStream({
+      model: textModel,
+      contents: 'Reply with a single word: Ready.'
+    });
+    for await (const chunk of stream) {
+      if (textFirstTokenMs === null && (chunk?.text || '').length > 0) {
+        textFirstTokenMs = Date.now() - textStart;
+      }
+    }
+    textTotalMs = Date.now() - textStart;
+    if (textFirstTokenMs === null) textFirstTokenMs = textTotalMs;
+
+    // 3. Active Voice TTS Synthesis Latency
+    const ttsClient = createGeminiTtsClient(effectiveKey);
+    const ttsStart = Date.now();
+    let ttsError: string | undefined;
+    try {
+      const ttsRes = await ttsClient.models.generateContent({
+        model: GEMINI_MODELS.ttsPrimary,
+        contents: [{ parts: [{ text: 'Voice latency verified.' }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: resolvedVoice }
+            }
+          }
+        }
+      });
+      const parts = ttsRes?.candidates?.[0]?.content?.parts || [];
+      const hasAudio = parts.some((p: any) => Boolean(p?.inlineData?.data));
+      if (hasAudio) {
+        ttsLatencyMs = Date.now() - ttsStart;
+      } else {
+        ttsError = 'TTS model returned no audio bytes.';
+      }
+    } catch (ttsErr: any) {
+      ttsError = mapGeminiError(ttsErr, { source: 'tts' }).message;
+    }
+
+    // 4. Live API real WebSocket/bidi session handshake check
+    const liveStart = Date.now();
+    for (const candidate of GEMINI_MODELS.liveCandidates) {
+      let session: any = null;
+      try {
+        session = await Promise.race([
+          client.live.connect({
+            model: candidate,
+            config: {
+              responseModalities: ['AUDIO'] as any
+            },
+            callbacks: {
+              onmessage: () => {},
+              onerror: () => {},
+              onclose: () => {}
+            }
+          }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Live connect timeout')), 5500))
+        ]);
+        liveApiOk = true;
+        liveLatencyMs = Date.now() - liveStart;
+        liveModelFound = candidate;
+        break;
+      } catch {
+        // try next verified Live model candidate
+      } finally {
+        try {
+          session?.close?.();
+        } catch {}
+      }
+    }
+
+    const ttsSummary = ttsLatencyMs !== null ? `Voice (${resolvedVoice}): ${ttsLatencyMs}ms` : `Voice (${resolvedVoice}): failed`;
+    const liveSummary = liveApiOk ? `Live API (${liveModelFound}): ready (${liveLatencyMs}ms)` : 'Live API: unavailable';
+
+    return res.json({
+      success: Boolean(ttsLatencyMs !== null),
+      authLatencyMs,
+      textFirstTokenMs,
+      textTotalMs,
+      textModel,
+      ttsLatencyMs,
+      ttsModel: GEMINI_MODELS.ttsPrimary,
+      voiceName: resolvedVoice,
+      liveApiOk,
+      liveLatencyMs,
+      liveModel: liveModelFound,
+      summary: `Auth ${authLatencyMs}ms • First token ${textFirstTokenMs}ms • Text ${textTotalMs}ms • ${ttsSummary} • ${liveSummary}`,
+      error: ttsLatencyMs === null ? ttsError : undefined
+    });
+  } catch (err: any) {
+    const mapped = mapGeminiError(err);
+    return res.status(mapped.status).json({
+      success: false,
+      authLatencyMs,
+      textFirstTokenMs,
+      textTotalMs,
+      ttsLatencyMs,
+      voiceName: resolvedVoice,
+      liveApiOk,
+      liveLatencyMs,
+      liveModel: liveModelFound,
+      summary: mapped.message,
+      error: mapped.message
+    });
+  }
+});
 
 // Endpoint: Streaming Chat / Voice Response (SSE for low-latency first-token rendering)
 app.post('/api/chat/stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   let clientClosed = false;
@@ -576,6 +753,9 @@ app.post('/api/chat/stream', async (req, res) => {
   const sendEvent = (payload: Record<string, any>) => {
     if (clientClosed || res.writableEnded) return;
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    try {
+      (res as any).flush?.();
+    } catch {}
   };
 
   try {
@@ -692,15 +872,24 @@ app.post('/api/chat/stream', async (req, res) => {
       }
     }
 
+    const isBengaliMsg =
+      /[\u0980-\u09FF]/.test(latestUserMsg) ||
+      String(recognitionLanguage || '').toLowerCase().startsWith('bn');
     const clientAi = createGeminiClient(effectiveGeminiKey);
     const contents = formatGeminiHistory(messages, latestUserMsg || 'Hello', hasScreenFrame ? screenFrameBase64 : undefined);
     const modelCandidates = isVoiceMode ? GEMINI_MODELS.textFallbacks : GEMINI_MODELS.chatFallbacks;
+    const streamSource: GeminiPipelineSource = isVoiceMode ? 'voice_llm' : 'chat';
 
     let lastErr: any = null;
+    let totalRetriesUsed = 0;
+    let totalBackoffMs = 0;
+    let fallbackSwitches = 0;
+    const streamReqStartAt = Date.now();
+
     for (let i = 0; i < modelCandidates.length; i++) {
       const modelId = modelCandidates[i];
-      const hasMore = i < modelCandidates.length - 1;
-      const maxRetriesForModel = i === 0 ? HIGH_DEMAND_RETRY_DELAYS_MS.length : 0;
+      const hasMore = i < modelCandidates.length - 1 && fallbackSwitches < 2;
+      const maxRetriesForModel = i === 0 ? INTERACTIVE_MAX_BACKOFF_RETRIES : 0;
 
       for (let attempt = 0; attempt <= maxRetriesForModel; attempt++) {
         if (clientClosed) return res.end();
@@ -708,7 +897,7 @@ app.post('/api/chat/stream', async (req, res) => {
         let timeoutHandle: NodeJS.Timeout | null = null;
         const timeoutController = new AbortController();
         activeAbortController = timeoutController;
-        const idleTimeoutMs = searchClass.needsSearch ? 22000 : 14000;
+        const idleTimeoutMs = searchClass.needsSearch ? 16000 : 11000;
         const resetTimeout = () => {
           if (timeoutHandle) clearTimeout(timeoutHandle);
           timeoutHandle = setTimeout(() => timeoutController.abort(), idleTimeoutMs);
@@ -717,6 +906,7 @@ app.post('/api/chat/stream', async (req, res) => {
         let streamedAny = false;
         let rawAccumulated = '';
         let emittedCleanLength = 0;
+        let firstTokenAt = 0;
         const groundingSources: SearchSourceItem[] = [];
         try {
           resetTimeout();
@@ -741,6 +931,7 @@ app.post('/api/chat/stream', async (req, res) => {
                 const nextCleanDelta = cleanSoFar.slice(emittedCleanLength);
                 emittedCleanLength = cleanSoFar.length;
                 if (nextCleanDelta) {
+                  if (!firstTokenAt) firstTokenAt = Date.now();
                   streamedAny = true;
                   sendEvent({ delta: nextCleanDelta });
                 }
@@ -763,6 +954,7 @@ app.post('/api/chat/stream', async (req, res) => {
             if (finalClean.length > emittedCleanLength) {
               const tail = finalClean.slice(emittedCleanLength);
               if (tail) {
+                if (!firstTokenAt) firstTokenAt = Date.now();
                 streamedAny = true;
                 sendEvent({ delta: tail });
               }
@@ -779,7 +971,14 @@ app.post('/api/chat/stream', async (req, res) => {
               done: true,
               isCloudAI: true,
               usedRealtimeSearch: searchClass.needsSearch,
-              sources
+              sources,
+              diag: {
+                model: modelId,
+                retries: totalRetriesUsed,
+                backoffMs: totalBackoffMs,
+                firstTokenMs: firstTokenAt ? firstTokenAt - streamReqStartAt : undefined,
+                totalMs: Date.now() - streamReqStartAt
+              }
             });
             return res.end();
           }
@@ -790,45 +989,99 @@ app.post('/api/chat/stream', async (req, res) => {
           lastErr = err;
           if (clientClosed) return res.end();
 
-          const raw = err?.message || '';
-          const status = err?.status;
+          const mapped = mapGeminiError(err, { isBengali: isBengaliMsg, source: streamSource });
+          const classified = mapped.classification;
 
-          if (streamedAny || isFatalAuthError(raw, status)) {
-            const mapped = mapGeminiError(lastErr);
-            sendEvent({ error: mapped.message, status: mapped.status });
+          if (
+            streamedAny ||
+            classified.quotaScope === 'auth' ||
+            classified.quotaScope === 'daily_rpd' ||
+            classified.quotaScope === 'zero_limit_or_billing'
+          ) {
+            sendEvent({
+              error: mapped.message,
+              status: mapped.status,
+              quotaScope: classified.quotaScope,
+              retryAfterMs: classified.retryAfterMs,
+              retries: totalRetriesUsed,
+              backoffMs: totalBackoffMs,
+              exhaustsFallback: true
+            });
             return res.end();
           }
 
           // Unsupported/not-found model: immediately advance to next fallback model without retry wait
-          if (isModelUnavailableError(raw, status)) {
+          if (isModelUnavailableError(err?.message || '', err?.status)) {
+            fallbackSwitches += 1;
             break;
           }
 
-          // 503 / 429 / "high demand": retry primary model automatically (2s, then 4s) before falling back
-          if (attempt < maxRetriesForModel && isTransientHighDemandError(raw, status)) {
-            const keptAlive = await sleepWithCancel(HIGH_DEMAND_RETRY_DELAYS_MS[attempt], () => clientClosed);
+          // Bounded exponential backoff (max 2 retries, respecting Retry-After <= 6.5s)
+          if (attempt < maxRetriesForModel && classified.retryable) {
+            const backoff = computeExponentialBackoffMs({
+              attempt,
+              retryAfterMs: classified.retryAfterMs,
+              baseDelayMs: 900,
+              maxWaitMs: 6500
+            });
+            if (!backoff.shouldWait) {
+              sendEvent({
+                error: mapped.message,
+                status: mapped.status,
+                quotaScope: classified.quotaScope,
+                retryAfterMs: classified.retryAfterMs,
+                retries: totalRetriesUsed,
+                backoffMs: totalBackoffMs,
+                exhaustsFallback: true
+              });
+              return res.end();
+            }
+            totalRetriesUsed += 1;
+            totalBackoffMs += backoff.waitMs;
+            const keptAlive = await sleepWithCancel(backoff.waitMs, () => clientClosed);
             if (!keptAlive) return res.end();
             continue;
           }
 
-          // Move on to next fallback model if available
-          if (hasMore && (isTransientHighDemandError(raw, status) || /abort|timeout/i.test(raw))) {
+          // Only switch model on model-specific overload/503/timeout (never amplify project-wide 429 across 5 models)
+          if (hasMore && classified.canSwitchModel) {
+            fallbackSwitches += 1;
             break;
           }
 
-          const mapped = mapGeminiError(lastErr);
-          sendEvent({ error: mapped.message, status: mapped.status });
+          sendEvent({
+            error: mapped.message,
+            status: mapped.status,
+            quotaScope: classified.quotaScope,
+            retryAfterMs: classified.retryAfterMs,
+            retries: totalRetriesUsed,
+            backoffMs: totalBackoffMs,
+            exhaustsFallback: true
+          });
           return res.end();
         }
       }
     }
 
-    const mapped = mapGeminiError(lastErr);
-    sendEvent({ error: mapped.message, status: mapped.status });
+    const mapped = mapGeminiError(lastErr, { isBengali: isBengaliMsg, source: streamSource });
+    sendEvent({
+      error: mapped.message,
+      status: mapped.status,
+      quotaScope: mapped.classification.quotaScope,
+      retryAfterMs: mapped.classification.retryAfterMs,
+      retries: totalRetriesUsed,
+      backoffMs: totalBackoffMs,
+      exhaustsFallback: true
+    });
     return res.end();
   } catch (err: any) {
     const mapped = mapGeminiError(err);
-    sendEvent({ error: mapped.message, status: mapped.status });
+    sendEvent({
+      error: mapped.message,
+      status: mapped.status,
+      quotaScope: mapped.classification.quotaScope,
+      exhaustsFallback: true
+    });
     return res.end();
   }
 });
@@ -1035,53 +1288,104 @@ app.post('/api/transcribe', async (req, res) => {
         ? 'Auto-detect any spoken language (including Bengali/বাংলা, English, Hindi, Urdu, Nepali, Arabic, Spanish, French, or natural mixed code-switching). Preserve each language accurately in its native script without translating.'
         : `The speaker may speak ${langInfo.label} (${langInfo.nativeLabel}) or natural mixed ${langInfo.label}-English code-switching. Preserve ${langInfo.label} words in their native script and English words verbatim without translating either.`;
 
+    const isBnLang = String(language || '').toLowerCase().startsWith('bn');
     const clientAi = createGeminiClient(effectiveKey);
     let lastErr: any = null;
 
-    for (const modelId of GEMINI_MODELS.transcribeFallbacks) {
-      let timeoutHandle: NodeJS.Timeout | null = null;
-      try {
-        const config = buildConfigForModel(
-          modelId,
-          `You are a precise speech-to-text transcriber. ${langHint} Return ONLY the exact spoken transcript text with zero commentary, quotes, or filler. If silence or unintelligible noise only, return an empty string.`
-        );
-        const response = await Promise.race([
-          clientAi.models.generateContent({
-            model: modelId,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  { inlineData: { data: cleanBase64, mimeType } },
-                  { text: 'Transcribe this voice recording verbatim.' }
-                ]
-              }
-            ],
-            ...(Object.keys(config).length > 0 ? { config } : {})
-          }),
-          new Promise<never>((_, reject) => {
-            timeoutHandle = setTimeout(() => reject(new Error('Transcription timed out.')), 14000);
-          })
-        ]);
+    for (let mi = 0; mi < GEMINI_MODELS.transcribeFallbacks.length; mi++) {
+      const modelId = GEMINI_MODELS.transcribeFallbacks[mi];
+      const maxRetries = mi === 0 ? 1 : 0;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let timeoutHandle: NodeJS.Timeout | null = null;
+        try {
+          const config = buildConfigForModel(
+            modelId,
+            `You are a precise speech-to-text transcriber. ${langHint} Return ONLY the exact spoken transcript text with zero commentary, quotes, or filler. If silence or unintelligible noise only, return an empty string.`
+          );
+          const response = await Promise.race([
+            clientAi.models.generateContent({
+              model: modelId,
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    { inlineData: { data: cleanBase64, mimeType } },
+                    { text: 'Transcribe this voice recording verbatim.' }
+                  ]
+                }
+              ],
+              ...(Object.keys(config).length > 0 ? { config } : {})
+            }),
+            new Promise<never>((_, reject) => {
+              timeoutHandle = setTimeout(() => reject(new Error('Transcription timed out.')), 12000);
+            })
+          ]);
 
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        const transcript = (response?.text || '').trim();
-        return res.json({ success: true, text: transcript, model: modelId });
-      } catch (err: any) {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        lastErr = err;
-        const msg = err?.message || '';
-        if (/404|NOT_FOUND|not found|not supported|503|UNAVAILABLE|timeout/i.test(msg)) {
-          continue;
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+          const transcript = (response?.text || '').trim();
+          return res.json({ success: true, text: transcript, model: modelId });
+        } catch (err: any) {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+          lastErr = err;
+          const mapped = mapGeminiError(err, { isBengali: isBnLang, source: 'stt' });
+          const classified = mapped.classification;
+
+          if (
+            classified.quotaScope === 'auth' ||
+            classified.quotaScope === 'daily_rpd' ||
+            classified.quotaScope === 'zero_limit_or_billing'
+          ) {
+            return res.status(mapped.status).json({
+              success: false,
+              error: mapped.message,
+              quotaScope: classified.quotaScope
+            });
+          }
+          if (attempt < maxRetries && classified.retryable) {
+            const backoff = computeExponentialBackoffMs({
+              attempt,
+              retryAfterMs: classified.retryAfterMs,
+              baseDelayMs: 900,
+              maxWaitMs: 5000
+            });
+            if (!backoff.shouldWait) {
+              if (classified.retryAfterMs) {
+                res.setHeader('Retry-After', String(Math.ceil(classified.retryAfterMs / 1000)));
+              }
+              return res.status(mapped.status).json({
+                success: false,
+                error: mapped.message,
+                quotaScope: classified.quotaScope,
+                retryAfterMs: classified.retryAfterMs
+              });
+            }
+            await sleepWithCancel(backoff.waitMs, () => false);
+            continue;
+          }
+          if (classified.canSwitchModel) {
+            break;
+          }
+          if (classified.retryAfterMs) {
+            res.setHeader('Retry-After', String(Math.ceil(classified.retryAfterMs / 1000)));
+          }
+          return res.status(mapped.status).json({
+            success: false,
+            error: mapped.message,
+            quotaScope: classified.quotaScope,
+            retryAfterMs: classified.retryAfterMs
+          });
         }
-        break;
       }
     }
 
-    const mapped = mapGeminiError(lastErr);
-    return res.status(mapped.status).json({ success: false, error: mapped.message });
+    const mapped = mapGeminiError(lastErr, { isBengali: isBnLang, source: 'stt' });
+    return res.status(mapped.status).json({
+      success: false,
+      error: mapped.message,
+      quotaScope: mapped.classification.quotaScope
+    });
   } catch (err: any) {
-    const mapped = mapGeminiError(err);
+    const mapped = mapGeminiError(err, { source: 'stt' });
     return res.status(mapped.status).json({ success: false, error: mapped.message });
   }
 });
@@ -1296,12 +1600,18 @@ app.post('/api/tts', async (req, res) => {
     const effectiveKey = getEffectiveGeminiKey(customGeminiKey || customApiKey);
     const resolvedVoice = resolveVoiceName(voiceName, voiceIdentity === 'female' ? 'female' : 'male');
 
+    const isBengaliTts =
+      /[\u0980-\u09FF]/.test(text) ||
+      String(languageHint || '').toLowerCase().startsWith('bn');
+
     if (!effectiveKey) {
-      return res.json({
-        fallback: true,
+      return res.status(401).json({
+        fallback: false,
         reason: 'no_api_key',
         voiceName: resolvedVoice,
-        message: 'Using device speech synthesis because no Gemini API key is configured.'
+        error: isBengaliTts
+          ? 'Gemini ভয়েস চালানোর জন্য Settings → Gemini API & Connection-এ Gemini API Key যুক্ত করুন।'
+          : 'Gemini voice requires a Gemini API key in Settings > Gemini API & Connection.'
       });
     }
 
@@ -1321,98 +1631,147 @@ app.post('/api/tts', async (req, res) => {
     });
 
     let lastErr: any = null;
-    for (const ttsModel of GEMINI_MODELS.ttsFallbacks) {
+    let totalTtsRetries = 0;
+    let stopTtsChain = false;
+
+    for (let mi = 0; mi < GEMINI_MODELS.ttsFallbacks.length && !stopTtsChain; mi++) {
+      const ttsModel = GEMINI_MODELS.ttsFallbacks[mi];
       const attemptStyles =
         ttsModel === 'gemini-3.8-flash-tts' && stylePrompt && !serverSpeechMetadataUnsupported
           ? [stylePrompt, '']
           : [''];
 
       for (const activeStyle of attemptStyles) {
-        let timeoutHandle: NodeJS.Timeout | null = null;
-        try {
-          const part: Record<string, any> = { text: spokenText };
-          if (activeStyle) {
-            part.speechMetadata = { style: activeStyle };
-          }
-          const ttsPromise = clientAi.models.generateContent({
-            model: ttsModel,
-            contents: [{ parts: [part as any] }],
-            config: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: resolvedVoice
+        if (stopTtsChain) break;
+        const maxRetries = mi === 0 && !activeStyle ? 2 : 1;
+
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          let timeoutHandle: NodeJS.Timeout | null = null;
+          try {
+            const part: Record<string, any> = { text: spokenText };
+            if (activeStyle) {
+              part.speechMetadata = { style: activeStyle };
+            }
+            const ttsPromise = clientAi.models.generateContent({
+              model: ttsModel,
+              contents: [{ parts: [part as any] }],
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: resolvedVoice
+                    }
                   }
                 }
               }
-            }
-          });
+            });
 
-          const response = await Promise.race([
-            ttsPromise,
-            new Promise<never>((_, reject) => {
-              timeoutHandle = setTimeout(() => reject(new Error('Gemini TTS timed out after 12s.')), 12000);
-            })
-          ]);
+            const response = await Promise.race([
+              ttsPromise,
+              new Promise<never>((_, reject) => {
+                timeoutHandle = setTimeout(() => reject(new Error('Gemini TTS timed out after 11s.')), 11000);
+              })
+            ]);
 
-          if (timeoutHandle) clearTimeout(timeoutHandle);
+            if (timeoutHandle) clearTimeout(timeoutHandle);
 
-          const parts = response?.candidates?.[0]?.content?.parts || [];
-          const audioPart = parts.find((p: any) => p?.inlineData?.data);
-          if (audioPart?.inlineData?.data) {
-            const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64');
-            const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
-            const isRiffWav = rawBuf.length >= 4 && rawBuf.slice(0, 4).toString('ascii') === 'RIFF';
+            const parts = response?.candidates?.[0]?.content?.parts || [];
+            const audioPart = parts.find((p: any) => p?.inlineData?.data);
+            if (audioPart?.inlineData?.data) {
+              const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64');
+              const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
+              const isRiffWav = rawBuf.length >= 4 && rawBuf.slice(0, 4).toString('ascii') === 'RIFF';
 
-            if (mimeType.includes('wav') || isRiffWav) {
-              res.setHeader('Content-Type', 'audio/wav');
+              if (mimeType.includes('wav') || isRiffWav) {
+                res.setHeader('Content-Type', 'audio/wav');
+                res.setHeader('Cache-Control', 'public, max-age=1800');
+                return res.send(rawBuf);
+              }
+
+              if (mimeType.includes('pcm') || mimeType.includes('l16')) {
+                const wavBuf = wrapPcm16MonoAsWav(rawBuf, 24000);
+                res.setHeader('Content-Type', 'audio/wav');
+                res.setHeader('Cache-Control', 'public, max-age=1800');
+                return res.send(wavBuf);
+              }
+
+              res.setHeader('Content-Type', mimeType.startsWith('audio/') ? mimeType : 'audio/wav');
               res.setHeader('Cache-Control', 'public, max-age=1800');
               return res.send(rawBuf);
             }
 
-            if (mimeType.includes('pcm') || mimeType.includes('l16')) {
-              const wavBuf = wrapPcm16MonoAsWav(rawBuf, 24000);
-              res.setHeader('Content-Type', 'audio/wav');
-              res.setHeader('Cache-Control', 'public, max-age=1800');
-              return res.send(wavBuf);
+            lastErr = new Error('Gemini TTS returned no audio data.');
+            break;
+          } catch (err: any) {
+            if (timeoutHandle) clearTimeout(timeoutHandle);
+            lastErr = err;
+            const msg = err?.message || '';
+            if (activeStyle && (err?.status === 400 || /INVALID_ARGUMENT|speechMetadata/i.test(msg))) {
+              serverSpeechMetadataUnsupported = true;
+              break;
             }
+            const mapped = mapGeminiError(err, { isBengali: isBengaliTts, source: 'tts' });
+            const classified = mapped.classification;
 
-            res.setHeader('Content-Type', mimeType.startsWith('audio/') ? mimeType : 'audio/wav');
-            res.setHeader('Cache-Control', 'public, max-age=1800');
-            return res.send(rawBuf);
-          }
-
-          lastErr = new Error('Gemini TTS returned no audio data.');
-        } catch (err: any) {
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-          lastErr = err;
-          const msg = err?.message || '';
-          if (activeStyle && (err?.status === 400 || /INVALID_ARGUMENT|speechMetadata/i.test(msg))) {
-            serverSpeechMetadataUnsupported = true;
-            continue;
-          }
-          if (err?.status === 401 || err?.status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) {
+            if (
+              classified.quotaScope === 'auth' ||
+              classified.quotaScope === 'daily_rpd' ||
+              classified.quotaScope === 'zero_limit_or_billing'
+            ) {
+              stopTtsChain = true;
+              break;
+            }
+            if (attempt < maxRetries && classified.retryable) {
+              const backoff = computeExponentialBackoffMs({
+                attempt,
+                retryAfterMs: classified.retryAfterMs,
+                baseDelayMs: 900,
+                maxWaitMs: 6000
+              });
+              if (!backoff.shouldWait) {
+                stopTtsChain = true;
+                break;
+              }
+              totalTtsRetries += 1;
+              await sleepWithCancel(backoff.waitMs, () => false);
+              continue;
+            }
+            // If project-wide 429 RPM/TPM already exhausted after retries, do not hammer fallback model either
+            if (classified.quotaScope === 'rpm_or_tpm') {
+              stopTtsChain = true;
+            }
             break;
           }
-          break;
         }
       }
     }
 
-    console.warn('[Zuzu TTS] Falling back to device speech:', sanitizeErrorMessage(lastErr?.message || ''));
-    return res.json({
-      fallback: true,
-      reason: 'gemini_tts_unavailable',
+    const mapped = mapGeminiError(lastErr, { isBengali: isBengaliTts, source: 'tts' });
+    if (mapped.classification.retryAfterMs) {
+      res.setHeader('Retry-After', String(Math.ceil(mapped.classification.retryAfterMs / 1000)));
+    }
+    console.warn('[Zuzu TTS] Gemini TTS failed:', mapped.status, sanitizeErrorMessage(lastErr?.message || ''));
+    return res.status(mapped.status).json({
+      fallback: false,
+      reason: mapped.classification.isRateLimit ? 'rate_limit_exceeded' : 'gemini_tts_unavailable',
+      status: mapped.status,
+      quotaScope: mapped.classification.quotaScope,
+      retryAfterMs: mapped.classification.retryAfterMs,
+      retries: totalTtsRetries,
       voiceName: resolvedVoice,
-      message: 'Using device speech synthesis fallback.'
+      error: mapped.message,
+      message: mapped.message
     });
   } catch (error: any) {
+    const mapped = mapGeminiError(error, { source: 'tts' });
     console.warn('[Zuzu TTS] Exception:', sanitizeErrorMessage(error?.message || ''));
-    return res.json({
-      fallback: true,
+    return res.status(mapped.status).json({
+      fallback: false,
       reason: 'exception',
-      message: 'Using device speech synthesis fallback.'
+      status: mapped.status,
+      error: mapped.message,
+      message: mapped.message
     });
   }
 });

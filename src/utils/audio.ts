@@ -178,6 +178,7 @@ export interface SpeakOptions {
   languageHint?: string;
   speechRate?: number;
   volume?: number;
+  onFirstRequest?: () => void;
   onStart?: () => void;
   onEnd?: () => void;
   onError?: (error: any) => void;
@@ -432,6 +433,7 @@ async function speakWithGeminiVoice(params: {
   speechRate: number;
   volume: number;
   seq: number;
+  onFirstRequest?: () => void;
   onStart?: () => void;
   onEnd?: () => void;
   onError?: (error: any) => void;
@@ -442,12 +444,17 @@ async function speakWithGeminiVoice(params: {
     return true;
   }
 
-  const voiceName = (params.voiceName || '').split(/[\s(]/)[0] || (params.voiceIdentity === 'male' ? 'Orus' : 'Kore');
+  const voiceName = (params.voiceName || '').split(/[\s(]/)[0] || (params.voiceIdentity === 'male' ? 'Fenrir' : 'Kore');
   const controller = new AbortController();
   ttsAbortController = controller;
 
-  const generate = (chunk: string): Promise<Blob> =>
-    synthesizeGeminiSpeechClip({
+  let firstRequestFired = false;
+  const generate = (chunk: string): Promise<Blob> => {
+    if (!firstRequestFired) {
+      firstRequestFired = true;
+      params.onFirstRequest?.();
+    }
+    return synthesizeGeminiSpeechClip({
       text: chunk,
       voiceIdentity: params.voiceIdentity,
       voiceName,
@@ -459,6 +466,7 @@ async function speakWithGeminiVoice(params: {
       languageHint: params.languageHint,
       signal: controller.signal
     });
+  };
 
   let started = false;
   const onStartOnce = () => {
@@ -474,7 +482,7 @@ async function speakWithGeminiVoice(params: {
       const blob = await nextBlobPromise;
       if (params.seq !== speechGenerationSeq || controller.signal.aborted) return true;
       if (i + 1 < chunks.length) {
-        // Pre-fetch next chunk while current plays; swallow unhandled rejection only if stopped early
+        // Pre-fetch next chunk while current plays; bounded to 1 lookahead to avoid RPM spikes
         nextBlobPromise = generate(chunks[i + 1]);
         void nextBlobPromise.catch(() => {});
       }
@@ -525,6 +533,7 @@ export function createStreamingTtsSession(options: {
   languageHint?: string;
   speechRate?: number;
   volume?: number;
+  onFirstRequest?: () => void;
   onStart?: () => void;
   onFirstAudio?: () => void;
   onEnd?: () => void;
@@ -544,15 +553,25 @@ export function createStreamingTtsSession(options: {
   let cancelled = false;
   let finishedPushing = false;
   let committedLength = 0;
+  let firstRequestFired = false;
   let startedOnce = false;
   let terminalCalled = false;
   let detectedEmotion: EmotionStyleId = 'neutral';
   let latestCleanBuffer = '';
 
-  const chunkTasks: Array<{ text: string; promise: Promise<Blob> }> = [];
+  const chunkTasks: Array<{ text: string; promise: Promise<Blob> | null }> = [];
+  let playIdx = 0;
+  let inFlightSynth = 0;
+  const MAX_PREFETCH_CONCURRENCY = 1;
   let playbackRunning = false;
   let playbackResolve: (() => void) | null = null;
   let playbackPromise: Promise<void> | null = null;
+
+  const fireFirstRequestOnce = () => {
+    if (firstRequestFired || cancelled || seq !== speechGenerationSeq) return;
+    firstRequestFired = true;
+    options.onFirstRequest?.();
+  };
 
   const fireStartOnce = () => {
     if (startedOnce || cancelled || seq !== speechGenerationSeq) return;
@@ -605,27 +624,43 @@ export function createStreamingTtsSession(options: {
 
   const voiceName =
     (options.voiceName || '').split(/[\s(]/)[0] ||
-    (options.voiceIdentity === 'male' ? 'Orus' : 'Kore');
+    (options.voiceIdentity === 'male' ? 'Fenrir' : 'Kore');
+
+  const pumpSynthQueue = () => {
+    if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted || terminalCalled) return;
+    // Start synthesis for active chunk and at most 1 lookahead chunk to avoid TTS 429 spikes
+    for (let i = playIdx; i < chunkTasks.length && inFlightSynth < MAX_PREFETCH_CONCURRENCY; i++) {
+      const task = chunkTasks[i];
+      if (!task.promise) {
+        const meta = buildStyleForChunk(task.text);
+        inFlightSynth += 1;
+        fireFirstRequestOnce();
+        const p = synthesizeGeminiSpeechClip({
+          text: task.text,
+          voiceIdentity: options.voiceIdentity,
+          voiceName,
+          customGeminiKey: geminiKey,
+          stylePrompt: meta.stylePrompt,
+          emotionStyle: meta.emotion,
+          personality,
+          gfIntensity,
+          languageHint: meta.lang,
+          signal: controller.signal
+        }).finally(() => {
+          inFlightSynth = Math.max(0, inFlightSynth - 1);
+          pumpSynthQueue();
+        });
+        void p.catch(() => {});
+        task.promise = p;
+      }
+    }
+  };
 
   const enqueueChunk = (chunkText: string) => {
     const cleanedChunk = cleanTextForSpeech(chunkText);
-    if (!cleanedChunk || cancelled || seq !== speechGenerationSeq) return;
-    const meta = buildStyleForChunk(cleanedChunk);
-    const promise = synthesizeGeminiSpeechClip({
-      text: cleanedChunk,
-      voiceIdentity: options.voiceIdentity,
-      voiceName,
-      customGeminiKey: geminiKey,
-      stylePrompt: meta.stylePrompt,
-      emotionStyle: meta.emotion,
-      personality,
-      gfIntensity,
-      languageHint: meta.lang,
-      signal: controller.signal
-    });
-    // Prevent unhandled rejection noise when pre-fetching parallel chunks
-    void promise.catch(() => {});
-    chunkTasks.push({ text: cleanedChunk, promise });
+    if (!cleanedChunk || cancelled || seq !== speechGenerationSeq || terminalCalled) return;
+    chunkTasks.push({ text: cleanedChunk, promise: null });
+    pumpSynthQueue();
     if (!playbackRunning) {
       startPlaybackLoop();
     }
@@ -637,18 +672,21 @@ export function createStreamingTtsSession(options: {
     playbackPromise = new Promise<void>((resolve) => {
       playbackResolve = resolve;
       void (async () => {
-        let idx = 0;
-
         try {
           while (true) {
             if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
-            if (idx >= chunkTasks.length) {
+            if (playIdx >= chunkTasks.length) {
               if (finishedPushing) break;
-              await new Promise((r) => setTimeout(r, 35));
+              await new Promise((r) => setTimeout(r, 30));
               continue;
             }
 
-            const task = chunkTasks[idx];
+            pumpSynthQueue();
+            const task = chunkTasks[playIdx];
+            if (!task.promise) {
+              await new Promise((r) => setTimeout(r, 20));
+              continue;
+            }
             const blob = await task.promise;
             if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
 
@@ -657,7 +695,8 @@ export function createStreamingTtsSession(options: {
             if (res === 'failed') {
               throw new Error('Audio playback was blocked or failed. Tap once to continue.');
             }
-            idx += 1;
+            playIdx += 1;
+            pumpSynthQueue();
           }
 
           playbackRunning = false;
@@ -678,7 +717,7 @@ export function createStreamingTtsSession(options: {
 
   return {
     pushText(accumulatedText: string, emotionHint?: EmotionStyleId) {
-      if (cancelled || finishedPushing || seq !== speechGenerationSeq) return;
+      if (cancelled || finishedPushing || seq !== speechGenerationSeq || terminalCalled) return;
       const parsed = parseEmotionTaggedResponse(accumulatedText, true);
       if (emotionHint && emotionHint !== 'neutral') {
         detectedEmotion = emotionHint;
@@ -689,23 +728,23 @@ export function createStreamingTtsSession(options: {
       latestCleanBuffer = parsed.cleanText;
 
       const uncommitted = latestCleanBuffer.slice(committedLength);
-      if (uncommitted.length < 28) return;
+      if (uncommitted.length < 20) return;
 
-      // Look for first complete sentence boundary while avoiding choppy micro-chunks
+      // Flush first complete sentence promptly so audio generation overlaps LLM streaming
       const boundaryMatch = uncommitted.match(/[.!?\u0964\u2026\n](?:\s+|$)/);
       if (boundaryMatch && boundaryMatch.index !== undefined) {
         const endIdx = boundaryMatch.index + boundaryMatch[0].length;
         const candidate = uncommitted.slice(0, endIdx).trim();
-        if (candidate.length >= 24) {
+        if (candidate.length >= 20) {
           committedLength += endIdx;
           enqueueChunk(candidate);
           return;
         }
       }
 
-      // If first chunk is long without sentence punctuation, flush at clause comma/dash after 95 chars
-      if (chunkTasks.length === 0 && uncommitted.length >= 95) {
-        const clauseMatch = uncommitted.slice(0, 140).match(/^(.{45,135}[,;:\u2014-])\s+/);
+      // If first chunk runs long without sentence punctuation, split cleanly at a clause break >= 58 chars
+      if (chunkTasks.length === 0 && uncommitted.length >= 58) {
+        const clauseMatch = uncommitted.slice(0, 115).match(/^(.{26,95}[,;:\u2014-])\s+/);
         if (clauseMatch) {
           const endIdx = clauseMatch[0].length;
           const candidate = uncommitted.slice(0, endIdx).trim();
@@ -747,6 +786,7 @@ export function createStreamingTtsSession(options: {
           languageHint: options.languageHint,
           speechRate: safeRate,
           volume: safeVolume,
+          onFirstRequest: fireFirstRequestOnce,
           onStart: fireStartOnce,
           onEnd: fireEndOnce,
           onError: fireErrorOnce
@@ -798,6 +838,7 @@ export async function speakText(options: SpeakOptions): Promise<void> {
     languageHint,
     speechRate = 1.0,
     volume = 1.0,
+    onFirstRequest,
     onStart,
     onEnd,
     onError
@@ -847,6 +888,7 @@ export async function speakText(options: SpeakOptions): Promise<void> {
     speechRate: safeRate,
     volume: safeVolume,
     seq,
+    onFirstRequest,
     onStart,
     onEnd,
     onError

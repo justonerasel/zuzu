@@ -31,6 +31,7 @@ import { parseEmotionTaggedResponse, stripSpeechControlArtifacts } from '../util
 import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
 import { SmartActionBanner } from './SmartActionBanner';
 import { MarkdownMessage } from './MarkdownMessage';
+import { beginVoiceTurnDiagnostics, markVoiceTurnStage, updateVoiceTurnMeta } from '../utils/voiceDiagnostics';
 
 function classifyAssistantCard(msg: ChatMessage): {
   kind: 'news' | 'plan' | 'standard';
@@ -95,6 +96,8 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const pendingClarificationRef = useRef<PendingReminderClarification | null>(null);
+  const lastSubmittedRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
+  const isSubmittingRef = useRef<boolean>(false);
 
   const activeIdentity = VOICE_IDENTITIES[settings.activeIdentity];
   const activePersonality = PERSONALITIES[settings.activePersonality] || PERSONALITIES.Normal;
@@ -162,6 +165,18 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
     const text = inputText.trim();
     if (!text) return;
 
+    // Prevent accidental double-tap / double-Enter duplicate submissions or overlapping quota waste
+    const now = Date.now();
+    if (
+      isSubmittingRef.current ||
+      chatRequestInFlight ||
+      (lastSubmittedRef.current.text === text && now - lastSubmittedRef.current.at < 1500)
+    ) {
+      return;
+    }
+    isSubmittingRef.current = true;
+    lastSubmittedRef.current = { text, at: now };
+
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -186,75 +201,81 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
     setMessages(updatedMessages);
     setInputText('');
 
-    // 2. Check pending reminder clarification (e.g., user replying "8 PM" or "tomorrow morning")
-    if (
-      pendingClarificationRef.current &&
-      Date.now() - pendingClarificationRef.current.createdAt < 3 * 60 * 1000
-    ) {
-      const resolved = resolvePendingReminderClarification(text, pendingClarificationRef.current);
-      pendingClarificationRef.current = resolved.pendingClarification || null;
-      const assistantMsg: ChatMessage = {
-        id: `chat-ai-${Date.now() + 1}`,
-        conversation_type: 'text',
-        sender: 'assistant',
-        text: resolved.spokenConfirmation,
-        timestamp: Date.now() + 1,
-        voiceIdentity: settings.activeIdentity,
-        personality: settings.activePersonality
-      };
-      saveChatMessage(assistantMsg);
-      setMessages(prev => [...prev, assistantMsg]);
-      return;
-    }
-    pendingClarificationRef.current = null;
-
-    // 3. Check Smart Notebook, Smart Reminder, App Launch & Safe Phone Action commands in text chat
-    const actionIntent = await detectVoiceActionIntentSmart(text, settings.customGeminiApiKey);
-    if (
-      actionIntent.hasActionIntent &&
-      (actionIntent.intentType === 'open_app' ||
-        actionIntent.intentType === 'save_note' ||
-        actionIntent.intentType === 'manage_note' ||
-        actionIntent.intentType === 'manage_reminder' ||
-        actionIntent.intentType === 'clarify_reminder' ||
-        actionIntent.intentType === 'call_phone' ||
-        actionIntent.intentType === 'youtube_play' ||
-        actionIntent.intentType === 'send_message')
-    ) {
-      let finalConfirmation = actionIntent.spokenConfirmation;
-      if (actionIntent.intentType === 'open_app') {
-        const launchOutcome = await executeAppLaunchIntent(actionIntent, /[\u0980-\u09FF]/.test(text));
-        finalConfirmation = launchOutcome.message;
-      }
-      if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
-        pendingClarificationRef.current = actionIntent.pendingClarification;
-      }
-      if (actionIntent.requiresConfirmation) {
-        const builtAction = buildPendingActionFromIntent(actionIntent, /[\u0980-\u09FF]/.test(text));
-        if (builtAction) setPendingAction(builtAction);
-      }
-      const assistantMsg: ChatMessage = {
-        id: `chat-ai-${Date.now() + 1}`,
-        conversation_type: 'text',
-        sender: 'assistant',
-        text: finalConfirmation,
-        timestamp: Date.now() + 1,
-        voiceIdentity: settings.activeIdentity,
-        personality: settings.activePersonality
-      };
-      saveChatMessage(assistantMsg);
-      setMessages(prev => [...prev, assistantMsg]);
-      return;
-    }
-
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setStreamingText('');
-    setIsLoading(true);
-    chatRequestInFlight = true;
-
     try {
+      // 2. Check pending reminder clarification (e.g., user replying "8 PM" or "tomorrow morning")
+      if (
+        pendingClarificationRef.current &&
+        Date.now() - pendingClarificationRef.current.createdAt < 3 * 60 * 1000
+      ) {
+        const resolved = resolvePendingReminderClarification(text, pendingClarificationRef.current);
+        pendingClarificationRef.current = resolved.pendingClarification || null;
+        const assistantMsg: ChatMessage = {
+          id: `chat-ai-${Date.now() + 1}`,
+          conversation_type: 'text',
+          sender: 'assistant',
+          text: resolved.spokenConfirmation,
+          timestamp: Date.now() + 1,
+          voiceIdentity: settings.activeIdentity,
+          personality: settings.activePersonality
+        };
+        saveChatMessage(assistantMsg);
+        setMessages(prev => [...prev, assistantMsg]);
+        return;
+      }
+      pendingClarificationRef.current = null;
+
+      // 3. Check Smart Notebook, Smart Reminder, App Launch & Safe Phone Action commands in text chat
+      const diagId = beginVoiceTurnDiagnostics('text_chat');
+      markVoiceTurnStage(diagId, 'intent_check_start');
+      const actionIntent = await detectVoiceActionIntentSmart(text, settings.customGeminiApiKey);
+      markVoiceTurnStage(diagId, 'intent_check_end');
+      if (
+        actionIntent.hasActionIntent &&
+        (actionIntent.intentType === 'open_app' ||
+          actionIntent.intentType === 'save_note' ||
+          actionIntent.intentType === 'manage_note' ||
+          actionIntent.intentType === 'manage_reminder' ||
+          actionIntent.intentType === 'clarify_reminder' ||
+          actionIntent.intentType === 'call_phone' ||
+          actionIntent.intentType === 'youtube_play' ||
+          actionIntent.intentType === 'send_message')
+      ) {
+        let finalConfirmation = actionIntent.spokenConfirmation;
+        if (actionIntent.intentType === 'open_app') {
+          const launchOutcome = await executeAppLaunchIntent(actionIntent, /[\u0980-\u09FF]/.test(text));
+          finalConfirmation = launchOutcome.message;
+        }
+        if (actionIntent.intentType === 'clarify_reminder' && actionIntent.pendingClarification) {
+          pendingClarificationRef.current = actionIntent.pendingClarification;
+        }
+        if (actionIntent.requiresConfirmation) {
+          const builtAction = buildPendingActionFromIntent(actionIntent, /[\u0980-\u09FF]/.test(text));
+          if (builtAction) setPendingAction(builtAction);
+        }
+        const assistantMsg: ChatMessage = {
+          id: `chat-ai-${Date.now() + 1}`,
+          conversation_type: 'text',
+          sender: 'assistant',
+          text: finalConfirmation,
+          timestamp: Date.now() + 1,
+          voiceIdentity: settings.activeIdentity,
+          personality: settings.activePersonality
+        };
+        saveChatMessage(assistantMsg);
+        setMessages(prev => [...prev, assistantMsg]);
+        markVoiceTurnStage(diagId, 'llm_complete', `local_intent:${actionIntent.intentType}`);
+        return;
+      }
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setStreamingText('');
+      setIsLoading(true);
+      chatRequestInFlight = true;
+      isSubmittingRef.current = false;
+
+      try {
       const activeMemories = settings.memoryEnabled ? getMemories() : [];
       if (settings.memoryEnabled) {
         const lowerText = text.toLowerCase().trim();
@@ -286,63 +307,95 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         usedRealtimeSearch: m.usedRealtimeSearch
       }));
 
-      const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
-      if (controller.signal.aborted) return;
+        const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
+        if (controller.signal.aborted) {
+          markVoiceTurnStage(diagId, 'turn_cancelled', 'aborted_before_fetch');
+          return;
+        }
 
-      const aiResult = await streamUnifiedAiChat({
-        messages: conversationContext,
-        settings,
-        memories: activeMemories,
-        isVoiceMode: false,
-        contextMode: 'text',
-        screenFrameBase64,
-        signal: controller.signal,
-        onDelta: (accumulated) => {
-          if (!controller.signal.aborted) {
-            setStreamingText(parseEmotionTaggedResponse(accumulated, true).cleanText);
+        let recordedFirstToken = false;
+        markVoiceTurnStage(diagId, 'llm_request_start');
+        const aiResult = await streamUnifiedAiChat({
+          messages: conversationContext,
+          settings,
+          memories: activeMemories,
+          isVoiceMode: false,
+          contextMode: 'text',
+          screenFrameBase64,
+          signal: controller.signal,
+          onResponse: () => {
+            markVoiceTurnStage(diagId, 'api_response_received');
+          },
+          onDelta: (accumulated) => {
+            if (!controller.signal.aborted) {
+              if (!recordedFirstToken) {
+                recordedFirstToken = true;
+                markVoiceTurnStage(diagId, 'llm_first_token');
+              }
+              setStreamingText(parseEmotionTaggedResponse(accumulated, true).cleanText);
+            }
           }
+        });
+
+        if (aiResult.diag) {
+          updateVoiceTurnMeta(diagId, {
+            modelUsed: aiResult.diag.model,
+            retriesDelta: aiResult.diag.retries || 0,
+            backoffMsDelta: aiResult.diag.backoffMs || 0,
+            quotaScope: aiResult.diag.quotaScope,
+            errorCode: aiResult.diag.httpStatus
+          });
         }
-      });
 
-      if (controller.signal.aborted) return;
+        if (controller.signal.aborted) {
+          markVoiceTurnStage(diagId, 'turn_cancelled', 'user_abort');
+          return;
+        }
 
-      if (aiResult.isError) {
-        setApiErrorBanner(aiResult.reply);
+        if (aiResult.isError) {
+          markVoiceTurnStage(diagId, 'turn_error', aiResult.reply);
+          setApiErrorBanner(aiResult.reply);
+          playHapticSound('listen_stop');
+          if (/API Key/i.test(aiResult.reply) && onRequestApiKeyModal) {
+            onRequestApiKeyModal('Text Chat');
+          }
+          return;
+        }
+
+        markVoiceTurnStage(diagId, 'llm_complete');
+        const cleanReplyText = parseEmotionTaggedResponse(aiResult.reply, false).cleanText;
+        const assistantMsg: ChatMessage = {
+          id: `chat-ai-${Date.now()}`,
+          conversation_type: 'text',
+          sender: 'assistant',
+          text: cleanReplyText,
+          timestamp: Date.now(),
+          voiceIdentity: settings.activeIdentity,
+          personality: settings.activePersonality,
+          usedRealtimeSearch: Boolean(aiResult.usedRealtimeSearch)
+        };
+
+        saveChatMessage(assistantMsg);
+        setMessages(prev => [...prev, assistantMsg]);
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) {
+          markVoiceTurnStage(diagId, 'turn_cancelled', 'abort_exception');
+          return;
+        }
+        markVoiceTurnStage(diagId, 'turn_error', err?.message || 'chat_failed');
+        setApiErrorBanner(err?.message || 'Could not complete request. Please check your connection and Gemini API key.');
         playHapticSound('listen_stop');
-        if (/API Key/i.test(aiResult.reply) && onRequestApiKeyModal) {
-          onRequestApiKeyModal('Text Chat');
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
         }
-        return;
+        chatRequestInFlight = false;
+        setStreamingText(null);
+        setIsLoading(false);
+        notifyChatUpdated();
       }
-
-      const cleanReplyText = parseEmotionTaggedResponse(aiResult.reply, false).cleanText;
-      const assistantMsg: ChatMessage = {
-        id: `chat-ai-${Date.now()}`,
-        conversation_type: 'text',
-        sender: 'assistant',
-        text: cleanReplyText,
-        timestamp: Date.now(),
-        voiceIdentity: settings.activeIdentity,
-        personality: settings.activePersonality,
-        usedRealtimeSearch: Boolean(aiResult.usedRealtimeSearch)
-      };
-
-      saveChatMessage(assistantMsg);
-      setMessages(prev => [...prev, assistantMsg]);
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || controller.signal.aborted) {
-        return;
-      }
-      setApiErrorBanner(err?.message || 'Could not complete request. Please check your connection and Gemini API key.');
-      playHapticSound('listen_stop');
     } finally {
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null;
-      }
-      chatRequestInFlight = false;
-      setStreamingText(null);
-      setIsLoading(false);
-      notifyChatUpdated();
+      isSubmittingRef.current = false;
     }
   };
 

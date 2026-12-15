@@ -5,12 +5,17 @@ import { detectVoiceActionIntent, VoiceActionIntentResult } from './intentDetect
 
 /** Requests that ask to CREATE a reminder (not to list, change or delete one). */
 const CREATE_RE =
-  /(মনে\s*(করিয়ে|করাবে|করাইয়া|করায়ে|করে\s*দ|রাখ|করিও)|স্মরণ\s*করি|রিমাইন্ডার|রিমাইণ্ডার|অ্যালার্ম|এলার্ম|remind|reminder|don'?t let me forget|set (an? )?alarm)/i;
+  /(মনে\s*(?:করি(?:য়ে|য়ে|য়া|য়া|ও)|করাবে|করে\s*দ|রাখ)|স্মরণ\s*করি|রিমাইন্ডার|রিমাইণ্ডার|অ্যালার্ম|এলার্ম|\bremind\s+(?:me|us)\b|\bset\s+(?:a\s+)?reminder\b|\bcreate\s+(?:a\s+)?reminder\b|\badd\s+(?:a\s+)?reminder\b|don'?t\s+let\s+me\s+forget|\bset\s+(?:an?\s+)?alarm\b)/i;
 const MANAGE_RE =
   /(মুছ|ডিলিট|বাতিল|cancel|delete|remove|clear all|পরিবর্তন|change|update|reschedule|দেখাও|দেখি|show|list|কী কী|কি কি|what are|কয়টা|শেষ হয়েছে|completed|mark)/i;
+const PROSE_EXCLUSION_RE =
+  /(reminds?\s+me\s+of|reminds?\s+us\s+of|why\s+(?:does|did|do)\s+.*remind|write\s+(?:a|an|some)|explain\s+|essay|paragraph|translate|summarize|কবিতা|গল্প|ব্যাখ্যা)/i;
 
 export function looksLikeReminderCreation(text: string): boolean {
-  return CREATE_RE.test(text) && !MANAGE_RE.test(text);
+  const clean = (text || '').trim();
+  if (!clean || clean.length > 220) return false;
+  if (PROSE_EXCLUSION_RE.test(clean)) return false;
+  return CREATE_RE.test(clean) && !MANAGE_RE.test(clean);
 }
 
 const BN_DIGITS = '০১২৩৪৫৬৭৮৯';
@@ -93,7 +98,7 @@ export async function detectVoiceActionIntentSmart(
 
   try {
     const now = new Date();
-    const out = await generateGeminiJson({ apiKey, prompt: buildPrompt(toEnDigits(text), now), timeoutMs: 3500 });
+    const out = await generateGeminiJson({ apiKey, prompt: buildPrompt(toEnDigits(text), now), timeoutMs: 2800 });
     if (!out || out.is_reminder !== true) return fastLocal;
 
     const bn = out.language === 'bn' || /[\u0980-\u09FF]/.test(text);

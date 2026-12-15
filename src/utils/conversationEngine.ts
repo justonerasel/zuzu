@@ -65,6 +65,25 @@ export const SUPPORTED_LANGUAGES: SupportedLanguageInfo[] = [
   { code: 'fil-PH', shortLabel: 'Filipino', label: 'Filipino', nativeLabel: 'Filipino', ttsLocale: 'fil-PH', capabilityNote: 'Gemini Audio STT + Gemini TTS' }
 ];
 
+const DASHBOARD_LANGUAGE_CODES: string[] = [
+  'auto',
+  'en-US',
+  'bn-BD',
+  'hi-IN',
+  'ur-PK',
+  'ar-SA',
+  'es-ES',
+  'fr-FR',
+  'de-DE',
+  'ja-JP',
+  'ko-KR',
+  'pt-BR'
+];
+
+export const DASHBOARD_LANGUAGE_OPTIONS: SupportedLanguageInfo[] = DASHBOARD_LANGUAGE_CODES
+  .map((code) => SUPPORTED_LANGUAGES.find((l) => l.code === code))
+  .filter((item): item is SupportedLanguageInfo => Boolean(item));
+
 const SESSION_LANG_KEY = 'zuzu_session_language_override';
 let inMemorySessionLang: RecognitionLanguage | null = null;
 
@@ -716,8 +735,8 @@ export function buildUnifiedSystemInstruction(params: UnifiedPromptParams): stri
   const resolvedPrefLang = resolveSupportedLanguageInfo(recognitionLanguage);
   const targetLangHint =
     recognitionLanguage !== 'auto'
-      ? `User’s active preferred language setting is ${resolvedPrefLang.label} (${resolvedPrefLang.code}). Follow explicit user language switches immediately if they ask in conversation.`
-      : `Detected message language right now: ${langLabel}.`;
+      ? `User’s active preferred language setting is ${resolvedPrefLang.label} (${resolvedPrefLang.code}). Respond in ${resolvedPrefLang.label} by default, while automatically understanding and replying in any other language if the user writes, speaks, or asks to switch in that language.`
+      : `Detected message language right now: ${langLabel}. Automatically detect and reply in whatever language the user writes or speaks.`;
 
   const modeInstructions = isVoiceMode
     ? `VOICE CONVERSATION DELIVERY:
