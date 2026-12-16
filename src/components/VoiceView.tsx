@@ -44,9 +44,21 @@ import {
 import { MicrophonePermissionModal } from './MicrophonePermissionModal';
 import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
 import { SmartActionBanner } from './SmartActionBanner';
-import { beginVoiceTurnDiagnostics, markVoiceTurnStage, updateVoiceTurnMeta } from '../utils/voiceDiagnostics';
+import {
+  beginVoiceTurnDiagnostics,
+  markVoiceTurnStage,
+  subscribeVoiceConnectionDiagnostics,
+  updateVoiceConnectionDiagnostics,
+  updateVoiceTurnMeta,
+  type VoiceSessionConnectionDiagnostics
+} from '../utils/voiceDiagnostics';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { forceCancelAllVoiceCapture, startVoiceCapture, VoiceCaptureController } from '../utils/speech';
+import {
+  buildLiveSessionConfigFromSettings,
+  canAttemptLiveWebSocket,
+  getSharedVoiceLiveSession
+} from '../utils/voiceLiveSession';
 import { captureFreshScreenFrame, stopScreenShare, subscribeScreenShare } from '../utils/screenShare';
 import { ParticleOrb, OrbState } from './ParticleOrb';
 
@@ -104,16 +116,38 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   const isStartingRef = useRef(false);
   const isProcessingRef = useRef(false);
   const continuousRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const usingLiveWsRef = useRef(false);
+  const liveIsSpeakingRef = useRef(false);
+  const liveInputBufRef = useRef('');
+  const liveOutputBufRef = useRef('');
+  const liveCommittedInputRef = useRef(false);
+  const liveCommandHandledRef = useRef(false);
+  const [liveConnDiag, setLiveConnDiag] = useState<VoiceSessionConnectionDiagnostics | null>(null);
   const handleUserVoiceInputRef = useRef<(spokenText: string) => void>(() => {});
   const ensurePermissionAndStartRef = useRef<() => void>(() => {});
   const toggleOrbStateRef = useRef<() => void>(() => {});
 
-  // Sync refs with latest props
+  // Subscribe to real connection state diagnostics (never fakes "Connected" when disconnected)
+  useEffect(() => {
+    return subscribeVoiceConnectionDiagnostics(setLiveConnDiag);
+  }, []);
+
+  // Sync refs with latest props and push live context updates without reconnecting
   useEffect(() => {
     settingsRef.current = settings;
     isContinuousRef.current = true;
     activeIdentityRef.current = settings.activeIdentity;
-  }, [settings]);
+    if (usingLiveWsRef.current) {
+      const liveSession = getSharedVoiceLiveSession();
+      if (liveSession.isConnected()) {
+        liveSession.updateContext(
+          buildLiveSessionConfigFromSettings(settings, settings.memoryEnabled ? getMemories() : [], {
+            isScreenSharing
+          })
+        );
+      }
+    }
+  }, [settings, isScreenSharing]);
 
   useEffect(() => {
     sessionRef.current = currentSession;
@@ -128,10 +162,16 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   useEffect(() => {
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.hidden) {
-        const hadCapture = Boolean(captureControllerRef.current || continuousRestartTimerRef.current);
+        const hadCapture = Boolean(
+          captureControllerRef.current || continuousRestartTimerRef.current || usingLiveWsRef.current
+        );
         if (continuousRestartTimerRef.current) {
           clearTimeout(continuousRestartTimerRef.current);
           continuousRestartTimerRef.current = null;
+        }
+        if (usingLiveWsRef.current) {
+          usingLiveWsRef.current = false;
+          getSharedVoiceLiveSession().close();
         }
         if (captureControllerRef.current) {
           captureControllerRef.current.cancel();
@@ -160,6 +200,10 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       if (currentTurnDiagRef.current) {
         markVoiceTurnStage(currentTurnDiagRef.current, 'turn_cancelled');
         currentTurnDiagRef.current = null;
+      }
+      if (usingLiveWsRef.current) {
+        usingLiveWsRef.current = false;
+        getSharedVoiceLiveSession().close();
       }
       streamingTtsRef.current?.cancel();
       streamingTtsRef.current = null;
@@ -256,12 +300,214 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     }
 
     const latestSettings = settingsRef.current;
+
+    // 1. Prefer persistent Gemini Live WebSocket session across multiple turns when available
+    if (canAttemptLiveWebSocket()) {
+      const liveSession = getSharedVoiceLiveSession();
+      const recentTurns = (sessionRef.current?.messages || []).slice(-8).map((m) => ({
+        sender: m.sender,
+        text: m.text
+      }));
+      const liveConfig = buildLiveSessionConfigFromSettings(
+        latestSettings,
+        latestSettings.memoryEnabled ? getMemories() : [],
+        { isScreenSharing, recentTurns }
+      );
+
+      liveSession.setCallbacks({
+        onStatusChange: (status, detail) => {
+          if (isCancelledRef.current) return;
+          if (status === 'reconnecting') {
+            setHasError(false);
+            setErrorNotice(null);
+            setStatusMessage(detail || 'Reconnecting voice...');
+          } else if (status === 'connected') {
+            setHasError(false);
+            setErrorNotice(null);
+            if (!liveIsSpeakingRef.current) {
+              setIsListening(true);
+              setStatusMessage('Listening to your voice...');
+            }
+          } else if (status === 'quota_limited' || status === 'error') {
+            liveIsSpeakingRef.current = false;
+            setIsListening(false);
+            setIsSpeaking(false);
+            setIsProcessing(false);
+            setHasError(true);
+            setErrorNotice(detail || 'Voice API connection interrupted.');
+            setStatusMessage(status === 'quota_limited' ? 'Quota limit reached' : 'Connection error • Tap orb to retry');
+          }
+        },
+        onInputTranscript: (deltaText) => {
+          if (isCancelledRef.current) return;
+          liveCommittedInputRef.current = false;
+          liveCommandHandledRef.current = false;
+          liveInputBufRef.current = `${liveInputBufRef.current}${deltaText}`.trimStart();
+          setTranscript(liveInputBufRef.current);
+          if (isScreenSharing) {
+            void captureFreshScreenFrame().then((frame) => {
+              if (frame && liveSession.isConnected()) {
+                liveSession.sendScreenFrame(frame);
+              }
+            });
+          }
+        },
+        onOutputTranscript: (deltaText) => {
+          if (isCancelledRef.current) return;
+          const userUtterance = liveInputBufRef.current.trim();
+          if (!liveCommittedInputRef.current && userUtterance) {
+            liveCommittedInputRef.current = true;
+            liveSession.recordTurn('user', userUtterance);
+            appendVoiceMessage({
+              sender: 'user',
+              text: userUtterance,
+              timestamp: Date.now(),
+              voiceIdentity: activeIdentityRef.current
+            });
+
+            if (!liveCommandHandledRef.current) {
+              liveCommandHandledRef.current = true;
+              const sleepIntent = detectSleepStopIntent(userUtterance, settingsRef.current.assistantNickname || 'Zuzu');
+              if (sleepIntent.isSleepCommand) {
+                suppressContinuousOnceRef.current = true;
+                setTimeout(() => {
+                  if (!isCancelledRef.current) handleCancel();
+                }, 1400);
+              } else {
+                void detectVoiceActionIntentSmart(userUtterance, settingsRef.current.customGeminiApiKey).then((act) => {
+                  if (act.hasActionIntent && act.intentType === 'open_app') {
+                    void executeAppLaunchIntent(act, /[\u0980-\u09FF]/.test(userUtterance));
+                  }
+                });
+              }
+            }
+          }
+          liveOutputBufRef.current = `${liveOutputBufRef.current}${deltaText}`;
+          setAiReplyText(parseEmotionTaggedResponse(liveOutputBufRef.current, true).cleanText);
+        },
+        onAudioStart: () => {
+          if (isCancelledRef.current) return;
+          liveIsSpeakingRef.current = true;
+          setIsProcessing(false);
+          setIsSpeaking(true);
+          setStatusMessage(`Speaking as ${VOICE_IDENTITIES[activeIdentityRef.current].name}...`);
+        },
+        onAudioIdle: () => {
+          if (isCancelledRef.current) return;
+          liveIsSpeakingRef.current = false;
+          setIsSpeaking(false);
+          if (usingLiveWsRef.current) {
+            setIsListening(true);
+            setStatusMessage('Listening to your voice...');
+          }
+        },
+        onTurnComplete: () => {
+          if (isCancelledRef.current) return;
+          const replyClean = parseEmotionTaggedResponse(liveOutputBufRef.current, false).cleanText.trim();
+          if (replyClean) {
+            liveSession.recordTurn('assistant', replyClean);
+            appendVoiceMessage({
+              sender: 'assistant',
+              text: replyClean,
+              timestamp: Date.now(),
+              voiceIdentity: activeIdentityRef.current
+            });
+          }
+          liveInputBufRef.current = '';
+          liveOutputBufRef.current = '';
+          liveCommittedInputRef.current = false;
+          liveCommandHandledRef.current = false;
+          setIsProcessing(false);
+        },
+        onInterrupted: () => {
+          if (isCancelledRef.current) return;
+          liveIsSpeakingRef.current = false;
+          liveOutputBufRef.current = '';
+          setIsSpeaking(false);
+          setIsListening(true);
+          setStatusMessage('Listening to your voice...');
+        },
+        onError: ({ message, fatal }) => {
+          if (isCancelledRef.current) return;
+          if (fatal) {
+            usingLiveWsRef.current = false;
+            liveSession.stopMicStream(false);
+            setIsListening(false);
+            setIsSpeaking(false);
+            setIsProcessing(false);
+            setIsSessionActive(false);
+            setHasError(true);
+            setErrorNotice(message);
+            setStatusMessage('Voice error • Tap orb to retry');
+          }
+        }
+      });
+
+      setStatusMessage(liveSession.isConnected() ? 'Listening to your voice...' : 'Connecting Live voice...');
+      const liveConn = await liveSession.ensureConnected(liveConfig);
+      if (isCancelledRef.current) {
+        liveSession.close();
+        return;
+      }
+
+      if (liveConn.connected) {
+        const micOk = await liveSession.startMicStream();
+        if (isCancelledRef.current) {
+          liveSession.close();
+          return;
+        }
+        if (micOk) {
+          usingLiveWsRef.current = true;
+          liveInputBufRef.current = '';
+          liveOutputBufRef.current = '';
+          liveCommittedInputRef.current = false;
+          setHasError(false);
+          setErrorNotice(null);
+          setIsListening(true);
+          setIsSessionActive(true);
+          setStatusMessage('Listening to your voice...');
+          return;
+        }
+        // If 16kHz WebAudio mic could not start (e.g. restricted WebView), fall back to native STT pipeline cleanly
+        liveSession.close();
+      } else if (
+        liveConn.status === 401 ||
+        liveConn.status === 403 ||
+        liveConn.status === 429 ||
+        liveConn.quotaScope === 'auth' ||
+        liveConn.quotaScope === 'daily_rpd' ||
+        liveConn.quotaScope === 'zero_limit_or_billing'
+      ) {
+        // Hard auth/quota failure — surface honestly without masking or switching to robotic fallback
+        setIsListening(false);
+        setIsProcessing(false);
+        setIsSpeaking(false);
+        setIsSessionActive(false);
+        setHasError(true);
+        setErrorNotice(liveConn.error || 'Gemini API connection rejected.');
+        setStatusMessage('API error • Tap orb to retry');
+        if (liveConn.status === 401 && onRequestApiKeyModal) {
+          onRequestApiKeyModal('Voice Studio');
+        }
+        return;
+      } else {
+        // Live WS unavailable on this network/endpoint -> switch diagnostics mode cleanly to streaming_pipeline
+        usingLiveWsRef.current = false;
+        updateVoiceConnectionDiagnostics({
+          status: 'disconnected',
+          mode: 'streaming_pipeline',
+          disconnectReason: liveConn.error || 'Live WS unavailable; using streaming PCM pipeline'
+        });
+      }
+    }
+
     const diagId = beginVoiceTurnDiagnostics('voice_view');
     currentTurnDiagRef.current = diagId;
     let sessionEnded = false;
     try {
       setStatusMessage('Preparing microphone...');
       setIsListening(true);
+      updateVoiceConnectionDiagnostics({ mode: 'streaming_pipeline' });
       const controller = await startVoiceCapture({
         language: latestSettings.recognitionLanguage || 'auto',
         onStart: () => {
@@ -455,6 +701,10 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       markVoiceTurnStage(currentTurnDiagRef.current, 'turn_cancelled', 'user_cancel');
       currentTurnDiagRef.current = null;
     }
+    if (usingLiveWsRef.current) {
+      usingLiveWsRef.current = false;
+      getSharedVoiceLiveSession().close();
+    }
     if (streamingTtsRef.current) {
       streamingTtsRef.current.cancel();
       streamingTtsRef.current = null;
@@ -512,6 +762,9 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     isMutedRef.current = nextMuted;
     setIsMuted(nextMuted);
     setSpeakingMuted(nextMuted);
+    if (usingLiveWsRef.current) {
+      getSharedVoiceLiveSession().setOutputMuted(nextMuted);
+    }
   };
 
   // Schedule continuous next listening turn cleanly
@@ -1008,7 +1261,14 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
   ensurePermissionAndStartRef.current = ensurePermissionAndStart;
   toggleOrbStateRef.current = () => {
     resumeAudioContextOnGesture();
-    if (isListening || isSpeaking || isProcessing || isStartingRef.current || captureControllerRef.current !== null) {
+    if (
+      usingLiveWsRef.current ||
+      isListening ||
+      isSpeaking ||
+      isProcessing ||
+      isStartingRef.current ||
+      captureControllerRef.current !== null
+    ) {
       handleCancel();
     } else {
       void ensurePermissionAndStart();
@@ -1072,6 +1332,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
             onClick={() => {
               resumeAudioContextOnGesture();
               if (
+                usingLiveWsRef.current ||
                 isListening ||
                 isSpeaking ||
                 isProcessing ||
@@ -1090,7 +1351,13 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
               currentOrbState === 'error' ? 'text-rose-600' : 'text-slate-500'
             }`}
           >
-            {isListening
+            {liveConnDiag?.status === 'reconnecting'
+              ? 'সংযোগ পুনঃস্থাপন হচ্ছে...'
+              : liveConnDiag?.status === 'connecting'
+              ? 'সংযোগ হচ্ছে...'
+              : liveConnDiag?.status === 'quota_limited'
+              ? 'কোটা সীমা পূর্ণ হয়েছে'
+              : isListening
               ? 'শুনছি...'
               : isSpeaking
               ? isMuted
@@ -1104,6 +1371,23 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
               ? 'সমস্যা হয়েছে, অরবে ট্যাপ করুন'
               : 'অরবে ট্যাপ করে কথা বলুন'}
           </p>
+          {liveConnDiag && liveConnDiag.mode === 'live_ws' && (liveConnDiag.status === 'connected' || liveConnDiag.status === 'reconnecting' || liveConnDiag.status === 'quota_limited') && (
+            <span
+              className={`mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                liveConnDiag.status === 'connected'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : liveConnDiag.status === 'reconnecting'
+                  ? 'bg-blue-50 text-blue-700 border-blue-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200'
+              }`}
+            >
+              {liveConnDiag.status === 'connected'
+                ? 'Live Connected'
+                : liveConnDiag.status === 'reconnecting'
+                ? 'Reconnecting...'
+                : 'Quota Limited (429)'}
+            </span>
+          )}
         </div>
 
         {/* Pending Smart Phone Action Confirmation Banner (Calls, YouTube, Messages) */}

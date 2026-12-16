@@ -196,10 +196,107 @@ export function summarizeVoiceLatencyMs(record: VoiceTurnTimingRecord): {
 export function getPerformanceDiagnosticsReport(): {
   turns: Array<VoiceTurnTimingRecord & { summary: ReturnType<typeof summarizeVoiceLatencyMs> }>;
   requests: RequestPerfDiagnosticsEntry[];
+  connection: VoiceSessionConnectionDiagnostics;
 } {
   return {
     turns: turnHistory.map((r) => ({ ...r, summary: summarizeVoiceLatencyMs(r) })),
-    requests: [...requestHistory]
+    requests: [...requestHistory],
+    connection: { ...connectionDiagnostics, recentEvents: [...connectionDiagnostics.recentEvents] }
+  };
+}
+
+export type VoiceConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'quota_limited'
+  | 'error';
+
+export type VoiceConnectionMode = 'idle' | 'live_ws' | 'streaming_pipeline';
+
+export interface VoiceSessionConnectionDiagnostics {
+  status: VoiceConnectionStatus;
+  mode: VoiceConnectionMode;
+  model?: string;
+  voiceName?: string;
+  disconnectReason?: string;
+  wsCloseCode?: number;
+  lastErrorCode?: number;
+  quotaScope?: GeminiQuotaScope;
+  retryAfterMs?: number;
+  resumptionHandlePresent: boolean;
+  resumable: boolean;
+  reconnectCount: number;
+  goAwayCount: number;
+  apiResponseMs?: number;
+  ttsTimeMs?: number;
+  updatedAt: number;
+  recentEvents: Array<{ at: number; event: string; detail?: string }>;
+}
+
+const connectionDiagnostics: VoiceSessionConnectionDiagnostics = {
+  status: 'disconnected',
+  mode: 'idle',
+  resumptionHandlePresent: false,
+  resumable: false,
+  reconnectCount: 0,
+  goAwayCount: 0,
+  updatedAt: Date.now(),
+  recentEvents: []
+};
+
+const connectionListeners = new Set<(snapshot: VoiceSessionConnectionDiagnostics) => void>();
+
+function notifyConnectionListeners(): void {
+  const snapshot: VoiceSessionConnectionDiagnostics = {
+    ...connectionDiagnostics,
+    recentEvents: [...connectionDiagnostics.recentEvents]
+  };
+  connectionListeners.forEach((cb) => {
+    try {
+      cb(snapshot);
+    } catch {}
+  });
+}
+
+export function getVoiceConnectionDiagnostics(): VoiceSessionConnectionDiagnostics {
+  return {
+    ...connectionDiagnostics,
+    recentEvents: [...connectionDiagnostics.recentEvents]
+  };
+}
+
+export function updateVoiceConnectionDiagnostics(
+  patch: Partial<Omit<VoiceSessionConnectionDiagnostics, 'recentEvents'>>
+): VoiceSessionConnectionDiagnostics {
+  Object.assign(connectionDiagnostics, patch, { updatedAt: Date.now() });
+  persistDiagnosticsSnapshot();
+  notifyConnectionListeners();
+  return getVoiceConnectionDiagnostics();
+}
+
+export function logVoiceConnectionEvent(event: string, detail?: string): void {
+  connectionDiagnostics.recentEvents.push({
+    at: Date.now(),
+    event,
+    ...(detail ? { detail } : {})
+  });
+  if (connectionDiagnostics.recentEvents.length > 25) {
+    connectionDiagnostics.recentEvents.shift();
+  }
+  connectionDiagnostics.updatedAt = Date.now();
+  persistDiagnosticsSnapshot();
+  notifyConnectionListeners();
+}
+
+export function subscribeVoiceConnectionDiagnostics(
+  listener: (snapshot: VoiceSessionConnectionDiagnostics) => void
+): () => void {
+  connectionListeners.add(listener);
+  listener(getVoiceConnectionDiagnostics());
+  return () => {
+    connectionListeners.delete(listener);
   };
 }
 

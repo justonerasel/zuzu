@@ -1,8 +1,10 @@
+import http from 'http';
 import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
+import { GoogleGenAI, Modality, ThinkingLevel, type Content, type LiveServerMessage } from '@google/genai';
 import { generateIntelligentAnswer } from './src/utils/aiEngine.ts';
 import { classifyRealtimeSearchIntent } from './src/utils/searchIntent.ts';
 import {
@@ -67,15 +69,15 @@ const MIN_SUPPORTED_VERSION = process.env.ZUZU_MIN_SUPPORTED_VERSION || '3.7.0';
 
 // Centralized free Gemini model configuration (never exposed to users; zero paid or deprecated models)
 const GEMINI_MODELS = {
-  chatPrimary: 'gemini-3.5-flash-lite',
-  chatFallbacks: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-  textPrimary: 'gemini-3.5-flash-lite',
-  textFallbacks: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+  chatPrimary: 'gemini-4-hydrogen',
+  chatFallbacks: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+  textPrimary: 'gemini-4-hydrogen',
+  textFallbacks: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
   ttsPrimary: 'gemini-3.8-flash-tts',
   ttsFallbacks: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'],
-  liveCandidates: ['gemini-3.8-live', 'gemini-3.1-flash-live-preview'],
+  liveCandidates: ['gemini-4-live'],
   transcribePrimary: 'gemini-3.5-transcribe',
-  transcribeFallbacks: ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+  transcribeFallbacks: ['gemini-3.5-transcribe', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
   imagePrimary: 'gemini-3.1-flash-lite-image',
 } as const;
 
@@ -131,20 +133,46 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function createGeminiClient(apiKey: string): GoogleGenAI {
-  return new GoogleGenAI({
-    apiKey: apiKey.trim(),
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-  });
+// Module-scope cached GoogleGenAI client pools (avoid repeated initialization per request/WS)
+const aiClientCache = new Map<string, GoogleGenAI>();
+const v1BetaClientCache = new Map<string, GoogleGenAI>();
+const MAX_CLIENT_CACHE_ENTRIES = 16;
+
+function setBoundedClientCache(cache: Map<string, GoogleGenAI>, key: string, client: GoogleGenAI): void {
+  if (cache.size >= MAX_CLIENT_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, client);
 }
 
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  const trimmed = apiKey.trim();
+  const cached = aiClientCache.get(trimmed);
+  if (cached) return cached;
+  const client = new GoogleGenAI({
+    apiKey: trimmed,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+  });
+  setBoundedClientCache(aiClientCache, trimmed, client);
+  return client;
+}
+
+// Live API (BidiGenerateContent) and Gemini 3.8 TTS / Transcribe audio require v1beta (SDK 3.x defaults to v1).
 function createGeminiTtsClient(apiKey: string): GoogleGenAI {
-  return new GoogleGenAI({
-    apiKey: apiKey.trim(),
+  const trimmed = apiKey.trim();
+  const cached = v1BetaClientCache.get(trimmed);
+  if (cached) return cached;
+  const client = new GoogleGenAI({
+    apiKey: trimmed,
     apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
   });
+  setBoundedClientCache(v1BetaClientCache, trimmed, client);
+  return client;
 }
+
+const createGeminiLiveClient = createGeminiTtsClient;
 
 function getEffectiveGeminiKey(explicitKey?: string): string {
   const cleanExplicit = typeof explicitKey === 'string' ? explicitKey.trim() : '';
@@ -511,7 +539,7 @@ app.post('/api/zu/login', (_req, res) => res.status(410).json(FIREBASE_ZU_MIGRAT
 app.post('/api/zu/sync', (_req, res) => res.status(410).json(FIREBASE_ZU_MIGRATION_NOTICE));
 app.get('/api/zu/status/:accountId', (_req, res) => res.status(410).json(FIREBASE_ZU_MIGRATION_NOTICE));
 
-// Endpoint: Test Gemini API Key (Unified Connection Verification)
+// Endpoint: Test Gemini API Key (Unified Honest Connection Verification — never masks 429/400/auth errors as Connected)
 const handleTestGeminiKey = async (req: express.Request, res: express.Response) => {
   const rawKey = req.body.apiKey || req.body.customGeminiKey || req.body.key;
 
@@ -536,36 +564,13 @@ const handleTestGeminiKey = async (req: express.Request, res: express.Response) 
       message: `Connected to Google Gemini (${latency}ms)`
     });
   } catch (errPrimary: any) {
-    const rawErr = sanitizeErrorMessage(errPrimary?.message || '');
-
-    // Only verify via /models endpoint if failure was NOT an explicit auth/quota error
-    if (!/API_KEY_INVALID|API key not valid|PERMISSION_DENIED|403|401/i.test(rawErr)) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      try {
-        const restRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
-          headers: { 'x-goog-api-key': trimmedKey },
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-        if (restRes.ok) {
-          const latency = Date.now() - startTime;
-          return res.json({
-            success: true,
-            provider: 'gemini',
-            latencyMs: latency,
-            message: `Connected to Google Gemini (${latency}ms)`
-          });
-        }
-      } catch {
-        clearTimeout(timer);
-      }
-    }
-
     const mapped = mapGeminiError(errPrimary);
-    return res.status(mapped.status >= 400 && mapped.status < 500 ? mapped.status : 400).json({
+    return res.status(mapped.status >= 400 && mapped.status < 600 ? mapped.status : 400).json({
       success: false,
       provider: 'gemini',
+      status: mapped.status,
+      quotaScope: mapped.classification.quotaScope,
+      retryAfterMs: mapped.classification.retryAfterMs,
       error: mapped.message
     });
   }
@@ -665,16 +670,20 @@ app.post('/api/latency-test', async (req, res) => {
       ttsError = mapGeminiError(ttsErr, { source: 'tts' }).message;
     }
 
-    // 4. Live API real WebSocket/bidi session handshake check
+    // 4. Live API real WebSocket/bidi session handshake check (must use v1beta liveAi client)
+    const liveClient = createGeminiLiveClient(effectiveKey);
     const liveStart = Date.now();
     for (const candidate of GEMINI_MODELS.liveCandidates) {
       let session: any = null;
       try {
         session = await Promise.race([
-          client.live.connect({
+          liveClient.live.connect({
             model: candidate,
             config: {
-              responseModalities: ['AUDIO'] as any
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: resolvedVoice } }
+              }
             },
             callbacks: {
               onmessage: () => {},
@@ -1585,7 +1594,7 @@ Respond in ${targetLangLabel}.`;
 // Cache whether speechMetadata.style is rejected by the Gemini TTS endpoint
 let serverSpeechMetadataUnsupported = false;
 
-// Endpoint: Unified Google Gemini Neural TTS (v1beta expressive style delivery)
+// Endpoint: Unified Google Gemini Neural TTS (v1beta expressive style delivery + optional raw 24kHz PCM stream)
 app.post('/api/tts', async (req, res) => {
   try {
     const {
@@ -1597,8 +1606,11 @@ app.post('/api/tts', async (req, res) => {
       gfIntensity = 'sweet',
       languageHint,
       customGeminiKey,
-      customApiKey
+      customApiKey,
+      stream: wantPcmStream = false
     } = req.body;
+
+    const streamPcm = Boolean(wantPcmStream || req.query.stream === 'pcm' || req.query.stream === '1');
 
     if (!text || typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({ error: 'Text is required for TTS.' });
@@ -1636,6 +1648,106 @@ app.post('/api/tts', async (req, res) => {
       gfIntensity: gfIntensity as GfIntensity,
       languageHint
     });
+
+    // Progressive raw 24kHz PCM streaming via Interactions API (when requested by client)
+    if (streamPcm && typeof (clientAi as any).interactions?.create === 'function') {
+      let abortedByClient = false;
+      res.on('close', () => {
+        if (!res.writableEnded) abortedByClient = true;
+      });
+      const speechLocale =
+        languageHint && languageHint !== 'auto' && languageHint !== 'bn-en'
+          ? String(languageHint)
+          : isBengaliTts
+          ? 'bn-BD'
+          : undefined;
+      for (const streamTtsModel of [GEMINI_MODELS.ttsPrimary, ...GEMINI_MODELS.ttsFallbacks.filter((m) => m !== GEMINI_MODELS.ttsPrimary)]) {
+        if (abortedByClient) return res.end();
+        try {
+          const inputBlocks: any[] = [
+            {
+              type: 'text',
+              text: spokenText,
+              ...(stylePrompt && !serverSpeechMetadataUnsupported
+                ? {
+                    annotations: [
+                      {
+                        type: 'speech_metadata',
+                        style: stylePrompt
+                      }
+                    ]
+                  }
+                : {})
+            }
+          ];
+          const ttsStream = await (clientAi as any).interactions.create({
+            model: streamTtsModel,
+            input: inputBlocks,
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
+                {
+                  ...(speechLocale ? { language: speechLocale } : {}),
+                  voice: resolvedVoice
+                }
+              ]
+            },
+            stream: true,
+            store: false
+          });
+
+          let sentAnyPcm = false;
+          for await (const event of ttsStream) {
+            if (abortedByClient) return res.end();
+            if (event?.event_type === 'step.delta' && event?.delta?.type === 'audio' && event?.delta?.data) {
+              const rawChunk = Buffer.from(event.delta.data, 'base64');
+              if (rawChunk.length > 0) {
+                if (!sentAnyPcm) {
+                  sentAnyPcm = true;
+                  res.setHeader('Content-Type', 'audio/l16;rate=24000;channels=1');
+                  res.setHeader('X-Accel-Buffering', 'no');
+                  res.setHeader('Cache-Control', 'no-cache');
+                  res.setHeader('X-Zuzu-Tts-Model', streamTtsModel);
+                  res.setHeader('X-Zuzu-Voice', resolvedVoice);
+                }
+                res.write(rawChunk);
+                try {
+                  (res as any).flush?.();
+                } catch {}
+              }
+            }
+          }
+          if (sentAnyPcm) {
+            return res.end();
+          }
+        } catch (streamErr: any) {
+          const mappedStream = mapGeminiError(streamErr, { isBengali: isBengaliTts, source: 'tts' });
+          const classifiedStream = mappedStream.classification;
+          if (
+            classifiedStream.quotaScope === 'auth' ||
+            classifiedStream.quotaScope === 'daily_rpd' ||
+            classifiedStream.quotaScope === 'zero_limit_or_billing' ||
+            classifiedStream.quotaScope === 'rpm_or_tpm'
+          ) {
+            if (classifiedStream.retryAfterMs) {
+              res.setHeader('Retry-After', String(Math.ceil(classifiedStream.retryAfterMs / 1000)));
+            }
+            return res.status(mappedStream.status).json({
+              fallback: false,
+              reason: classifiedStream.isRateLimit ? 'rate_limit_exceeded' : 'gemini_tts_unavailable',
+              status: mappedStream.status,
+              quotaScope: classifiedStream.quotaScope,
+              retryAfterMs: classifiedStream.retryAfterMs,
+              voiceName: resolvedVoice,
+              error: mappedStream.message,
+              message: mappedStream.message
+            });
+          }
+          // Otherwise fall through cleanly to unary generateContent WAV path below
+          break;
+        }
+      }
+    }
 
     let lastErr: any = null;
     let totalTtsRetries = 0;
@@ -1689,6 +1801,13 @@ app.post('/api/tts', async (req, res) => {
               const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64');
               const mimeType = String(audioPart.inlineData.mimeType || 'audio/wav').toLowerCase();
               const isRiffWav = rawBuf.length >= 4 && rawBuf.slice(0, 4).toString('ascii') === 'RIFF';
+
+              if (streamPcm) {
+                const pcmBuf = isRiffWav && rawBuf.length > 44 ? rawBuf.subarray(44) : rawBuf;
+                res.setHeader('Content-Type', 'audio/l16;rate=24000;channels=1');
+                res.setHeader('Cache-Control', 'no-cache');
+                return res.send(pcmBuf);
+              }
 
               if (mimeType.includes('wav') || isRiffWav) {
                 res.setHeader('Content-Type', 'audio/wav');
@@ -1783,6 +1902,377 @@ app.post('/api/tts', async (req, res) => {
   }
 });
 
+// Persistent Gemini Live API WebSocket Bridge (/api/live)
+// Maintains multi-turn voice sessions, forwards sessionResumptionUpdate & GoAway,
+// streams 16kHz PCM audio + screen frames, and enforces clean session teardown.
+function attachGeminiLiveWebSocketServer(server: http.Server): WebSocketServer {
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/api/live') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (clientWs: WebSocket) => {
+    let liveSession: any = null;
+    let isClosing = false;
+    let isConnecting = false;
+    let lastResumptionHandle = '';
+    let lastResumable = false;
+    let activeVoiceName = 'Fenrir';
+    let isBengaliSession = false;
+    let pendingSeedTurns: Content[] = [];
+    let seededContextOnce = false;
+
+    const sendJson = (payload: Record<string, any>) => {
+      if (isClosing || clientWs.readyState !== WebSocket.OPEN) return;
+      try {
+        clientWs.send(JSON.stringify(payload));
+      } catch {}
+    };
+
+    const closeUpstreamSession = () => {
+      if (liveSession) {
+        try {
+          liveSession.close?.();
+        } catch {}
+        liveSession = null;
+      }
+    };
+
+    const connectUpstream = async (setupPayload: Record<string, any>) => {
+      if (isClosing || isConnecting) return;
+      isConnecting = true;
+      closeUpstreamSession();
+      seededContextOnce = false;
+
+      const headerOrBodyKey =
+        typeof setupPayload.customGeminiKey === 'string' ? setupPayload.customGeminiKey : '';
+      const effectiveKey = getEffectiveGeminiKey(headerOrBodyKey);
+
+      const voiceIdentity: 'male' | 'female' =
+        setupPayload.voiceIdentity === 'female' ? 'female' : 'male';
+      activeVoiceName = resolveVoiceName(setupPayload.voiceName, voiceIdentity);
+      const recognitionLanguage = (setupPayload.recognitionLanguage || 'auto') as RecognitionLanguage;
+      isBengaliSession = String(recognitionLanguage).toLowerCase().startsWith('bn');
+
+      if (!effectiveKey) {
+        isConnecting = false;
+        sendJson({
+          type: 'error',
+          status: 401,
+          quotaScope: 'auth',
+          wsCode: 1008,
+          message: isBengaliSession
+            ? 'লাইভ ভয়েস সংযোগের জন্য Settings → Gemini API & Connection-এ Gemini API Key যুক্ত করুন।'
+            : 'Gemini API key is required for Live Voice connection.'
+        });
+        try {
+          clientWs.close(1008, 'Gemini API key missing');
+        } catch {}
+        return;
+      }
+
+      const systemInstruction = buildZuzuSystemInstruction({
+        personality: setupPayload.personality || 'Normal',
+        voiceIdentity,
+        customPersonalityPrompt: setupPayload.customPersonalityPrompt || '',
+        isVoiceMode: true,
+        memories: Array.isArray(setupPayload.memories) ? setupPayload.memories : [],
+        memoryEnabled: setupPayload.memoryEnabled !== false,
+        assistantNickname: setupPayload.assistantNickname || 'Zuzu',
+        userNickname: setupPayload.userNickname || 'Rasel',
+        gfIntensity: setupPayload.gfIntensity || 'sweet',
+        recognitionLanguage,
+        latestUserMsg: typeof setupPayload.latestUserMsg === 'string' ? setupPayload.latestUserMsg : '',
+        isScreenSharing: Boolean(setupPayload.isScreenSharing)
+      });
+
+      const requestedHandle =
+        typeof setupPayload.resumptionHandle === 'string' && setupPayload.resumptionHandle.trim()
+          ? setupPayload.resumptionHandle.trim()
+          : lastResumptionHandle;
+
+      // Prepare prior turns to replay if we don't have a resumable handle
+      pendingSeedTurns = [];
+      if (!requestedHandle && Array.isArray(setupPayload.recentTurns) && setupPayload.recentTurns.length > 0) {
+        const trimmed = trimConversationHistoryForTokenBudget(
+          setupPayload.recentTurns.filter((m: any) => m && typeof m.text === 'string' && m.text.trim()),
+          { maxMessages: 8, maxTotalChars: 3600, maxOlderMessageChars: 360 }
+        );
+        for (const t of trimmed) {
+          const role = t.sender === 'assistant' || t.sender === 'model' ? 'model' : 'user';
+          pendingSeedTurns.push({ role, parts: [{ text: String(t.text).trim() }] });
+        }
+      }
+
+      const liveClient = createGeminiLiveClient(effectiveKey);
+      const modelId = GEMINI_MODELS.liveCandidates[0];
+      const connectStartedAt = Date.now();
+      let emittedConnected = false;
+
+      const emitConnectedAndSeed = (sessionObj: any) => {
+        if (!emittedConnected && !isClosing) {
+          emittedConnected = true;
+          sendJson({
+            type: 'connected',
+            model: modelId,
+            voiceName: activeVoiceName,
+            resumed: Boolean(requestedHandle),
+            connectLatencyMs: Date.now() - connectStartedAt
+          });
+        }
+        if (!seededContextOnce && pendingSeedTurns.length > 0 && sessionObj && !isClosing) {
+          seededContextOnce = true;
+          try {
+            sessionObj.sendClientContent({
+              turns: pendingSeedTurns,
+              turnComplete: false
+            });
+          } catch {}
+        }
+      };
+
+      try {
+        const session = await Promise.race([
+          liveClient.live.connect({
+            model: modelId,
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: activeVoiceName
+                  }
+                }
+              },
+              systemInstruction,
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              sessionResumption: requestedHandle ? { handle: requestedHandle } : {}
+            },
+            callbacks: {
+              onopen: () => {
+                // Handshake completed once setupComplete or connect() resolves
+              },
+              onmessage: (message: LiveServerMessage) => {
+                if (isClosing) return;
+
+                if (message.setupComplete) {
+                  emitConnectedAndSeed(liveSession);
+                }
+
+                if (message.sessionResumptionUpdate) {
+                  const upd = message.sessionResumptionUpdate;
+                  if (upd.newHandle) {
+                    lastResumptionHandle = upd.newHandle;
+                  }
+                  if (typeof upd.resumable === 'boolean') {
+                    lastResumable = upd.resumable;
+                  }
+                  sendJson({
+                    type: 'session_resumption_update',
+                    newHandle: upd.newHandle || lastResumptionHandle,
+                    resumable: Boolean(upd.resumable),
+                    lastConsumedClientMessageIndex: upd.lastConsumedClientMessageIndex
+                  });
+                }
+
+                if (message.goAway) {
+                  sendJson({
+                    type: 'go_away',
+                    timeLeft: message.goAway.timeLeft || '',
+                    resumptionHandle: lastResumptionHandle,
+                    resumable: lastResumable
+                  });
+                }
+
+                const content = message.serverContent;
+                if (content?.interrupted) {
+                  sendJson({ type: 'interrupted' });
+                }
+                if (content?.inputTranscription?.text) {
+                  sendJson({
+                    type: 'input_transcript',
+                    text: content.inputTranscription.text
+                  });
+                }
+                if (content?.outputTranscription?.text) {
+                  sendJson({
+                    type: 'output_transcript',
+                    text: content.outputTranscription.text
+                  });
+                }
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendJson({
+                      type: 'audio',
+                      data: part.inlineData.data,
+                      mimeType: part.inlineData.mimeType || 'audio/pcm;rate=24000'
+                    });
+                  }
+                }
+                if (content?.turnComplete) {
+                  sendJson({ type: 'turn_complete' });
+                }
+              },
+              onerror: (errEv: any) => {
+                if (isClosing) return;
+                const rawErr = sanitizeErrorMessage(errEv?.message || errEv?.error?.message || 'Gemini Live WebSocket error.');
+                const mapped = mapGeminiError({ message: rawErr }, { isBengali: isBengaliSession, source: 'voice_llm' });
+                sendJson({
+                  type: 'error',
+                  status: mapped.status,
+                  quotaScope: mapped.classification.quotaScope,
+                  retryAfterMs: mapped.classification.retryAfterMs,
+                  message: mapped.message
+                });
+              },
+              onclose: (closeEv: any) => {
+                liveSession = null;
+                if (isClosing) return;
+                const code = typeof closeEv?.code === 'number' ? closeEv.code : 1006;
+                const reason = sanitizeErrorMessage(closeEv?.reason || '');
+                const mapped = reason
+                  ? mapGeminiError({ message: reason, status: code === 1008 ? 401 : undefined }, { isBengali: isBengaliSession, source: 'voice_llm' })
+                  : null;
+                sendJson({
+                  type: 'closed',
+                  code,
+                  reason,
+                  resumptionHandle: lastResumptionHandle,
+                  resumable: lastResumable,
+                  quotaScope: mapped?.classification?.quotaScope,
+                  status: mapped?.status,
+                  message: mapped ? mapped.message : undefined
+                });
+              }
+            }
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Gemini Live session handshake timed out.')), 8000)
+          )
+        ]);
+
+        if (isClosing) {
+          try {
+            session?.close?.();
+          } catch {}
+          isConnecting = false;
+          return;
+        }
+        liveSession = session;
+        isConnecting = false;
+        emitConnectedAndSeed(session);
+      } catch (err: any) {
+        isConnecting = false;
+        const mapped = mapGeminiError(err, { isBengali: isBengaliSession, source: 'voice_llm' });
+        sendJson({
+          type: 'error',
+          status: mapped.status,
+          quotaScope: mapped.classification.quotaScope,
+          retryAfterMs: mapped.classification.retryAfterMs,
+          message: mapped.message
+        });
+      }
+    };
+
+    clientWs.on('message', (rawData) => {
+      if (isClosing) return;
+      let msg: Record<string, any>;
+      try {
+        msg = JSON.parse(rawData.toString());
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'setup' || msg.type === 'reconnect') {
+        void connectUpstream(msg);
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        sendJson({ type: 'pong', ts: Date.now() });
+        return;
+      }
+
+      if (!liveSession) {
+        return;
+      }
+
+      try {
+        if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: msg.data,
+              mimeType: 'audio/pcm;rate=16000'
+            }
+          });
+        } else if (msg.type === 'audio_stream_end') {
+          liveSession.sendRealtimeInput({ audioStreamEnd: true });
+        } else if (msg.type === 'video' && typeof msg.data === 'string' && msg.data.length > 0) {
+          liveSession.sendRealtimeInput({
+            video: {
+              data: msg.data,
+              mimeType: msg.mimeType || 'image/jpeg'
+            }
+          });
+        } else if (msg.type === 'text_turn' && typeof msg.text === 'string' && msg.text.trim()) {
+          liveSession.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: msg.text.trim() }] }],
+            turnComplete: true
+          });
+        } else if (msg.type === 'context_update') {
+          const updatedInstruction = buildZuzuSystemInstruction({
+            personality: msg.personality || 'Normal',
+            voiceIdentity: msg.voiceIdentity === 'female' ? 'female' : 'male',
+            customPersonalityPrompt: msg.customPersonalityPrompt || '',
+            isVoiceMode: true,
+            memories: Array.isArray(msg.memories) ? msg.memories : [],
+            memoryEnabled: msg.memoryEnabled !== false,
+            assistantNickname: msg.assistantNickname || 'Zuzu',
+            userNickname: msg.userNickname || 'Rasel',
+            gfIntensity: msg.gfIntensity || 'sweet',
+            recognitionLanguage: (msg.recognitionLanguage || 'auto') as RecognitionLanguage,
+            isScreenSharing: Boolean(msg.isScreenSharing)
+          });
+          if (typeof liveSession.sendContextUpdate === 'function') {
+            liveSession.sendContextUpdate({ systemInstruction: updatedInstruction });
+          }
+        }
+      } catch (sendErr: any) {
+        const mapped = mapGeminiError(sendErr, { isBengali: isBengaliSession, source: 'voice_llm' });
+        sendJson({
+          type: 'error',
+          status: mapped.status,
+          quotaScope: mapped.classification.quotaScope,
+          message: mapped.message
+        });
+      }
+    });
+
+    clientWs.on('close', () => {
+      isClosing = true;
+      closeUpstreamSession();
+    });
+
+    clientWs.on('error', () => {
+      isClosing = true;
+      closeUpstreamSession();
+    });
+  });
+
+  return wss;
+}
+
 // Setup Vite in Dev or Serve Static in Prod
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
@@ -1799,7 +2289,10 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  attachGeminiLiveWebSocketServer(httpServer);
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[Zuzu AI Server] Running on http://localhost:${PORT}`);
   });
 }

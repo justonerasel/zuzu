@@ -62,7 +62,7 @@ export default function App() {
   const [isVoiceSessionLive, setIsVoiceSessionLive] = useState(false);
   const [textMessageCount, setTextMessageCount] = useState(0);
   const [voiceSessionCount, setVoiceSessionCount] = useState(0);
-  const [isBackendConnected, setIsBackendConnected] = useState(true);
+  const [isBackendConnected, setIsBackendConnected] = useState(false);
 
   // Firebase Auth & Isolated Profile State
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -111,9 +111,12 @@ export default function App() {
       StatusBar.setStyle({ style: Style.Light }).catch(() => {});
     }
 
-    // Verify backend connectivity
+    // Verify backend connectivity honestly (never report Connected before verification succeeds)
     apiFetch('/api/config')
-      .then(res => res.json())
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
       .then(() => setIsBackendConnected(true))
       .catch(() => setIsBackendConnected(false));
 

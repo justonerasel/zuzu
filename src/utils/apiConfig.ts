@@ -42,21 +42,16 @@ export const APP_VERSION_CODE = 380;
 
 // Centralized free Gemini Model Configuration (never hardcoded in UI components; zero paid or deprecated models)
 const GEMINI_CHAT_CANDIDATES = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
-  'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen'
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite'
 ] as const;
 const GEMINI_TEXT_CANDIDATES = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen'
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite'
 ] as const;
 export const GEMINI_TTS_CANDIDATES = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
-export const GEMINI_LIVE_CANDIDATES = ['gemini-3.8-live', 'gemini-3.1-flash-live-preview'] as const;
-const GEMINI_TRANSCRIBE_CANDIDATES = ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
+export const GEMINI_LIVE_CANDIDATES = ['gemini-4-live'] as const;
+const GEMINI_TRANSCRIBE_CANDIDATES = ['gemini-3.5-transcribe', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
 const GEMINI_IMAGE_CANDIDATES = ['gemini-3.1-flash-lite-image', 'gemini-nano-banana-2.1'] as const;
 
 function isModelMissingError(rawMsg: string, status?: number): boolean {
@@ -121,6 +116,17 @@ export function shouldSkipBackend(hasOwnKey: boolean): boolean {
   } catch {
     return false;
   }
+}
+
+export function getLiveWebSocketUrl(): string {
+  if (typeof window === 'undefined') return '';
+  const baseUrl = getApiBaseUrl();
+  if (baseUrl) {
+    const wsBase = baseUrl.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+    return `${wsBase}/api/live`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/api/live`;
 }
 
 function sanitizeErrorText(raw: string): string {
@@ -253,47 +259,13 @@ export async function validateGeminiKeyDirectly(apiKey: string): Promise<{
     }
 
     const genErr = await genRes.json().catch(() => ({}));
-    const rawMsg = genErr?.error?.message || '';
+    const rawMsg = genErr?.error?.message || `HTTP ${genRes.status}`;
 
-    // Auth/Quota failures must fail immediately — never mask invalid keys
-    if (
-      genRes.status === 400 ||
-      genRes.status === 401 ||
-      genRes.status === 403 ||
-      genRes.status === 429 ||
-      /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(rawMsg)
-    ) {
-      // Only check /models if 400 wasn't API_KEY_INVALID
-      if (!/API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(rawMsg) && genRes.status !== 401 && genRes.status !== 403 && genRes.status !== 429) {
-        const modelsUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
-        const modelsRes = await fetchWithTimeout(
-          modelsUrl,
-          { method: 'GET', headers: { 'x-goog-api-key': trimmed } },
-          8000
-        );
-        if (modelsRes.ok) {
-          const totalMs = Date.now() - startTime;
-          return { success: true, latencyMs: totalMs, message: `Connected (${totalMs}ms)` };
-        }
-      }
-      return { success: false, message: formatGeminiFriendlyError(rawMsg || `HTTP ${genRes.status}`, genRes.status) };
-    }
-
-    // Fallback models list verification for non-auth 404/transient
-    const modelsUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
-    const modelsRes = await fetchWithTimeout(
-      modelsUrl,
-      { method: 'GET', headers: { 'x-goog-api-key': trimmed } },
-      8000
-    );
-    if (modelsRes.ok) {
-      const totalMs = Date.now() - startTime;
-      return { success: true, latencyMs: totalMs, message: `Connected (${totalMs}ms)` };
-    }
-
+    // Never fall back to GET /models to pretend the API is "Connected" when text/voice generation failed
     return {
       success: false,
-      message: formatGeminiFriendlyError(rawMsg || `Google API error ${modelsRes.status}`, modelsRes.status)
+      latencyMs,
+      message: formatGeminiFriendlyError(rawMsg, genRes.status)
     };
   } catch (netErr: any) {
     return {
@@ -1625,6 +1597,166 @@ export async function synthesizeGeminiSpeechClip(params: {
   }
 
   throw new Error(lastError);
+}
+
+/**
+ * Progressive streaming 24kHz PCM synthesis via /api/tts?stream=pcm.
+ * Calls onPcmChunk immediately as raw audio frames arrive from Gemini TTS.
+ * Throws structured error on 429/auth/error so callers never silently switch to robotic fallback.
+ */
+export async function synthesizeGeminiSpeechStream(params: {
+  text: string;
+  voiceIdentity: VoiceIdentity;
+  voiceName?: string;
+  customGeminiKey?: string;
+  stylePrompt?: string;
+  emotionStyle?: EmotionStyleId;
+  personality?: PersonalityId;
+  gfIntensity?: GfIntensity;
+  languageHint?: string;
+  signal?: AbortSignal;
+  onFirstByte?: (ms: number) => void;
+  onPcmChunk: (pcmBytes: Uint8Array) => void;
+}): Promise<{ streamedPcm: boolean; blob?: Blob }> {
+  const cleanKey = (params.customGeminiKey || '').trim();
+  const isBn =
+    /[\u0980-\u09FF]/.test(params.text || '') ||
+    String(params.languageHint || '').toLowerCase().startsWith('bn');
+  const resolvedVoice =
+    (params.voiceName || '').split(/[\s(]/)[0] ||
+    (params.voiceIdentity === 'male' ? 'Fenrir' : 'Kore');
+
+  // If standalone APK has user key and skips default Cloud Run backend, use direct WAV clip synthesis
+  if (cleanKey && shouldSkipBackend(true)) {
+    const blob = await synthesizeGeminiSpeechClip({
+      text: params.text,
+      voiceIdentity: params.voiceIdentity,
+      voiceName: resolvedVoice,
+      customGeminiKey: cleanKey,
+      stylePrompt: params.stylePrompt,
+      emotionStyle: params.emotionStyle,
+      personality: params.personality,
+      gfIntensity: params.gfIntensity,
+      languageHint: params.languageHint,
+      signal: params.signal
+    });
+    return { streamedPcm: false, blob };
+  }
+
+  const reqStart = Date.now();
+  const res = await apiFetch(
+    '/api/tts?stream=pcm',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        text: params.text,
+        voiceIdentity: params.voiceIdentity,
+        voiceName: resolvedVoice,
+        emotionStyle: params.emotionStyle,
+        personality: params.personality || 'Normal',
+        gfIntensity: params.gfIntensity || 'sweet',
+        languageHint: params.languageHint,
+        stream: true,
+        ...(cleanKey ? { customGeminiKey: cleanKey } : {})
+      })
+    },
+    16000,
+    params.signal
+  );
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => null);
+    const errMsg =
+      errJson?.error ||
+      errJson?.message ||
+      formatGeminiFriendlyError(`HTTP ${res.status}`, res.status, {
+        isBengali: isBn,
+        source: 'tts',
+        retryAfterHeader: res.headers.get('retry-after')
+      });
+    const errObj: any = new Error(String(errMsg));
+    errObj.status = res.status;
+    errObj.quotaScope = errJson?.quotaScope;
+    errObj.retryAfterMs = errJson?.retryAfterMs;
+    recordRequestDiagnostics({
+      id: `tts-stream-${reqStart}`,
+      mode: 'voice_view',
+      source: 'tts',
+      requestStartAt: reqStart,
+      apiResponseAt: Date.now(),
+      completedAt: Date.now(),
+      totalGenerationMs: Date.now() - reqStart,
+      retries: Number(errJson?.retries || 0),
+      backoffMs: 0,
+      httpStatus: res.status,
+      quotaScope: errJson?.quotaScope,
+      error: errObj.message
+    });
+    throw errObj;
+  }
+
+  if (contentType.includes('audio/l16') && res.body) {
+    const reader = res.body.getReader();
+    let pendingByte: number | null = null;
+    let firstAudioAt = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      if (!firstAudioAt) {
+        firstAudioAt = Date.now();
+        params.onFirstByte?.(firstAudioAt - reqStart);
+      }
+
+      let combined: Uint8Array;
+      if (pendingByte !== null) {
+        combined = new Uint8Array(value.byteLength + 1);
+        combined[0] = pendingByte;
+        combined.set(value, 1);
+        pendingByte = null;
+      } else {
+        combined = value;
+      }
+
+      if (combined.byteLength % 2 === 1) {
+        pendingByte = combined[combined.byteLength - 1];
+        combined = combined.subarray(0, combined.byteLength - 1);
+      }
+      if (combined.byteLength >= 2) {
+        params.onPcmChunk(combined);
+      }
+    }
+    const doneAt = Date.now();
+    recordRequestDiagnostics({
+      id: `tts-stream-${reqStart}`,
+      mode: 'voice_view',
+      source: 'tts',
+      requestStartAt: reqStart,
+      apiResponseAt: firstAudioAt || doneAt,
+      ttsStartAt: reqStart,
+      ttsFirstAudioAt: firstAudioAt || doneAt,
+      completedAt: doneAt,
+      totalGenerationMs: doneAt - reqStart,
+      retries: 0,
+      backoffMs: 0,
+      modelUsed: res.headers.get('x-zuzu-tts-model') || GEMINI_TTS_CANDIDATES[0],
+      httpStatus: 200
+    });
+    return { streamedPcm: true };
+  }
+
+  if (contentType.startsWith('audio/')) {
+    const blob = await res.blob();
+    return { streamedPcm: false, blob };
+  }
+
+  throw new Error(
+    isBn
+      ? 'Gemini ভয়েস অডিও স্ট্রিম পাওয়া যায়নি।'
+      : 'Gemini voice audio stream returned an unexpected response.'
+  );
 }
 
 export interface UnifiedChatResult {

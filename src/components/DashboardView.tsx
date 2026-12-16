@@ -63,7 +63,13 @@ import {
 } from '../utils/conversationEngine';
 import { buildPendingActionFromIntent, PendingPhoneAction } from '../utils/actionSystem';
 import { SmartActionBanner } from './SmartActionBanner';
-import { beginVoiceTurnDiagnostics, markVoiceTurnStage, updateVoiceTurnMeta } from '../utils/voiceDiagnostics';
+import {
+  beginVoiceTurnDiagnostics,
+  markVoiceTurnStage,
+  updateVoiceConnectionDiagnostics,
+  updateVoiceTurnMeta
+} from '../utils/voiceDiagnostics';
+import { getSharedVoiceLiveSession } from '../utils/voiceLiveSession';
 
 interface DashboardViewProps {
   settings: AppSettings;
@@ -286,8 +292,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     try {
       window.dispatchEvent(new Event('zuzu-voice-stop'));
+      getSharedVoiceLiveSession().close();
     } catch {}
 
+    updateVoiceConnectionDiagnostics({
+      status: 'disconnected',
+      mode: 'streaming_pipeline'
+    });
     streamingTtsRef.current?.cancel();
     streamingTtsRef.current = null;
 
@@ -870,6 +881,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         streamingTts.cancel();
         streamingTtsRef.current = null;
         markVoiceTurnStage(diagId, 'turn_error', aiResult.reply);
+        updateVoiceConnectionDiagnostics({
+          status: aiResult.diag?.httpStatus === 429 ? 'quota_limited' : 'error',
+          mode: 'streaming_pipeline',
+          lastErrorCode: aiResult.diag?.httpStatus,
+          quotaScope: aiResult.diag?.quotaScope,
+          disconnectReason: aiResult.reply
+        });
         setLastAiResponse(aiResult.reply);
         setOrbState('error');
         setDebugError(aiResult.reply);

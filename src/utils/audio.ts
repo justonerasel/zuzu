@@ -1,6 +1,6 @@
 import { EmotionStyleId, GfIntensity, PersonalityId, VoiceIdentity } from '../types';
 import { getNativeZuzuPlugin } from './permission';
-import { synthesizeGeminiSpeechClip } from './apiConfig';
+import { synthesizeGeminiSpeechClip, synthesizeGeminiSpeechStream } from './apiConfig';
 import {
   detectMessageLanguage,
   inferEmotionFromContext,
@@ -14,6 +14,7 @@ let currentGeminiAudio: HTMLAudioElement | null = null;
 let currentGeminiAudioUrl: string | null = null;
 let currentAudioSource: AudioBufferSourceNode | null = null;
 let currentAudioGain: GainNode | null = null;
+let currentPcmPlayer: PcmStreamPlayer | null = null;
 let currentGeminiVolume = 1.0;
 let ttsAbortController: AbortController | null = null;
 let speakingMuted = false;
@@ -97,6 +98,9 @@ export function setSpeakingMuted(muted: boolean): void {
     try {
       currentAudioGain.gain.value = speakingMuted ? 0 : currentGeminiVolume;
     } catch {}
+  }
+  if (currentPcmPlayer) {
+    currentPcmPlayer.setVolume(speakingMuted ? 0 : currentGeminiVolume);
   }
 }
 
@@ -190,6 +194,7 @@ export function stopSpeaking(): void {
     voiceQuietSources.size > 0 ||
     currentGeminiAudio ||
     currentAudioSource ||
+    currentPcmPlayer ||
     ttsAbortController ||
     activeStreamTtsAbort
   ) {
@@ -208,6 +213,13 @@ export function stopSpeaking(): void {
       activeStreamTtsAbort.abort();
     } catch {}
     activeStreamTtsAbort = null;
+  }
+
+  if (currentPcmPlayer) {
+    try {
+      currentPcmPlayer.interrupt();
+    } catch {}
+    currentPcmPlayer = null;
   }
 
   if (currentAudioSource) {
@@ -252,6 +264,189 @@ export function stopSpeaking(): void {
       window.speechSynthesis.cancel();
     } catch {}
   }
+}
+
+/**
+ * Dedicated 24kHz Web Audio PCM queue scheduler for gapless real-time Gemini Live
+ * and streaming PCM TTS playback (Int16 little-endian -> Float32 AudioBuffer).
+ */
+export class PcmStreamPlayer {
+  private ctx: AudioContext | null = null;
+  private gainNode: GainNode | null = null;
+  private nextStartTime = 0;
+  private activeSources = new Set<AudioBufferSourceNode>();
+  private drainResolvers: Array<() => void> = [];
+  private disposed = false;
+  private startedPlaying = false;
+  private rate = 1.0;
+  private volume = 1.0;
+  private onFirstAudio?: () => void;
+  private onIdle?: () => void;
+
+  constructor(opts?: {
+    rate?: number;
+    volume?: number;
+    onFirstAudio?: () => void;
+    onIdle?: () => void;
+  }) {
+    this.rate = Math.max(0.75, Math.min(1.5, opts?.rate ?? 1.0));
+    this.volume = Math.max(0, Math.min(1, opts?.volume ?? 1.0));
+    this.onFirstAudio = opts?.onFirstAudio;
+    this.onIdle = opts?.onIdle;
+  }
+
+  private ensureContext(): AudioContext | null {
+    if (this.disposed || typeof window === 'undefined') return null;
+    if (!this.ctx) {
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioContextClass) return null;
+      this.ctx = new AudioContextClass({ sampleRate: 24000 });
+      this.gainNode = this.ctx.createGain();
+      this.gainNode.gain.value = speakingMuted ? 0 : this.volume;
+      this.gainNode.connect(this.ctx.destination);
+      this.nextStartTime = this.ctx.currentTime;
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  setVolume(vol: number): void {
+    this.volume = Math.max(0, Math.min(1, vol));
+    if (this.gainNode) {
+      try {
+        this.gainNode.gain.value = speakingMuted ? 0 : this.volume;
+      } catch {}
+    }
+  }
+
+  setRate(rate: number): void {
+    this.rate = Math.max(0.75, Math.min(1.5, rate));
+  }
+
+  isPlaying(): boolean {
+    return this.activeSources.size > 0;
+  }
+
+  enqueueBase64(base64Pcm: string): void {
+    if (this.disposed || !base64Pcm) return;
+    try {
+      const binary = atob(base64Pcm);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      this.enqueueBytes(bytes);
+    } catch {}
+  }
+
+  enqueueBytes(pcmBytes: Uint8Array): void {
+    if (this.disposed || !pcmBytes || pcmBytes.byteLength < 2) return;
+    const ctx = this.ensureContext();
+    if (!ctx || !this.gainNode) return;
+
+    const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+    if (sampleCount <= 0) return;
+
+    const buffer = ctx.createBuffer(1, sampleCount, 24000);
+    const channelData = buffer.getChannelData(0);
+    const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+    for (let i = 0; i < sampleCount; i++) {
+      channelData[i] = view.getInt16(i * 2, true) / 32768;
+    }
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = this.rate;
+    source.connect(this.gainNode);
+
+    const now = ctx.currentTime;
+    if (this.nextStartTime < now + 0.015) {
+      this.nextStartTime = now + 0.02;
+    }
+    const startAt = this.nextStartTime;
+    const effectiveDuration = buffer.duration / Math.max(0.5, this.rate);
+    this.nextStartTime = startAt + effectiveDuration;
+
+    this.activeSources.add(source);
+    source.onended = () => {
+      this.activeSources.delete(source);
+      try {
+        source.disconnect();
+      } catch {}
+      if (this.activeSources.size === 0) {
+        const resolvers = this.drainResolvers.splice(0);
+        resolvers.forEach((r) => r());
+        if (!this.disposed) {
+          this.onIdle?.();
+        }
+      }
+    };
+
+    try {
+      source.start(startAt);
+      if (!this.startedPlaying) {
+        this.startedPlaying = true;
+        this.onFirstAudio?.();
+      }
+    } catch {
+      this.activeSources.delete(source);
+    }
+  }
+
+  async waitUntilDrained(): Promise<void> {
+    if (this.disposed || this.activeSources.size === 0) return;
+    await new Promise<void>((resolve) => {
+      this.drainResolvers.push(resolve);
+    });
+  }
+
+  interrupt(): void {
+    this.startedPlaying = false;
+    for (const source of Array.from(this.activeSources)) {
+      try {
+        source.onended = null;
+        source.stop();
+        source.disconnect();
+      } catch {}
+    }
+    this.activeSources.clear();
+    if (this.ctx) {
+      this.nextStartTime = this.ctx.currentTime;
+    }
+    const resolvers = this.drainResolvers.splice(0);
+    resolvers.forEach((r) => r());
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.interrupt();
+    if (this.gainNode) {
+      try {
+        this.gainNode.disconnect();
+      } catch {}
+      this.gainNode = null;
+    }
+    if (this.ctx) {
+      try {
+        void this.ctx.close();
+      } catch {}
+      this.ctx = null;
+    }
+  }
+}
+
+export function createLivePcmPlaybackQueue(opts?: {
+  rate?: number;
+  volume?: number;
+  onFirstAudio?: () => void;
+  onIdle?: () => void;
+}): PcmStreamPlayer {
+  stopSpeaking();
+  const player = new PcmStreamPlayer(opts);
+  currentPcmPlayer = player;
+  return player;
 }
 
 function cleanTextForSpeech(text: string): string {
@@ -418,6 +613,7 @@ async function playGeminiClip(
 
 /**
  * Human-sounding natural Gemini TTS voice — strictly preserves the selected voice, emotion, and style.
+ * Uses progressive raw 24kHz PCM streaming when supported so playback begins immediately on first audio chunk.
  * Never switches to a robotic device voice; surfaces explicit errors on failure.
  */
 async function speakWithGeminiVoice(params: {
@@ -440,7 +636,7 @@ async function speakWithGeminiVoice(params: {
 }): Promise<boolean> {
   const chunks = splitIntoSpeechChunks(params.text);
   if (chunks.length === 0) {
-    if (params.seq === params.seq && speechGenerationSeq === params.seq) params.onEnd?.();
+    if (speechGenerationSeq === params.seq) params.onEnd?.();
     return true;
   }
 
@@ -449,12 +645,49 @@ async function speakWithGeminiVoice(params: {
   ttsAbortController = controller;
 
   let firstRequestFired = false;
-  const generate = (chunk: string): Promise<Blob> => {
+  const fireFirstReq = () => {
     if (!firstRequestFired) {
       firstRequestFired = true;
       params.onFirstRequest?.();
     }
-    return synthesizeGeminiSpeechClip({
+  };
+
+  let started = false;
+  const onStartOnce = () => {
+    if (started) return;
+    started = true;
+    params.onStart?.();
+  };
+
+  const canUsePcmPlayer =
+    typeof window !== 'undefined' &&
+    Boolean(window.AudioContext || (window as any).webkitAudioContext);
+
+  const generateStreamOrClip = async (
+    chunk: string,
+    pcmPlayer: PcmStreamPlayer | null
+  ): Promise<{ streamedPcm: boolean; blob?: Blob }> => {
+    fireFirstReq();
+    if (pcmPlayer) {
+      return synthesizeGeminiSpeechStream({
+        text: chunk,
+        voiceIdentity: params.voiceIdentity,
+        voiceName,
+        customGeminiKey: params.apiKey,
+        stylePrompt: params.stylePrompt,
+        emotionStyle: params.emotionStyle,
+        personality: params.personality,
+        gfIntensity: params.gfIntensity,
+        languageHint: params.languageHint,
+        signal: controller.signal,
+        onPcmChunk: (bytes) => {
+          if (params.seq === speechGenerationSeq && !controller.signal.aborted) {
+            pcmPlayer.enqueueBytes(bytes);
+          }
+        }
+      });
+    }
+    const blob = await synthesizeGeminiSpeechClip({
       text: chunk,
       voiceIdentity: params.voiceIdentity,
       voiceName,
@@ -466,36 +699,58 @@ async function speakWithGeminiVoice(params: {
       languageHint: params.languageHint,
       signal: controller.signal
     });
+    return { streamedPcm: false, blob };
   };
 
-  let started = false;
-  const onStartOnce = () => {
-    if (started) return;
-    started = true;
-    params.onStart?.();
-  };
-
+  let activePcmPlayer: PcmStreamPlayer | null = null;
   try {
-    let nextBlobPromise: Promise<Blob> = generate(chunks[0]);
     for (let i = 0; i < chunks.length; i++) {
       if (params.seq !== speechGenerationSeq || controller.signal.aborted) return true;
-      const blob = await nextBlobPromise;
-      if (params.seq !== speechGenerationSeq || controller.signal.aborted) return true;
-      if (i + 1 < chunks.length) {
-        // Pre-fetch next chunk while current plays; bounded to 1 lookahead to avoid RPM spikes
-        nextBlobPromise = generate(chunks[i + 1]);
-        void nextBlobPromise.catch(() => {});
+      const pcmPlayer = canUsePcmPlayer
+        ? new PcmStreamPlayer({
+            rate: params.speechRate,
+            volume: params.volume,
+            onFirstAudio: () => {
+              if (params.seq === speechGenerationSeq) onStartOnce();
+            }
+          })
+        : null;
+      if (pcmPlayer) {
+        activePcmPlayer = pcmPlayer;
+        currentPcmPlayer = pcmPlayer;
       }
-      const result = await playGeminiClip(blob, params.seq, params.speechRate, params.volume, onStartOnce);
-      if (result === 'stopped') return true;
-      if (result === 'failed') {
-        throw new Error('Audio playback failed on this device. Tap the orb once to unlock audio.');
+
+      const outcome = await generateStreamOrClip(chunks[i], pcmPlayer);
+      if (params.seq !== speechGenerationSeq || controller.signal.aborted) {
+        pcmPlayer?.dispose();
+        return true;
+      }
+
+      if (outcome.streamedPcm && pcmPlayer) {
+        await pcmPlayer.waitUntilDrained();
+        pcmPlayer.dispose();
+        if (currentPcmPlayer === pcmPlayer) currentPcmPlayer = null;
+        activePcmPlayer = null;
+      } else {
+        pcmPlayer?.dispose();
+        if (currentPcmPlayer === pcmPlayer) currentPcmPlayer = null;
+        activePcmPlayer = null;
+        if (!outcome.blob) {
+          throw new Error('Gemini voice returned empty audio.');
+        }
+        const result = await playGeminiClip(outcome.blob, params.seq, params.speechRate, params.volume, onStartOnce);
+        if (result === 'stopped') return true;
+        if (result === 'failed') {
+          throw new Error('Audio playback failed on this device. Tap the orb once to unlock audio.');
+        }
       }
     }
 
     if (params.seq === speechGenerationSeq) params.onEnd?.();
     return true;
   } catch (err: any) {
+    activePcmPlayer?.dispose();
+    if (activePcmPlayer && currentPcmPlayer === activePcmPlayer) currentPcmPlayer = null;
     if (err?.name === 'AbortError' || params.seq !== speechGenerationSeq || controller.signal.aborted) {
       return true;
     }
@@ -521,7 +776,8 @@ export interface StreamingTtsSession {
 
 /**
  * Pipelined Streaming TTS Session:
- * Synthesizes Sentence 1+ via Gemini TTS using the selected voice & emotion profile.
+ * Synthesizes Sentence 1+ via Gemini TTS using progressive 24kHz PCM streaming (or WAV fallback)
+ * with the selected voice & emotion profile.
  * Strictly never switches mid-turn to a robotic device voice; stops cleanly and emits onError on failure.
  */
 export function createStreamingTtsSession(options: {
@@ -559,10 +815,7 @@ export function createStreamingTtsSession(options: {
   let detectedEmotion: EmotionStyleId = 'neutral';
   let latestCleanBuffer = '';
 
-  const chunkTasks: Array<{ text: string; promise: Promise<Blob> | null }> = [];
-  let playIdx = 0;
-  let inFlightSynth = 0;
-  const MAX_PREFETCH_CONCURRENCY = 1;
+  const chunkQueue: string[] = [];
   let playbackRunning = false;
   let playbackResolve: (() => void) | null = null;
   let playbackPromise: Promise<void> | null = null;
@@ -626,41 +879,10 @@ export function createStreamingTtsSession(options: {
     (options.voiceName || '').split(/[\s(]/)[0] ||
     (options.voiceIdentity === 'male' ? 'Fenrir' : 'Kore');
 
-  const pumpSynthQueue = () => {
-    if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted || terminalCalled) return;
-    // Start synthesis for active chunk and at most 1 lookahead chunk to avoid TTS 429 spikes
-    for (let i = playIdx; i < chunkTasks.length && inFlightSynth < MAX_PREFETCH_CONCURRENCY; i++) {
-      const task = chunkTasks[i];
-      if (!task.promise) {
-        const meta = buildStyleForChunk(task.text);
-        inFlightSynth += 1;
-        fireFirstRequestOnce();
-        const p = synthesizeGeminiSpeechClip({
-          text: task.text,
-          voiceIdentity: options.voiceIdentity,
-          voiceName,
-          customGeminiKey: geminiKey,
-          stylePrompt: meta.stylePrompt,
-          emotionStyle: meta.emotion,
-          personality,
-          gfIntensity,
-          languageHint: meta.lang,
-          signal: controller.signal
-        }).finally(() => {
-          inFlightSynth = Math.max(0, inFlightSynth - 1);
-          pumpSynthQueue();
-        });
-        void p.catch(() => {});
-        task.promise = p;
-      }
-    }
-  };
-
   const enqueueChunk = (chunkText: string) => {
     const cleanedChunk = cleanTextForSpeech(chunkText);
     if (!cleanedChunk || cancelled || seq !== speechGenerationSeq || terminalCalled) return;
-    chunkTasks.push({ text: cleanedChunk, promise: null });
-    pumpSynthQueue();
+    chunkQueue.push(cleanedChunk);
     if (!playbackRunning) {
       startPlaybackLoop();
     }
@@ -669,36 +891,90 @@ export function createStreamingTtsSession(options: {
   const startPlaybackLoop = () => {
     if (playbackRunning) return;
     playbackRunning = true;
+    const canUsePcmPlayer =
+      typeof window !== 'undefined' &&
+      Boolean(window.AudioContext || (window as any).webkitAudioContext);
+
     playbackPromise = new Promise<void>((resolve) => {
       playbackResolve = resolve;
       void (async () => {
+        const pcmPlayer = canUsePcmPlayer
+          ? new PcmStreamPlayer({
+              rate: safeRate,
+              volume: safeVolume,
+              onFirstAudio: fireStartOnce
+            })
+          : null;
+        if (pcmPlayer) currentPcmPlayer = pcmPlayer;
+
         try {
+          let cursor = 0;
           while (true) {
             if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
-            if (playIdx >= chunkTasks.length) {
+            if (cursor >= chunkQueue.length) {
               if (finishedPushing) break;
-              await new Promise((r) => setTimeout(r, 30));
+              await new Promise((r) => setTimeout(r, 25));
               continue;
             }
 
-            pumpSynthQueue();
-            const task = chunkTasks[playIdx];
-            if (!task.promise) {
-              await new Promise((r) => setTimeout(r, 20));
-              continue;
-            }
-            const blob = await task.promise;
-            if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
+            const chunkText = chunkQueue[cursor];
+            cursor += 1;
+            const meta = buildStyleForChunk(chunkText);
+            fireFirstRequestOnce();
 
-            const res = await playGeminiClip(blob, seq, safeRate, safeVolume, fireStartOnce);
-            if (res === 'stopped') break;
-            if (res === 'failed') {
-              throw new Error('Audio playback was blocked or failed. Tap once to continue.');
+            if (pcmPlayer) {
+              const streamRes = await synthesizeGeminiSpeechStream({
+                text: chunkText,
+                voiceIdentity: options.voiceIdentity,
+                voiceName,
+                customGeminiKey: geminiKey,
+                stylePrompt: meta.stylePrompt,
+                emotionStyle: meta.emotion,
+                personality,
+                gfIntensity,
+                languageHint: meta.lang,
+                signal: controller.signal,
+                onPcmChunk: (bytes) => {
+                  if (!cancelled && seq === speechGenerationSeq && !controller.signal.aborted) {
+                    pcmPlayer.enqueueBytes(bytes);
+                  }
+                }
+              });
+              if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
+              if (!streamRes.streamedPcm) {
+                if (!streamRes.blob) throw new Error('Gemini voice returned empty audio.');
+                await pcmPlayer.waitUntilDrained();
+                const res = await playGeminiClip(streamRes.blob, seq, safeRate, safeVolume, fireStartOnce);
+                if (res === 'stopped') break;
+                if (res === 'failed') {
+                  throw new Error('Audio playback was blocked or failed. Tap once to continue.');
+                }
+              }
+            } else {
+              const blob = await synthesizeGeminiSpeechClip({
+                text: chunkText,
+                voiceIdentity: options.voiceIdentity,
+                voiceName,
+                customGeminiKey: geminiKey,
+                stylePrompt: meta.stylePrompt,
+                emotionStyle: meta.emotion,
+                personality,
+                gfIntensity,
+                languageHint: meta.lang,
+                signal: controller.signal
+              });
+              if (cancelled || seq !== speechGenerationSeq || controller.signal.aborted) break;
+              const res = await playGeminiClip(blob, seq, safeRate, safeVolume, fireStartOnce);
+              if (res === 'stopped') break;
+              if (res === 'failed') {
+                throw new Error('Audio playback was blocked or failed. Tap once to continue.');
+              }
             }
-            playIdx += 1;
-            pumpSynthQueue();
           }
 
+          if (pcmPlayer && !cancelled && seq === speechGenerationSeq && !controller.signal.aborted) {
+            await pcmPlayer.waitUntilDrained();
+          }
           playbackRunning = false;
           fireEndOnce();
         } catch (err: any) {
@@ -709,6 +985,8 @@ export function createStreamingTtsSession(options: {
             fireErrorOnce(err);
           }
         } finally {
+          pcmPlayer?.dispose();
+          if (pcmPlayer && currentPcmPlayer === pcmPlayer) currentPcmPlayer = null;
           resolve();
         }
       })();
@@ -743,7 +1021,7 @@ export function createStreamingTtsSession(options: {
       }
 
       // If first chunk runs long without sentence punctuation, split cleanly at a clause break >= 58 chars
-      if (chunkTasks.length === 0 && uncommitted.length >= 58) {
+      if (chunkQueue.length === 0 && uncommitted.length >= 58) {
         const clauseMatch = uncommitted.slice(0, 115).match(/^(.{26,95}[,;:\u2014-])\s+/);
         if (clauseMatch) {
           const endIdx = clauseMatch[0].length;
@@ -774,7 +1052,7 @@ export function createStreamingTtsSession(options: {
       }
 
       // No pipelined chunks yet: run standard speakText Gemini voice flow
-      if (chunkTasks.length === 0) {
+      if (chunkQueue.length === 0) {
         await speakText({
           text: fullClean,
           voiceIdentity: options.voiceIdentity,

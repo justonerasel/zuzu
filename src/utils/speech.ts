@@ -1,6 +1,7 @@
 import { RecognitionLanguage } from '../types';
 import { getNativeZuzuPlugin } from './permission';
 import { transcribeAudioWithGemini } from './apiConfig';
+import { stopSpeaking } from './audio';
 
 export interface VoiceCaptureOptions {
   language: RecognitionLanguage;
@@ -19,11 +20,38 @@ export interface VoiceCaptureController {
 }
 
 let activeCaptureCancelFn: (() => void) | null = null;
+let activeFallbackAudioCtx: AudioContext | null = null;
+let activeFallbackStream: MediaStream | null = null;
 let globalSpeechSeq = 0;
+let captureBusy = false;
+let lastTeardownPromise: Promise<void> = Promise.resolve();
+
+export function isVoiceCaptureActive(): boolean {
+  return captureBusy || activeCaptureCancelFn !== null;
+}
+
+function releaseFallbackHardware(): void {
+  if (activeFallbackAudioCtx) {
+    try {
+      void activeFallbackAudioCtx.close();
+    } catch {}
+    activeFallbackAudioCtx = null;
+  }
+  if (activeFallbackStream) {
+    activeFallbackStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {}
+    });
+    activeFallbackStream = null;
+  }
+}
 
 /** Guarantees any active mic capture, SpeechRecognizer, or AudioRecord session is immediately torn down. */
 export function forceCancelAllVoiceCapture(): void {
   globalSpeechSeq += 1;
+  const hadActive = captureBusy || activeCaptureCancelFn !== null;
+  captureBusy = false;
   if (activeCaptureCancelFn) {
     const fn = activeCaptureCancelFn;
     activeCaptureCancelFn = null;
@@ -31,14 +59,23 @@ export function forceCancelAllVoiceCapture(): void {
       fn();
     } catch {}
   }
+  releaseFallbackHardware();
   const nativePlugin = getNativeZuzuPlugin();
   if (nativePlugin) {
+    const cancels: Promise<unknown>[] = [];
     try {
-      nativePlugin.cancelNativeSpeech?.().catch(() => {});
+      const p1 = nativePlugin.cancelNativeSpeech?.();
+      if (p1 && typeof p1.then === 'function') cancels.push(p1.catch(() => {}));
     } catch {}
     try {
-      nativePlugin.stopNativeAudioCapture?.().catch(() => {});
+      const p2 = nativePlugin.stopNativeAudioCapture?.();
+      if (p2 && typeof p2.then === 'function') cancels.push(p2.catch(() => {}));
     } catch {}
+    if (cancels.length > 0 || hadActive) {
+      lastTeardownPromise = Promise.all(cancels)
+        .then(() => new Promise<void>((r) => setTimeout(r, 85)))
+        .catch(() => {});
+    }
   }
   emitMicLevel(0);
 }
@@ -143,6 +180,7 @@ async function startCloudAudioRecordingFallback(params: {
         ? new MediaRecorder(stream, { mimeType })
         : new MediaRecorder(stream);
 
+      activeFallbackStream = stream;
       const chunks: BlobPart[] = [];
       let stopped = false;
       let maxTimer: ReturnType<typeof setTimeout> | null = null;
@@ -154,7 +192,12 @@ async function startCloudAudioRecordingFallback(params: {
         emitMicLevel(0);
         if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
         if (vadTimer) { clearInterval(vadTimer); vadTimer = null; }
-        if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
+        if (audioCtx) {
+          if (activeFallbackAudioCtx === audioCtx) activeFallbackAudioCtx = null;
+          try { audioCtx.close(); } catch {}
+          audioCtx = null;
+        }
+        if (activeFallbackStream === stream) activeFallbackStream = null;
         stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
       };
 
@@ -209,6 +252,7 @@ async function startCloudAudioRecordingFallback(params: {
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioCtx) {
           audioCtx = new AudioCtx();
+          activeFallbackAudioCtx = audioCtx;
           const src = audioCtx.createMediaStreamSource(stream);
           const analyser = audioCtx.createAnalyser();
           analyser.fftSize = 512;
@@ -383,15 +427,20 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     onError
   } = options;
 
-  // Cancel any prior lingering capture session cleanly before starting a new one
-  if (activeCaptureCancelFn) {
-    try {
-      activeCaptureCancelFn();
-    } catch {}
-    activeCaptureCancelFn = null;
+  // Stop any active TTS playback & prior mic capture so AudioRecord / MediaRecorder / SpeechRecognizer never contend
+  stopSpeaking();
+  if (activeCaptureCancelFn || captureBusy) {
+    forceCancelAllVoiceCapture();
   }
 
   const seq = ++globalSpeechSeq;
+  captureBusy = true;
+  try {
+    await lastTeardownPromise;
+  } catch {}
+  if (seq !== globalSpeechSeq) {
+    return { stop: () => {}, cancel: () => {} };
+  }
   const resolvedLang = resolveRecognitionLanguage(language);
   const nativePlugin = getNativeZuzuPlugin();
 
@@ -420,7 +469,10 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
   const finishOnce = (text: string) => {
     if (completed || isStale()) return;
     completed = true;
-    if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+    if (seq === globalSpeechSeq) {
+      activeCaptureCancelFn = null;
+      captureBusy = false;
+    }
     const clean = text.trim();
     if (clean.length > 0) {
       onResult(clean);
@@ -467,7 +519,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
       },
       cancel: () => {
         cancelled = true;
-        if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+        if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
         cleanupNativeListeners();
         if (fallbackController) {
           fallbackController.cancel();
@@ -506,12 +558,12 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
         },
         onPermissionDenied: () => {
           completed = true;
-          if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+          if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
           onPermissionDenied?.();
         },
         onError: (fbErr) => {
           completed = true;
-          if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+          if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
           onError?.(fbErr);
         },
         isCancelled: isStale
@@ -597,7 +649,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
 
             if (/permission/i.test(msg) || errCode === 9) {
               completed = true;
-              if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+              if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
               onPermissionDenied?.();
               return;
             }
@@ -607,7 +659,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
             }
 
             completed = true;
-            if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+            if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
             if (msg === 'no-speech' || msg === 'no-match' || errCode === 6 || errCode === 7) {
               onEmptyEnd?.();
             } else {
@@ -642,7 +694,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
       const errCode = String(nativeErr?.code || nativeErr?.message || '');
       if (/PERMISSION_DENIED/i.test(errCode)) {
         completed = true;
-        if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+        if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
         onPermissionDenied?.();
         return { stop: () => {}, cancel: () => {} };
       }
@@ -651,7 +703,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
         return controller;
       }
       completed = true;
-      if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+      if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
       onError?.(nativeErr?.message || 'Failed to start Android SpeechRecognizer.');
       return { stop: () => {}, cancel: () => {} };
     }
@@ -682,12 +734,12 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
         },
         onPermissionDenied: () => {
           completed = true;
-          if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+          if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
           onPermissionDenied?.();
         },
         onError: (fbErr) => {
           completed = true;
-          if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+          if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
           onError?.(fbErr);
         },
         isCancelled: isStale
@@ -700,7 +752,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
       }
       return fallbackController;
     }
-    if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+    if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
     onError?.('Speech recognition is not supported on this device/browser.');
     return { stop: () => {}, cancel: () => {} };
   }
@@ -722,7 +774,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     },
     cancel: () => {
       cancelled = true;
-      if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+      if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
       if (fallbackController) {
         fallbackController.cancel();
         return;
@@ -758,7 +810,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
     const err = event?.error || '';
     if (err === 'not-allowed' || err === 'service-not-allowed') {
       completed = true;
-      if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+      if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
       onPermissionDenied?.();
       return;
     }
@@ -768,7 +820,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
       return;
     }
     completed = true;
-    if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+    if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
     if (err === 'no-speech' || err === 'no-match' || err === 'aborted') {
       onEmptyEnd?.();
     } else if (err === 'audio-capture') {
@@ -792,7 +844,7 @@ export async function startVoiceCapture(options: VoiceCaptureOptions): Promise<V
   try {
     recognition.start();
   } catch (startErr: any) {
-    if (seq === globalSpeechSeq) activeCaptureCancelFn = null;
+    if (seq === globalSpeechSeq) { activeCaptureCancelFn = null; captureBusy = false; }
     onError?.(startErr?.message || 'Failed to start microphone recognition.');
   }
 

@@ -113,6 +113,10 @@ import {
   resolveSupportedLanguageInfo,
   setSessionLanguageOverride
 } from '../utils/conversationEngine';
+import {
+  subscribeVoiceConnectionDiagnostics,
+  type VoiceSessionConnectionDiagnostics
+} from '../utils/voiceDiagnostics';
 import { THEME_PRESETS, isValidHexColor, getThemeDetails } from '../utils/theme';
 import { User as FirebaseAuthUser } from 'firebase/auth';
 import {
@@ -488,6 +492,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [geminiLatencyMs, setGeminiLatencyMs] = useState<number | null>(null);
   const [geminiLatencyReport, setGeminiLatencyReport] = useState<GeminiLatencyAndConnectionReport | null>(null);
   const [geminiValidation, setGeminiValidation] = useState<'idle' | 'validating' | 'valid' | 'failed'>('idle');
+  const [voiceConnDiag, setVoiceConnDiag] = useState<VoiceSessionConnectionDiagnostics | null>(null);
+
+  useEffect(() => {
+    return subscribeVoiceConnectionDiagnostics(setVoiceConnDiag);
+  }, []);
 
   useEffect(() => {
     setGeminiKeyInput(settings.customGeminiApiKey || '');
@@ -1877,7 +1886,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </div>
                         </div>
                         <div className="p-2 rounded-lg bg-white border border-slate-200/80">
-                          <div className="text-[10px] text-slate-500">Live API ({geminiLatencyReport.liveModel || 'gemini-3.8-live'})</div>
+                          <div className="text-[10px] text-slate-500">Live API ({geminiLatencyReport.liveModel || 'gemini-4-live'})</div>
                           <div className={`font-mono font-bold ${geminiLatencyReport.liveApiOk ? 'text-emerald-700' : 'text-amber-700'}`}>
                             {geminiLatencyReport.liveApiOk
                               ? `Ready (${geminiLatencyReport.liveLatencyMs ?? 0} ms)`
@@ -1885,6 +1894,81 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </div>
                         </div>
                       </div>
+                    </div>
+                  )}
+
+                  {/* Honest Voice Session Connection & Latency Diagnostics */}
+                  {voiceConnDiag && (
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold text-slate-700 uppercase tracking-wider">
+                          Voice Session Diagnostics
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                            voiceConnDiag.status === 'connected'
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                              : voiceConnDiag.status === 'connecting' || voiceConnDiag.status === 'reconnecting'
+                              ? 'bg-blue-100 text-blue-800 border-blue-300'
+                              : voiceConnDiag.status === 'quota_limited'
+                              ? 'bg-amber-100 text-amber-800 border-amber-300'
+                              : voiceConnDiag.status === 'error'
+                              ? 'bg-rose-100 text-rose-800 border-rose-300'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {voiceConnDiag.status === 'connected'
+                            ? 'Connected'
+                            : voiceConnDiag.status === 'connecting'
+                            ? 'Connecting...'
+                            : voiceConnDiag.status === 'reconnecting'
+                            ? 'Reconnecting...'
+                            : voiceConnDiag.status === 'quota_limited'
+                            ? 'Quota Limited (429)'
+                            : voiceConnDiag.status === 'error'
+                            ? 'Error'
+                            : 'Disconnected'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[10px]">
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-slate-500">Transport / Resumption</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {voiceConnDiag.mode === 'live_ws'
+                              ? 'Live WebSocket'
+                              : voiceConnDiag.mode === 'streaming_pipeline'
+                              ? 'Streaming PCM'
+                              : 'Idle'}{' '}
+                            • {voiceConnDiag.resumptionHandlePresent ? 'Resumable' : 'Standard'}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-slate-500">API / TTS Latency</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {typeof voiceConnDiag.apiResponseMs === 'number' ? `${voiceConnDiag.apiResponseMs}ms` : '—'} /{' '}
+                            {typeof voiceConnDiag.ttsTimeMs === 'number' ? `${voiceConnDiag.ttsTimeMs}ms` : '—'}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-slate-500">Reconnects / GoAway</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {voiceConnDiag.reconnectCount} / {voiceConnDiag.goAwayCount}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white border border-slate-200/80">
+                          <div className="text-slate-500">Error / WS Code</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {voiceConnDiag.lastErrorCode ?? voiceConnDiag.wsCloseCode ?? 'None'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {voiceConnDiag.disconnectReason && (
+                        <div className="text-[10px] text-slate-600 font-mono break-words bg-white px-2.5 py-1.5 rounded-lg border border-slate-200/70">
+                          {voiceConnDiag.disconnectReason}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
