@@ -136,6 +136,33 @@ function captureFromWebVideo(): string | null {
   return rawBase64;
 }
 
+async function ensureNativeWatchers(nativePlugin: any): Promise<void> {
+  if (!nativePlugin) return;
+  if (!nativeListenerHandle && typeof nativePlugin.addListener === 'function') {
+    try {
+      nativeListenerHandle = await nativePlugin.addListener('screenShareStateChanged', (payload: any) => {
+        const active = Boolean(payload?.active);
+        if (!active) {
+          clearNativeWatchers();
+          resetSnapshot(null);
+        } else {
+          snapshot.isSharing = true;
+          snapshot.source = 'native';
+          snapshot.error = null;
+          emitSnapshot();
+        }
+      });
+    } catch {}
+  }
+  if (!nativePollTimer) {
+    nativePollTimer = setInterval(() => {
+      if (snapshot.isSharing && snapshot.source === 'native') {
+        void pollNativeFrameOnce();
+      }
+    }, 1200);
+  }
+}
+
 async function pollNativeFrameOnce(): Promise<string | null> {
   const nativePlugin = getNativeZuzuPlugin();
   if (!nativePlugin?.captureScreenShareFrame) return null;
@@ -146,14 +173,22 @@ async function pollNativeFrameOnce(): Promise<string | null> {
       resetSnapshot(null);
       return null;
     }
-    if (typeof res.base64 === 'string' && res.base64.length > 32) {
-      snapshot.latestFrameBase64 = res.base64;
+    snapshot.isSharing = true;
+    snapshot.source = 'native';
+    const rawFrame =
+      typeof res.frameBase64 === 'string' && res.frameBase64.length > 32
+        ? res.frameBase64
+        : typeof res.base64 === 'string' && res.base64.length > 32
+        ? res.base64
+        : '';
+    if (rawFrame) {
+      snapshot.latestFrameBase64 = rawFrame;
       snapshot.width = Number(res.width || snapshot.width || 0);
       snapshot.height = Number(res.height || snapshot.height || 0);
-      snapshot.lastUpdatedAt = Number(res.capturedAt || Date.now());
+      snapshot.lastUpdatedAt = Number(res.timestampMs || res.capturedAt || Date.now());
       snapshot.error = null;
       emitSnapshot();
-      return res.base64;
+      return rawFrame;
     }
     return snapshot.latestFrameBase64;
   } catch {
@@ -175,6 +210,7 @@ export async function syncNativeScreenShareStatus(): Promise<ScreenShareSnapshot
       if (typeof status.width === 'number') snapshot.width = status.width;
       if (typeof status.height === 'number') snapshot.height = status.height;
       emitSnapshot();
+      await ensureNativeWatchers(nativePlugin);
       void pollNativeFrameOnce();
     } else if (snapshot.source === 'native') {
       clearNativeWatchers();
@@ -198,38 +234,32 @@ export async function startScreenShare(): Promise<{
     clearWebCapture();
     clearNativeWatchers();
 
-    if (typeof nativePlugin.addListener === 'function') {
-      try {
-        nativeListenerHandle = await nativePlugin.addListener('screenShareStateChanged', (payload: any) => {
-          const active = Boolean(payload?.active);
-          if (!active) {
-            clearNativeWatchers();
-            resetSnapshot(null);
-          } else {
-            snapshot.isSharing = true;
-            snapshot.source = 'native';
-            snapshot.error = null;
-            emitSnapshot();
-          }
-        });
-      } catch {}
-    }
+    await ensureNativeWatchers(nativePlugin);
 
     try {
       const res = await nativePlugin.startScreenShare();
-      if (res?.started) {
+      const isStarted = Boolean(res?.started || res?.active || res?.granted);
+      if (isStarted) {
         snapshot.isSharing = true;
         snapshot.source = 'native';
         snapshot.error = null;
+        const initialFrame =
+          typeof res?.frameBase64 === 'string' && res.frameBase64.length > 32
+            ? res.frameBase64
+            : typeof res?.base64 === 'string' && res.base64.length > 32
+            ? res.base64
+            : '';
+        if (initialFrame) {
+          snapshot.latestFrameBase64 = initialFrame;
+          snapshot.width = Number(res?.width || snapshot.width || 0);
+          snapshot.height = Number(res?.height || snapshot.height || 0);
+          snapshot.lastUpdatedAt = Number(res?.timestampMs || res?.capturedAt || Date.now());
+        }
         emitSnapshot();
 
         // Capture an initial frame quickly, then keep a light preview heartbeat
         setTimeout(() => void pollNativeFrameOnce(), 350);
-        nativePollTimer = setInterval(() => {
-          if (snapshot.isSharing && snapshot.source === 'native') {
-            void pollNativeFrameOnce();
-          }
-        }, 1200);
+        await ensureNativeWatchers(nativePlugin);
 
         return {
           started: true,
@@ -238,7 +268,7 @@ export async function startScreenShare(): Promise<{
         };
       }
       clearNativeWatchers();
-      const msg = String(res?.message || 'Screen sharing permission was declined.');
+      const msg = String(res?.message || res?.reason || 'Screen sharing permission was declined.');
       resetSnapshot(msg);
       return { started: false, source: null, message: msg };
     } catch (err: any) {

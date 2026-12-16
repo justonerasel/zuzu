@@ -31,6 +31,14 @@ public class ZuzuAutomationPlugin extends Plugin {
         instance = this;
     }
 
+    @Override
+    protected void handleOnDestroy() {
+        if (instance == this) {
+            instance = null;
+        }
+        super.handleOnDestroy();
+    }
+
     /** Called by the notification listener when a new notification arrives. */
     public static void emitNotification(ZuzuNotificationListener.NotifItem item) {
         ZuzuAutomationPlugin p = instance;
@@ -67,9 +75,9 @@ public class ZuzuAutomationPlugin extends Plugin {
     public void getAutomationStatus(PluginCall call) {
         Context ctx = getContext();
         JSObject ret = new JSObject();
-        ret.put("accessibilityEnabled", isAccessibilityEnabledInSettings(ctx));
+        ret.put("accessibilityEnabled", ctx != null && isAccessibilityEnabledInSettings(ctx));
         ret.put("accessibilityConnected", ZuzuAccessibilityService.isConnected());
-        ret.put("notificationListenerEnabled", isListenerEnabled(ctx));
+        ret.put("notificationListenerEnabled", ctx != null && isListenerEnabled(ctx));
         call.resolve(ret);
     }
 
@@ -85,9 +93,14 @@ public class ZuzuAutomationPlugin extends Plugin {
 
     private void openSettings(PluginCall call, String action) {
         try {
+            Context ctx = getContext();
+            if (ctx == null) {
+                call.reject("Android Context unavailable.");
+                return;
+            }
             Intent intent = new Intent(action);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+            ctx.startActivity(intent);
             JSObject ret = new JSObject();
             ret.put("opened", true);
             call.resolve(ret);
@@ -147,7 +160,9 @@ public class ZuzuAutomationPlugin extends Plugin {
         if (s == null) return;
         Double x = call.getDouble("x", 0.0);
         Double y = call.getDouble("y", 0.0);
-        resolveBool(call, s.tapAt(x.floatValue(), y.floatValue()));
+        float fx = x != null ? x.floatValue() : 0f;
+        float fy = y != null ? y.floatValue() : 0f;
+        resolveBool(call, s.tapAt(fx, fy));
     }
 
     @PluginMethod

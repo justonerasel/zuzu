@@ -372,7 +372,9 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
     private void muteSystemChimeBriefly() {
         try {
-            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            Context ctx = getContext();
+            if (ctx == null) return;
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
             mainHandler.removeCallbacks(restoreSpeechMuteRunnable);
             if (!systemBeepMutedForSpeech) {
@@ -398,7 +400,9 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     private void restoreSystemChimeMuteIfNeeded() {
         if (!systemBeepMutedForSpeech) return;
         try {
-            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            Context ctx = getContext();
+            if (ctx == null) return;
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
             if (am != null) {
                 if (!prevNotificationMuted) {
                     am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0);
@@ -2033,24 +2037,32 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     @PluginMethod
     public void startScreenShare(PluginCall call) {
         if (ZuzuScreenShareService.isSharingActive) {
+            String frame = ZuzuScreenShareService.getLatestFrameBase64();
+            long ts = ZuzuScreenShareService.getLatestFrameTimestampMs();
             JSObject ret = new JSObject();
+            ret.put("started", true);
             ret.put("active", true);
             ret.put("granted", true);
             ret.put("width", ZuzuScreenShareService.getCaptureWidth());
             ret.put("height", ZuzuScreenShareService.getCaptureHeight());
-            ret.put("frameBase64", ZuzuScreenShareService.getLatestFrameBase64());
+            ret.put("frameBase64", frame);
+            ret.put("base64", frame);
+            ret.put("timestampMs", ts);
+            ret.put("capturedAt", ts);
+            ret.put("message", "Screen sharing is now active.");
             call.resolve(ret);
             return;
         }
 
         Activity activity = getActivity();
-        if (activity == null || activity.isFinishing()) {
+        Context ctx = getContext();
+        if (activity == null || activity.isFinishing() || ctx == null) {
             call.reject("Android Activity unavailable to request screen sharing.", "UNAVAILABLE");
             return;
         }
 
         MediaProjectionManager projectionManager =
-                (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                (MediaProjectionManager) ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (projectionManager == null) {
             call.reject("Screen capture service (MediaProjection) is not supported on this device.", "UNSUPPORTED");
             return;
@@ -2074,29 +2086,53 @@ public class ZuzuNativeBridgePlugin extends Plugin {
 
         if (result == null || result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
             JSObject ret = new JSObject();
+            ret.put("started", false);
             ret.put("active", false);
             ret.put("granted", false);
             ret.put("reason", "Screen share permission was cancelled.");
+            ret.put("message", "Screen share permission was cancelled.");
             targetCall.resolve(ret);
             return;
         }
 
+        Context ctx = getContext();
+        if (ctx == null) {
+            targetCall.reject("Android Context unavailable while starting Screen Share.", "UNAVAILABLE");
+            return;
+        }
+
         try {
-            Intent serviceIntent = new Intent(getContext(), ZuzuScreenShareService.class);
+            Intent serviceIntent = new Intent(ctx, ZuzuScreenShareService.class);
             serviceIntent.setAction(ZuzuScreenShareService.ACTION_START);
             serviceIntent.putExtra("resultCode", result.getResultCode());
             serviceIntent.putExtra("resultData", result.getData());
-            ContextCompat.startForegroundService(getContext(), serviceIntent);
+            ContextCompat.startForegroundService(ctx, serviceIntent);
 
-            mainHandler.postDelayed(() -> {
+            Runnable resolveShareStatus = () -> {
+                boolean active = ZuzuScreenShareService.isSharingActive;
+                String frame = ZuzuScreenShareService.getLatestFrameBase64();
+                long ts = ZuzuScreenShareService.getLatestFrameTimestampMs();
                 JSObject ret = new JSObject();
-                ret.put("active", ZuzuScreenShareService.isSharingActive);
+                ret.put("started", active);
+                ret.put("active", active);
                 ret.put("granted", true);
                 ret.put("width", ZuzuScreenShareService.getCaptureWidth());
                 ret.put("height", ZuzuScreenShareService.getCaptureHeight());
-                ret.put("frameBase64", ZuzuScreenShareService.getLatestFrameBase64());
+                ret.put("frameBase64", frame);
+                ret.put("base64", frame);
+                ret.put("timestampMs", ts);
+                ret.put("capturedAt", ts);
+                ret.put("message", active ? "Screen sharing is now active." : "Screen sharing did not become active.");
                 targetCall.resolve(ret);
-            }, 300);
+            };
+
+            mainHandler.postDelayed(() -> {
+                if (ZuzuScreenShareService.isSharingActive) {
+                    resolveShareStatus.run();
+                } else {
+                    mainHandler.postDelayed(resolveShareStatus, 350);
+                }
+            }, 320);
         } catch (Exception e) {
             targetCall.reject("Failed to start Screen Share service: " + e.getMessage(), "SCREEN_SHARE_START_ERROR");
         }
@@ -2114,24 +2150,30 @@ public class ZuzuNativeBridgePlugin extends Plugin {
     @PluginMethod
     public void getScreenShareStatus(PluginCall call) {
         String frame = ZuzuScreenShareService.getLatestFrameBase64();
+        long ts = ZuzuScreenShareService.getLatestFrameTimestampMs();
         JSObject ret = new JSObject();
         ret.put("active", ZuzuScreenShareService.isSharingActive);
         ret.put("width", ZuzuScreenShareService.getCaptureWidth());
         ret.put("height", ZuzuScreenShareService.getCaptureHeight());
         ret.put("hasFrame", frame != null && !frame.isEmpty());
-        ret.put("timestampMs", ZuzuScreenShareService.getLatestFrameTimestampMs());
+        ret.put("timestampMs", ts);
+        ret.put("capturedAt", ts);
         call.resolve(ret);
     }
 
     @PluginMethod
     public void captureScreenShareFrame(PluginCall call) {
         String frame = ZuzuScreenShareService.getLatestFrameBase64();
+        String safeFrame = frame != null ? frame : "";
+        long ts = ZuzuScreenShareService.getLatestFrameTimestampMs();
         JSObject ret = new JSObject();
         ret.put("active", ZuzuScreenShareService.isSharingActive);
-        ret.put("frameBase64", frame != null ? frame : "");
+        ret.put("frameBase64", safeFrame);
+        ret.put("base64", safeFrame);
         ret.put("width", ZuzuScreenShareService.getCaptureWidth());
         ret.put("height", ZuzuScreenShareService.getCaptureHeight());
-        ret.put("timestampMs", ZuzuScreenShareService.getLatestFrameTimestampMs());
+        ret.put("timestampMs", ts);
+        ret.put("capturedAt", ts);
         call.resolve(ret);
     }
 

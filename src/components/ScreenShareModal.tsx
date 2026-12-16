@@ -140,13 +140,19 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
 
       if (!shouldSkipBackend(Boolean(settings.customGeminiApiKey))) {
         try {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (settings.customGeminiApiKey) {
+            headers['x-custom-gemini-key'] = settings.customGeminiApiKey;
+          }
           const res = await apiFetch('/api/analyze-screen', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({
               imageBase64: freshFrame,
               mimeType: 'image/jpeg',
               prompt: promptText,
+              query: promptText,
+              language: settings.recognitionLanguage || 'en-US',
               personality: settings.activePersonality,
               customGeminiKey: settings.customGeminiApiKey,
               appVersion: APP_VERSION
@@ -154,8 +160,9 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({
           });
           if (res.ok) {
             const data = await res.json();
-            if (data?.text) {
-              resultText = String(data.text);
+            const serverReply = data?.text || data?.analysis;
+            if (serverReply) {
+              resultText = String(serverReply);
             }
           }
         } catch {}

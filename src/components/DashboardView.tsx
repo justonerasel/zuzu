@@ -159,6 +159,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   useEffect(() => {
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.hidden) {
+        const hadCapture = Boolean(captureControllerRef.current || continuousRestartTimerRef.current);
         if (continuousRestartTimerRef.current) {
           clearTimeout(continuousRestartTimerRef.current);
           continuousRestartTimerRef.current = null;
@@ -169,7 +170,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         }
         forceCancelAllVoiceCapture();
         setOrbState((prev) => (prev === 'listening' ? 'idle' : prev));
-        if (captureControllerRef.current === null) {
+        if (hadCapture) {
+          setIsVoiceActive(false);
           setStatusText('PAUSED IN BACKGROUND • TAP TO RESUME');
         }
       }

@@ -320,7 +320,8 @@ async function run() {
       false
     );
     assert.equal(storage.getUploadedFilesMeta()[0].name, 'userA_doc.png');
-    assert.equal(storage.getAppSettings().customGeminiApiKey, 'AIzaUserAKey123');
+    assert.equal(storage.getAppSettings().userNickname, 'UserA');
+    assert.equal(storage.getAppSettings().customGeminiApiKey, '');
     assert.equal(assistantStore.getNotesList()[0].text, 'User A Private Note');
     assert.equal(assistantStore.getRemindersList()[0].title, 'User A Private Reminder');
   });

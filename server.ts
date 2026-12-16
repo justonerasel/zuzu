@@ -1508,8 +1508,12 @@ app.post('/api/generate-caption', async (req, res) => {
 // Endpoint: Multimodal Screen Reading & Analysis
 app.post('/api/analyze-screen', async (req, res) => {
   try {
-    const { imageBase64, query, language = 'en-US' } = req.body;
-    const effectiveGeminiKey = getEffectiveGeminiKey(req.headers['x-custom-gemini-key'] as string);
+    const { imageBase64, query, prompt, customGeminiKey, language = 'en-US' } = req.body;
+    const effectiveGeminiKey = getEffectiveGeminiKey(
+      (typeof customGeminiKey === 'string' && customGeminiKey.trim())
+        ? customGeminiKey
+        : (req.headers['x-custom-gemini-key'] as string)
+    );
 
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       return res.status(400).json({ error: 'Valid screen imageBase64 is required.' });
@@ -1520,7 +1524,8 @@ app.post('/api/analyze-screen', async (req, res) => {
     const isBengaliScreen =
       screenLangInfo.ttsLocale.toLowerCase().startsWith('bn') ||
       screenLangInfo.code.toLowerCase().startsWith('bn');
-    const userPrompt = query || (isBengaliScreen
+    const userQuestion = (typeof prompt === 'string' && prompt.trim()) || (typeof query === 'string' && query.trim()) || '';
+    const userPrompt = userQuestion || (isBengaliScreen
       ? 'এই স্ক্রিনের দিকে তাকিয়ে বলুন কি দেখা যাচ্ছে, গুরুত্বপূর্ণ টেক্সট এবং ব্যবহারকারীকে কি পরামর্শ দিবেন।'
       : 'Analyze this full device screen. Read and summarize the on-screen contents, key buttons, and provide helpful guidance.');
 
@@ -1553,6 +1558,7 @@ Respond in ${targetLangLabel}.`;
 
         const analysisText = response.text || 'Screen analysis complete.';
         return res.json({
+          text: analysisText,
           analysis: analysisText,
           success: true
         });
@@ -1566,6 +1572,7 @@ Respond in ${targetLangLabel}.`;
       : `Screen snapshot scanned. Configure your Google Gemini API key in Settings for live multimodal screen analysis.`;
 
     res.json({
+      text: fallbackAnalysis,
       analysis: fallbackAnalysis,
       success: true
     });

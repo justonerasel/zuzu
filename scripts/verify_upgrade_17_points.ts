@@ -593,6 +593,69 @@ async function run() {
     }
   });
 
+  await check('Screen Share native bridge, /api/analyze-screen parity, and clean Android/CI sync hold', async () => {
+    const {
+      startScreenShare,
+      stopScreenShare,
+      captureFreshScreenFrame,
+      getScreenShareSnapshot
+    } = await import('../src/utils/screenShare.ts');
+
+    // Mock native ZuzuNative Screen Share returning native Java field names (active, granted, frameBase64, timestampMs)
+    const sampleFrame = 'A'.repeat(64);
+    mockWindow.Capacitor.isPluginAvailable = () => true;
+    mockWindow.Capacitor.Plugins.ZuzuNative.startScreenShare = async () => ({
+      active: true,
+      granted: true,
+      width: 720,
+      height: 1280,
+      frameBase64: sampleFrame,
+      timestampMs: 1700000000000
+    });
+    mockWindow.Capacitor.Plugins.ZuzuNative.captureScreenShareFrame = async () => ({
+      active: true,
+      frameBase64: sampleFrame,
+      width: 720,
+      height: 1280,
+      timestampMs: 1700000001000
+    });
+    mockWindow.Capacitor.Plugins.ZuzuNative.stopScreenShare = async () => ({ active: false });
+
+    const startedRes = await startScreenShare();
+    assert.equal(startedRes.started, true);
+    assert.equal(startedRes.source, 'native');
+    assert.equal(getScreenShareSnapshot().latestFrameBase64, sampleFrame);
+    const frameRes = await captureFreshScreenFrame();
+    assert.equal(frameRes, sampleFrame);
+    await stopScreenShare();
+    assert.equal(getScreenShareSnapshot().isSharing, false);
+
+    // Contract parity between ScreenShareModal and server /api/analyze-screen
+    const srvSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+    const modalSrc = fs.readFileSync(path.resolve('src/components/ScreenShareModal.tsx'), 'utf8');
+    assert.match(srvSrc, /const\s*\{\s*imageBase64,\s*query,\s*prompt/);
+    assert.match(modalSrc, /data\?\.text\s*\|\|\s*data\?\.analysis/);
+
+    // Parity between native-android/ and android/ Java & XML resources
+    for (const rel of [
+      'app/src/main/java/com/zuzu/ai/assistant/ZuzuNativeBridgePlugin.java',
+      'app/src/main/java/com/zuzu/ai/assistant/ZuzuAutomationPlugin.java',
+      'app/src/main/java/com/zuzu/ai/assistant/ZuzuScreenShareService.java',
+      'app/src/main/res/values/zuzu_automation_strings.xml',
+      'app/src/main/res/xml/zuzu_accessibility_config.xml'
+    ]) {
+      const a = fs.readFileSync(path.resolve('native-android', rel), 'utf8');
+      const b = fs.readFileSync(path.resolve('android', rel), 'utf8');
+      assert.equal(a, b, `Mismatch between native-android/${rel} and android/${rel}`);
+    }
+
+    // No stale root zip patches & clean CI build workflow
+    assert.equal(fs.existsSync(path.resolve('zuzu-patch.zip')), false);
+    const ciYml = fs.readFileSync(path.resolve('.github/workflows/build-apk.yml'), 'utf8');
+    assert.doesNotMatch(ciYml, /unzip -q -o zuzu-patch\.zip/);
+    assert.match(ciYml, /verify_upgrade_17_points\.ts/);
+  });
+
   console.log(`\nALL ${passed} UPGRADE VERIFICATION TESTS PASSED.`);
 }
 

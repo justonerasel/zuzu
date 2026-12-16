@@ -16,7 +16,7 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      - name: Assemble project (repo files + zuzu-patch.zip)
+      - name: Assemble & Verify Project Sources
         working-directory: .
         shell: bash
         run: |
@@ -25,18 +25,12 @@ jobs:
             echo "::error::Project files (package.json) were not found in the repo root."
             exit 1
           fi
+          rm -rf build
           mkdir -p build
-          # 1) the project files in the repo are the base (old ZIPs and generated folders are ignored)
+          # Copy current repository files cleanly (ignore build artifacts and archives)
           tar --exclude=./build --exclude=./.git --exclude=./node_modules --exclude=./dist --exclude=./android --exclude='./*.zip' -cf - . | tar -xf - -C build
-          # 2) apply zuzu-patch.zip on top if present
-          if [ -f zuzu-patch.zip ]; then
-            unzip -q -o zuzu-patch.zip -d build
-            rm -rf build/__MACOSX
-            echo "Applied zuzu-patch.zip"
-          else
-            echo "No zuzu-patch.zip found; building directly from repository files"
-          fi
-          # 3) ensure retired files never linger in build/
+          echo "Assembled project directly from repository source files"
+          # Ensure retired files never linger in build/
           rm -f build/native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuForegroundService.java \
                 build/src/utils/backgroundService.ts \
                 build/src/utils/audioTriggers.ts
@@ -45,14 +39,16 @@ jobs:
             echo "::error::Stale stopMonitorInternal() call detected in ZuzuNativeBridgePlugin.java"
             exit 1
           fi
-          # 4) visible checks in the log
-          check() { if grep -q "$2" "$1"; then echo "CHECK OK: $3"; else echo "::warning::CHECK MISSING: $3"; fi; }
+          # Visible checks in the CI log
+          check() { if grep -q "$2" "$1"; then echo "CHECK OK: $3"; else echo "::error::CHECK MISSING: $3"; exit 1; fi; }
           check build/src/utils/audio.ts "speakWithGeminiVoice" "human Gemini voice"
           check build/src/utils/speech.ts "switchToCloudFallback" "microphone fallback"
           check build/src/utils/apiConfig.ts "shouldSkipBackend" "fast chat (no slow server wait)"
           check build/src/components/ChatView.tsx "zuzu-chat-updated" "chat keeps answering when you leave the screen"
           check build/src/utils/smartIntent.ts "detectVoiceActionIntentSmart" "smart reminders"
-          test -f build/src/components/SmartOrb.tsx && echo "CHECK OK: new orbs" || echo "::warning::CHECK MISSING: new orbs"
+          check build/src/utils/screenShare.ts "frameBase64" "native Screen Share frame bridge"
+          test -f build/src/components/ParticleOrb.tsx && echo "CHECK OK: ParticleOrb.tsx present"
+          test -f build/src/components/SmartOrb.tsx && echo "CHECK OK: SmartOrb.tsx present"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -76,9 +72,11 @@ jobs:
       - name: Install Project Dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Verify TypeScript & Build Web Assets
+      - name: Verify TypeScript, Tests & Build Web Assets
         run: |
           npm run lint
+          npx tsx scripts/verify_upgrade_17_points.ts
+          npx tsx scripts/verify_modules_8_9.ts
           npm run build
           test -f dist/index.html
 
