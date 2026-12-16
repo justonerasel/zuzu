@@ -2,15 +2,26 @@ name: Build Zuzu AI Android APK
 
 on:
   push:
+    branches:
+      - main
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
     name: Build Android Debug APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: build
+        shell: bash
 
     steps:
       - name: Checkout Source Code
@@ -18,29 +29,48 @@ jobs:
 
       - name: Assemble & Verify Project Sources
         working-directory: .
-        shell: bash
         run: |
-          set -e
+          set -euo pipefail
           if [ ! -f package.json ]; then
             echo "::error::Project files (package.json) were not found in the repo root."
             exit 1
           fi
           rm -rf build
           mkdir -p build
-          # Copy current repository files cleanly (ignore build artifacts and archives)
-          tar --exclude=./build --exclude=./.git --exclude=./node_modules --exclude=./dist --exclude=./android --exclude='./*.zip' -cf - . | tar -xf - -C build
+          # Copy current repository files cleanly (ignore build artifacts, local env secrets, and archives)
+          tar \
+            --exclude=./build \
+            --exclude=./.git \
+            --exclude=./node_modules \
+            --exclude=./dist \
+            --exclude=./android \
+            --exclude=./.env \
+            --exclude=./.env.local \
+            --exclude='./.env.*.local' \
+            --exclude='./*.zip' \
+            -cf - . | tar -xf - -C build
           echo "Assembled project directly from repository source files"
+
           # Ensure retired files never linger in build/
           rm -f build/native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuForegroundService.java \
                 build/src/utils/backgroundService.ts \
                 build/src/utils/audioTriggers.ts
+
           test -d build/native-android || { echo "::error::native-android folder not found"; exit 1; }
           if grep -q "stopMonitorInternal" build/native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuNativeBridgePlugin.java; then
             echo "::error::Stale stopMonitorInternal() call detected in ZuzuNativeBridgePlugin.java"
             exit 1
           fi
-          # Visible checks in the CI log
-          check() { if grep -q "$2" "$1"; then echo "CHECK OK: $3"; else echo "::error::CHECK MISSING: $3"; exit 1; fi; }
+
+          # Visible source integrity checks in the CI log
+          check() {
+            if grep -q "$2" "$1"; then
+              echo "CHECK OK: $3"
+            else
+              echo "::error::CHECK MISSING: $3 ($1)"
+              exit 1
+            fi
+          }
           check build/src/utils/audio.ts "speakWithGeminiVoice" "human Gemini voice"
           check build/src/utils/speech.ts "switchToCloudFallback" "microphone fallback"
           check build/src/utils/apiConfig.ts "shouldSkipBackend" "fast chat (no slow server wait)"
@@ -49,6 +79,7 @@ jobs:
           check build/src/utils/screenShare.ts "frameBase64" "native Screen Share frame bridge"
           test -f build/src/components/ParticleOrb.tsx && echo "CHECK OK: ParticleOrb.tsx present"
           test -f build/src/components/SmartOrb.tsx && echo "CHECK OK: SmartOrb.tsx present"
+          test -f build/scripts/patch_automation_manifest.py && echo "CHECK OK: patch_automation_manifest.py present"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -61,34 +92,62 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Accept Android SDK Licenses
+      - name: Setup Android SDK (API 34)
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platforms & Accept Licenses
         run: |
-          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          set -euo pipefail
+          SDKMANAGER=""
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           elif command -v sdkmanager >/dev/null 2>&1; then
-            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            SDKMANAGER="$(command -v sdkmanager)"
+          else
+            echo "::error::Android sdkmanager not found after setup-android."
+            exit 1
           fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - name: Cache Gradle Dependencies & Wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('package.json', 'android/variables.gradle', 'android/build.gradle', 'android/app/build.gradle') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
 
       - name: Install Project Dependencies
-        run: npm install --legacy-peer-deps
+        run: |
+          set -euo pipefail
+          npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Verify TypeScript, Tests & Build Web Assets
         run: |
+          set -euo pipefail
           npm run lint
           npx tsx scripts/verify_upgrade_17_points.ts
           npx tsx scripts/verify_modules_8_9.ts
           npm run build
-          test -f dist/index.html
+          if [ ! -f dist/index.html ]; then
+            echo "::error::Web build failed: dist/index.html not found."
+            exit 1
+          fi
 
       - name: Setup Android Platform, Native Bridge & Permissions
         env:
           CI: 'true'
         run: |
+          set -euo pipefail
           if [ ! -f "capacitor.config.ts" ] && [ ! -f "capacitor.config.json" ]; then
             echo '{"appId":"com.zuzu.ai.assistant","appName":"Zuzu AI","webDir":"dist","server":{"androidScheme":"https"}}' > capacitor.config.json
           fi
           rm -rf android
           npx cap add android
+
           if [ -d "native-android/app/src/main/java" ]; then
             mkdir -p android/app/src/main/java
             cp -rv native-android/app/src/main/java/* android/app/src/main/java/
@@ -98,7 +157,9 @@ jobs:
             mkdir -p android/app/src/main/res
             cp -rv native-android/app/src/main/res/* android/app/src/main/res/
           fi
+
           npx cap sync android
+
           python3 - <<'PY'
           import os, re, xml.etree.ElementTree as ET
 
@@ -282,26 +343,50 @@ jobs:
           open(g, "w", encoding="utf-8").write(txt)
           print("Updated android/app/build.gradle to versionCode 380, versionName 3.8.0, and Credential Manager deps")
           PY
-          test -f android/app/src/main/assets/public/index.html
 
-      - name: Add Accessibility and Notification services to Manifest
-        run: python3 scripts/patch_automation_manifest.py
+          if [ ! -f android/app/src/main/assets/public/index.html ]; then
+            echo "::error::Capacitor web assets missing at android/app/src/main/assets/public/index.html"
+            exit 1
+          fi
 
-      - name: Build Debug APK with Gradle
+      - name: Add Accessibility and Notification Services to Manifest
+        run: |
+          set -euo pipefail
+          python3 scripts/patch_automation_manifest.py
+
+      - name: Build Installable Debug APK with Gradle
         working-directory: build/android
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          set -euo pipefail
+          if [ ! -f ./gradlew ]; then
+            echo "::error::Gradle wrapper (build/android/gradlew) not found."
+            exit 1
+          fi
+          chmod +x ./gradlew
+          if ! ./gradlew assembleDebug --no-daemon --stacktrace; then
+            echo "::error::Gradle assembleDebug failed. Check the Gradle error log above."
+            exit 1
+          fi
 
-      - name: Package Versioned APK Output
+      - name: Package & Verify Versioned APK Output
         run: |
+          set -euo pipefail
+          DEBUG_APK="$(find android/app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)"
+          if [ -z "$DEBUG_APK" ] || [ ! -s "$DEBUG_APK" ]; then
+            echo "::error::No installable Debug APK was generated under android/app/build/outputs/apk/debug/"
+            exit 1
+          fi
           mkdir -p apk-output
-          cp -v android/app/build/outputs/apk/debug/*.apk apk-output/Zuzu-AI-v3.8.0-b380-debug.apk
-          ls -lh apk-output/
+          OUT_APK="apk-output/Zuzu-AI-v3.8.0-b380-debug.apk"
+          cp -v "$DEBUG_APK" "$OUT_APK"
+          ls -lh "$OUT_APK"
+          sha256sum "$OUT_APK"
+          echo "Packaged installable Debug APK: $OUT_APK (Note: Release APK signing requires a private keystore not stored in this repository.)"
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Zuzu-AI-v3.8.0-APK
+          name: Zuzu-AI-v3.8.0-debug-APK
           path: build/apk-output/Zuzu-AI-v3.8.0-b380-debug.apk
+          retention-days: 30
           if-no-files-found: error
