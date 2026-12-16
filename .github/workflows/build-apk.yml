@@ -20,44 +20,23 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: build
         shell: bash
 
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      - name: Assemble & Verify Project Sources
-        working-directory: .
+      - name: Verify Project Sources
         run: |
           set -euo pipefail
           if [ ! -f package.json ]; then
             echo "::error::Project files (package.json) were not found in the repo root."
             exit 1
           fi
-          rm -rf build
-          mkdir -p build
-          # Copy current repository files cleanly (ignore build artifacts, local env secrets, and archives)
-          tar \
-            --exclude=./build \
-            --exclude=./.git \
-            --exclude=./node_modules \
-            --exclude=./dist \
-            --exclude=./android \
-            --exclude=./.env \
-            --exclude=./.env.local \
-            --exclude='./.env.*.local' \
-            --exclude='./*.zip' \
-            -cf - . | tar -xf - -C build
-          echo "Assembled project directly from repository source files"
+          test -d native-android || { echo "::error::native-android folder not found"; exit 1; }
+          test -d android || { echo "::error::android folder not found"; exit 1; }
 
-          # Ensure retired files never linger in build/
-          rm -f build/native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuForegroundService.java \
-                build/src/utils/backgroundService.ts \
-                build/src/utils/audioTriggers.ts
-
-          test -d build/native-android || { echo "::error::native-android folder not found"; exit 1; }
-          if grep -q "stopMonitorInternal" build/native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuNativeBridgePlugin.java; then
+          if grep -q "stopMonitorInternal" native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuNativeBridgePlugin.java; then
             echo "::error::Stale stopMonitorInternal() call detected in ZuzuNativeBridgePlugin.java"
             exit 1
           fi
@@ -71,15 +50,15 @@ jobs:
               exit 1
             fi
           }
-          check build/src/utils/audio.ts "speakWithGeminiVoice" "human Gemini voice"
-          check build/src/utils/speech.ts "switchToCloudFallback" "microphone fallback"
-          check build/src/utils/apiConfig.ts "shouldSkipBackend" "fast chat (no slow server wait)"
-          check build/src/components/ChatView.tsx "zuzu-chat-updated" "chat keeps answering when you leave the screen"
-          check build/src/utils/smartIntent.ts "detectVoiceActionIntentSmart" "smart reminders"
-          check build/src/utils/screenShare.ts "frameBase64" "native Screen Share frame bridge"
-          test -f build/src/components/ParticleOrb.tsx && echo "CHECK OK: ParticleOrb.tsx present"
-          test -f build/src/components/SmartOrb.tsx && echo "CHECK OK: SmartOrb.tsx present"
-          test -f build/scripts/patch_automation_manifest.py && echo "CHECK OK: patch_automation_manifest.py present"
+          check src/utils/audio.ts "speakWithGeminiVoice" "human Gemini voice"
+          check src/utils/speech.ts "switchToCloudFallback" "microphone fallback"
+          check src/utils/apiConfig.ts "shouldSkipBackend" "fast chat (no slow server wait)"
+          check src/components/ChatView.tsx "zuzu-chat-updated" "chat keeps answering when you leave the screen"
+          check src/utils/smartIntent.ts "detectVoiceActionIntentSmart" "smart reminders"
+          check src/utils/screenShare.ts "frameBase64" "native Screen Share frame bridge"
+          test -f src/components/ParticleOrb.tsx && echo "CHECK OK: ParticleOrb.tsx present"
+          test -f src/components/SmartOrb.tsx && echo "CHECK OK: SmartOrb.tsx present"
+          test -f scripts/patch_automation_manifest.py && echo "CHECK OK: patch_automation_manifest.py present"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -95,10 +74,7 @@ jobs:
       - name: Setup Android SDK (API 34)
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platform-tools
-            platforms;android-34
-            build-tools;34.0.0
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
       - name: Verify Android SDK & Licenses
         run: |
@@ -158,6 +134,8 @@ jobs:
           if [ ! -f "capacitor.config.ts" ] && [ ! -f "capacitor.config.json" ]; then
             echo '{"appId":"com.zuzu.ai.assistant","appName":"Zuzu AI","webDir":"dist","server":{"androidScheme":"https"}}' > capacitor.config.json
           fi
+
+          # Generate complete Capacitor Gradle project (gradlew, gradle-wrapper.jar, settings.gradle, gradle.properties)
           rm -rf android
           npx cap add android
 
@@ -368,11 +346,11 @@ jobs:
           python3 scripts/patch_automation_manifest.py
 
       - name: Build Installable Debug APK with Gradle
-        working-directory: build/android
+        working-directory: android
         run: |
           set -euo pipefail
           if [ ! -f ./gradlew ]; then
-            echo "::error::Gradle wrapper (build/android/gradlew) not found."
+            echo "::error::Gradle wrapper (android/gradlew) not found."
             exit 1
           fi
           chmod +x ./gradlew
@@ -394,12 +372,12 @@ jobs:
           cp -v "$DEBUG_APK" "$OUT_APK"
           ls -lh "$OUT_APK"
           sha256sum "$OUT_APK"
-          echo "Packaged installable Debug APK: $OUT_APK (Note: Release APK signing requires a private keystore not stored in this repository.)"
+          echo "Packaged installable Debug APK: $OUT_APK (Release APK signing requires a private keystore not stored in this repository.)"
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Zuzu-AI-v3.8.0-debug-APK
-          path: build/apk-output/Zuzu-AI-v3.8.0-b380-debug.apk
+          path: apk-output/Zuzu-AI-v3.8.0-b380-debug.apk
           retention-days: 30
           if-no-files-found: error
