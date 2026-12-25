@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-apk-${{ github.ref }}
@@ -25,6 +25,33 @@ jobs:
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v4
+
+      - name: Apply update ZIP (zuzu-patch.zip) if it is in the repo
+        run: |
+          set -euo pipefail
+          if [ -f zuzu-patch.zip ]; then
+            unzip -q -o zuzu-patch.zip -x '__MACOSX/*'
+            echo "Applied zuzu-patch.zip"
+          else
+            echo "No zuzu-patch.zip in the repo, building the repo files as they are."
+          fi
+
+      - name: Stamp build number (used by the in-app update check)
+        run: |
+          set -euo pipefail
+          printf '// Written by the build workflow (GitHub Actions run number).\nexport const BUILD_NUMBER = %s;\n' "${{ github.run_number }}" > src/utils/buildInfo.ts
+          cat src/utils/buildInfo.ts
+
+      - name: Use the fixed signing key (so every update installs over the old app)
+        run: |
+          set -euo pipefail
+          if [ ! -f keystore/zuzu-debug.keystore ]; then
+            echo "::error::keystore/zuzu-debug.keystore is missing in the repo."
+            exit 1
+          fi
+          mkdir -p "$HOME/.android"
+          cp keystore/zuzu-debug.keystore "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android | tail -2
 
       - name: Verify Project Sources
         run: |
@@ -310,8 +337,9 @@ jobs:
           g = "android/app/build.gradle"
           assert os.path.exists(g), "Missing android/app/build.gradle"
           txt = open(g, encoding="utf-8").read()
-          txt = re.sub(r'versionCode\s+\d+', 'versionCode 380', txt)
-          txt = re.sub(r'versionName\s+["\'][^"\']+["\']', 'versionName "3.8.0"', txt)
+          run_no = int(os.environ.get('GITHUB_RUN_NUMBER', '1'))
+          txt = re.sub(r'versionCode\s+\d+', 'versionCode %d' % (1000 + run_no), txt)
+          txt = re.sub(r'versionName\s+["\'][^"\']+["\']', 'versionName "3.8.%d"' % run_no, txt)
           cred_deps = "\n".join([
               '    implementation "androidx.credentials:credentials:1.3.0"',
               '    implementation "androidx.credentials:credentials-play-services-auth:1.3.0"',
@@ -381,3 +409,31 @@ jobs:
           path: apk-output/Zuzu-AI-v3.8.0-b380-debug.apk
           retention-days: 30
           if-no-files-found: error
+
+      - name: Publish release for the in-app update window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          N="${{ github.run_number }}"
+          TAG="build-${N}"
+          SRC="apk-output/Zuzu-AI-v3.8.0-b380-debug.apk"
+          cp "$SRC" apk-output/Zuzu-AI.apk
+          SHA="$(sha256sum apk-output/Zuzu-AI.apk | cut -d' ' -f1)"
+          MSG="$(git log -1 --pretty=%s || true)"
+          {
+            echo "Zuzu AI build ${N}"
+            echo
+            echo "${MSG:-Bug fixes and improvements.}"
+            echo
+            echo "sha256: ${SHA}"
+          } > release-notes.md
+          gh release create "$TAG" apk-output/Zuzu-AI.apk \
+            --title "Zuzu AI build ${N}" \
+            --notes-file release-notes.md \
+            --target "${{ github.sha }}" \
+            --latest
+          # keep only the newest 5 releases
+          gh release list --limit 100 --json tagName -q '.[5:][].tagName' | while read -r old; do
+            [ -n "$old" ] && gh release delete "$old" --cleanup-tag -y || true
+          done
