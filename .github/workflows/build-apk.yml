@@ -11,6 +11,11 @@ on:
         required: false
         type: boolean
         default: true
+      apply_patch_zip:
+        description: "Extract zuzu-patch.zip over repo files before building (leave unchecked for normal builds)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,7 +37,8 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      - name: Apply update ZIP (zuzu-patch.zip) if it is in the repo
+      - name: Apply update ZIP (zuzu-patch.zip) if explicitly requested
+        if: github.event_name == 'workflow_dispatch' && inputs.apply_patch_zip == true
         run: |
           set -euo pipefail
           if [ -f zuzu-patch.zip ]; then
@@ -118,6 +124,10 @@ jobs:
           test -f src/components/ParticleOrb.tsx && echo "CHECK OK: ParticleOrb.tsx present"
           test -f src/components/SmartOrb.tsx && echo "CHECK OK: SmartOrb.tsx present"
           test -f scripts/patch_automation_manifest.py && echo "CHECK OK: patch_automation_manifest.py present"
+          test -f native-android/app/src/main/java/com/zuzu/ai/assistant/MainActivity.java && echo "CHECK OK: MainActivity.java present"
+          test -f native-android/app/src/main/java/com/zuzu/ai/assistant/ZuzuUpdatePlugin.java && echo "CHECK OK: ZuzuUpdatePlugin.java present"
+          test -f native-android/app/src/main/res/xml/zuzu_update_paths.xml && echo "CHECK OK: zuzu_update_paths.xml present"
+          test -f version.json && echo "CHECK OK: version.json present"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -131,6 +141,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Setup Android SDK (API 34)
+        continue-on-error: true
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
@@ -138,11 +149,13 @@ jobs:
       - name: Verify Android SDK & Licenses
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
-            echo "::error::ANDROID_HOME is not set after setup-android."
+            echo "::error::Android SDK directory not found ($SDK_ROOT)."
             exit 1
           fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           SDKMANAGER=""
           if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
@@ -177,7 +190,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run lint
-          npx tsx scripts/verify_upgrade_17_points.ts
+          npx tsx scripts/verify_voice_stability.ts
           npx tsx scripts/verify_modules_8_9.ts
           npm run build
           if [ ! -f dist/index.html ]; then
@@ -297,7 +310,6 @@ jobs:
                   '        <package android:name="com.google.android.calculator" />',
                   '        <package android:name="com.google.android.deskclock" />',
                   '        <package android:name="com.android.dialer" />',
-                  '        <package android:name="com.google.android.dialer" />',
                   '        <package android:name="com.android.vending" />',
                   '        <package android:name="com.google.android.apps.photos" />',
                   '        <package android:name="com.zhiliaoapp.musically" />',
@@ -409,6 +421,8 @@ jobs:
 
       - name: Build Installable Debug APK with Gradle
         working-directory: android
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
         run: |
           set -euo pipefail
           if [ ! -f ./gradlew ]; then
@@ -416,6 +430,7 @@ jobs:
             exit 1
           fi
           chmod +x ./gradlew
+          echo "Using JAVA_HOME=${JAVA_HOME:-unset} | ANDROID_HOME=${ANDROID_HOME:-unset}"
           if ! ./gradlew assembleDebug --no-daemon --stacktrace; then
             echo "::error::Gradle assembleDebug failed. Check the Gradle error log above."
             exit 1
@@ -480,12 +495,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Zuzu-AI-v3.8.${{ github.run_number }}-debug-APK
-          path: apk-output/Zuzu-AI-v*.apk
+          path: |
+            apk-output/Zuzu-AI-v*.apk
+            apk-output/version.json
           if-no-files-found: error
           retention-days: 30
 
       - name: Publish Permanent GitHub Release (APK + version.json)
         if: github.event_name == 'push' || inputs.publish_release != false
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -504,12 +522,18 @@ jobs:
           )"
           BODY="$(printf '%s\n\nSHA-256: `%s`\n' "$NOTES" "$APK_SHA256")"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" apk-output/Zuzu-AI.apk apk-output/version.json --clobber
-            gh release edit "$TAG" --title "Zuzu AI v${VERSION_NAME} (Build ${VERSION_CODE})" --notes "$BODY" --latest
+            if ! gh release upload "$TAG" apk-output/Zuzu-AI.apk apk-output/version.json --clobber || \
+               ! gh release edit "$TAG" --title "Zuzu AI v${VERSION_NAME} (Build ${VERSION_CODE})" --notes "$BODY" --latest; then
+              echo "::warning::Could not update GitHub Release ($TAG). Enable Settings -> Actions -> General -> Workflow permissions -> Read and write permissions. Your APK is still downloadable under Actions -> Artifacts."
+              exit 0
+            fi
           else
-            gh release create "$TAG" apk-output/Zuzu-AI.apk apk-output/version.json \
+            if ! gh release create "$TAG" apk-output/Zuzu-AI.apk apk-output/version.json \
               --title "Zuzu AI v${VERSION_NAME} (Build ${VERSION_CODE})" \
               --notes "$BODY" \
-              --latest
+              --latest; then
+              echo "::warning::Could not publish GitHub Release ($TAG). Enable Settings -> Actions -> General -> Workflow permissions -> Read and write permissions. Your APK is still downloadable under Actions -> Artifacts."
+              exit 0
+            fi
           fi
           echo "Published permanent GitHub Release: $TAG"
