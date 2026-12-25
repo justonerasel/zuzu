@@ -14,8 +14,9 @@ import {
   VolumeX,
   Check
 } from 'lucide-react';
-import { ActiveTab, AppSettings, EmotionStyleId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
+import { ActiveTab, AppSettings, EmotionStyleId, PersonalityId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
+  PERSONALITIES,
   VOICE_IDENTITIES,
   getDefaultGeminiVoiceForIdentity,
   resolveGeminiVoiceForSettings
@@ -34,6 +35,7 @@ import {
 import { checkMicrophonePermission, requestMicrophonePermission, getNativeZuzuPlugin, MicrophonePermissionState } from '../utils/permission';
 import { MicrophonePermissionModal } from './MicrophonePermissionModal';
 import {
+  detectPersonalitySwitchIntent,
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
   executeAppLaunchIntent,
@@ -69,7 +71,11 @@ import {
   updateVoiceConnectionDiagnostics,
   updateVoiceTurnMeta
 } from '../utils/voiceDiagnostics';
-import { getSharedVoiceLiveSession } from '../utils/voiceLiveSession';
+import {
+  buildLiveSessionConfigFromSettings,
+  canAttemptLiveWebSocket,
+  getSharedVoiceLiveSession
+} from '../utils/voiceLiveSession';
 
 interface DashboardViewProps {
   settings: AppSettings;
@@ -142,6 +148,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const continuousRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
   const stopVoiceRef = useRef<() => void>(() => {});
+  const usingLiveWsRef = useRef<boolean>(false);
+  const liveIsSpeakingRef = useRef<boolean>(false);
+  const liveInputBufRef = useRef<string>('');
+  const liveOutputBufRef = useRef<string>('');
+  const liveCommittedInputRef = useRef<boolean>(false);
+  const liveCommandHandledRef = useRef<boolean>(false);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -211,6 +223,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       streamingTtsRef.current = null;
       captureControllerRef.current?.cancel();
       captureControllerRef.current = null;
+      if (usingLiveWsRef.current) {
+        usingLiveWsRef.current = false;
+        getSharedVoiceLiveSession().stopMicStream(false);
+      }
       forceCancelAllVoiceCapture();
       stopSpeaking();
       setSpeakingMuted(false);
@@ -292,13 +308,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     try {
       window.dispatchEvent(new Event('zuzu-voice-stop'));
-      getSharedVoiceLiveSession().close();
     } catch {}
 
-    updateVoiceConnectionDiagnostics({
-      status: 'disconnected',
-      mode: 'streaming_pipeline'
-    });
     streamingTtsRef.current?.cancel();
     streamingTtsRef.current = null;
 
@@ -314,6 +325,280 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         messages: []
       };
     }
+
+    // 1. Reuse the same fast persistent Gemini Live WebSocket pipeline as VoiceView push-to-talk
+    if (canAttemptLiveWebSocket()) {
+      const liveSession = getSharedVoiceLiveSession();
+      const sessionObj = currentSessionRef.current;
+      const samePersonality = !sessionObj || sessionObj.personality === latestSettings.activePersonality;
+      const recentTurns = samePersonality
+        ? (sessionObj?.messages || []).slice(-8).map((m) => ({
+            sender: m.sender,
+            text: m.text
+          }))
+        : [];
+      const liveConfig = buildLiveSessionConfigFromSettings(
+        latestSettings,
+        latestSettings.memoryEnabled ? getMemories() : [],
+        { isScreenSharing: screenStreamActive, recentTurns }
+      );
+
+      setDebugError(null);
+      setOrbState('listening');
+      setIsVoiceActive(true);
+      setVoiceModeQuiet('dashboard_voice', true);
+      setStatusText(liveSession.isConnected() ? 'LISTENING...' : 'CONNECTING LIVE VOICE...');
+
+      liveSession.setCallbacks({
+        onStatusChange: (status, detail) => {
+          if (isCancelledRef.current) return;
+          if (status === 'reconnecting') {
+            setDebugError(null);
+            setStatusText(detail || 'RECONNECTING...');
+          } else if (status === 'connected') {
+            setDebugError(null);
+            if (!liveIsSpeakingRef.current) {
+              setOrbState('listening');
+              setStatusText('LISTENING...');
+            }
+          } else if (status === 'quota_limited' || status === 'error') {
+            liveIsSpeakingRef.current = false;
+            setOrbState('error');
+            setDebugError(detail || 'Voice API connection interrupted.');
+            setStatusText(status === 'quota_limited' ? 'QUOTA LIMIT REACHED' : 'CONNECTION ERROR • TAP TO RETRY');
+          }
+        },
+        onInputTranscript: (deltaText) => {
+          if (isCancelledRef.current) return;
+          liveCommittedInputRef.current = false;
+          liveCommandHandledRef.current = false;
+          liveInputBufRef.current = `${liveInputBufRef.current}${deltaText}`.trimStart();
+          setTranscriptText(liveInputBufRef.current);
+          if (screenStreamActive) {
+            void captureFreshScreenFrame().then((frame) => {
+              if (frame && liveSession.isConnected()) {
+                liveSession.sendScreenFrame(frame);
+              }
+            });
+          }
+        },
+        onOutputTranscript: (deltaText) => {
+          if (isCancelledRef.current) return;
+          const userUtterance = liveInputBufRef.current.trim();
+          if (!liveCommittedInputRef.current && userUtterance) {
+            liveCommittedInputRef.current = true;
+            liveSession.recordTurn('user', userUtterance);
+            if (currentSessionRef.current) {
+              currentSessionRef.current.messages.push({
+                id: `vox-${Date.now()}`,
+                conversation_type: 'voice',
+                sessionId: currentSessionRef.current.id,
+                sender: 'user',
+                text: userUtterance,
+                timestamp: Date.now(),
+                voiceIdentity: settingsRef.current.activeIdentity
+              });
+              saveVoiceSession(currentSessionRef.current);
+            }
+
+            if (!liveCommandHandledRef.current) {
+              liveCommandHandledRef.current = true;
+              const sleepIntent = detectSleepStopIntent(userUtterance, settingsRef.current.assistantNickname || 'Zuzu');
+              const personalitySwitch = detectPersonalitySwitchIntent(
+                userUtterance,
+                settingsRef.current.activePersonality,
+                settingsRef.current.userNickname
+              );
+              const voiceSwitch = detectVoiceSwitchIntent(
+                userUtterance,
+                settingsRef.current.activeIdentity,
+                settingsRef.current.geminiVoiceName
+              );
+
+              if (sleepIntent.isSleepCommand) {
+                suppressContinuousOnceRef.current = true;
+                setTimeout(() => {
+                  if (!isCancelledRef.current) stopVoiceRef.current();
+                }, 1400);
+              } else if (personalitySwitch.isSwitchCommand && personalitySwitch.targetPersonality) {
+                const nextMode = personalitySwitch.targetPersonality;
+                const prevMode = settingsRef.current.activePersonality;
+                const nextSettings: AppSettings = {
+                  ...settingsRef.current,
+                  activePersonality: nextMode,
+                  ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+                };
+                settingsRef.current = nextSettings;
+                onUpdateSettings({
+                  activePersonality: nextMode,
+                  ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+                });
+                if (currentSessionRef.current) {
+                  currentSessionRef.current.personality = nextMode;
+                  saveVoiceSession(currentSessionRef.current);
+                }
+                liveSession.interruptAudio();
+                liveOutputBufRef.current = '';
+                setLastAiResponse(personalitySwitch.confirmationSpoken);
+                const nextCfg = buildLiveSessionConfigFromSettings(
+                  nextSettings,
+                  nextSettings.memoryEnabled ? getMemories() : [],
+                  { isScreenSharing: screenStreamActive, recentTurns: [] }
+                );
+                liveSession.updateContext(nextCfg);
+                speakSpokenReply(personalitySwitch.confirmationSpoken, nextSettings.activeIdentity, undefined, {
+                  voiceName: nextSettings.geminiVoiceName,
+                  personality: nextMode
+                });
+              } else if (voiceSwitch.isSwitchCommand && voiceSwitch.targetIdentity) {
+                const nextId = voiceSwitch.targetIdentity;
+                const nextVoice = voiceSwitch.targetVoiceName || getDefaultGeminiVoiceForIdentity(nextId).id;
+                const nextSettings: AppSettings = {
+                  ...settingsRef.current,
+                  activeIdentity: nextId,
+                  geminiVoiceName: nextVoice
+                };
+                settingsRef.current = nextSettings;
+                onUpdateSettings({ activeIdentity: nextId, geminiVoiceName: nextVoice });
+                liveSession.interruptAudio();
+                liveOutputBufRef.current = '';
+                setLastAiResponse(voiceSwitch.confirmationSpoken);
+                const nextCfg = buildLiveSessionConfigFromSettings(
+                  nextSettings,
+                  nextSettings.memoryEnabled ? getMemories() : [],
+                  { isScreenSharing: screenStreamActive }
+                );
+                liveSession.updateContext(nextCfg);
+                speakSpokenReply(voiceSwitch.confirmationSpoken, nextId, undefined, {
+                  voiceName: nextVoice,
+                  personality: nextSettings.activePersonality
+                });
+              } else {
+                void detectVoiceActionIntentSmart(userUtterance, settingsRef.current.customGeminiApiKey).then((act) => {
+                  if (act.hasActionIntent && act.intentType === 'open_app') {
+                    void executeAppLaunchIntent(act, /[\u0980-\u09FF]/.test(userUtterance));
+                  }
+                });
+              }
+            }
+          }
+          liveOutputBufRef.current = `${liveOutputBufRef.current}${deltaText}`;
+          setLastAiResponse(parseEmotionTaggedResponse(liveOutputBufRef.current, true).cleanText);
+        },
+        onAudioStart: () => {
+          if (isCancelledRef.current) return;
+          liveIsSpeakingRef.current = true;
+          setDebugError(null);
+          setOrbState('speaking');
+          setStatusText(isMutedRef.current ? 'MUTED...' : 'SPEAKING... • TAP TO STOP');
+        },
+        onAudioIdle: () => {
+          if (isCancelledRef.current) return;
+          liveIsSpeakingRef.current = false;
+          if (usingLiveWsRef.current) {
+            setOrbState('listening');
+            setStatusText('LISTENING...');
+          }
+        },
+        onTurnComplete: () => {
+          if (isCancelledRef.current) return;
+          const replyClean = parseEmotionTaggedResponse(liveOutputBufRef.current, false).cleanText.trim();
+          if (replyClean) {
+            liveSession.recordTurn('assistant', replyClean);
+            if (currentSessionRef.current) {
+              currentSessionRef.current.messages.push({
+                id: `vox-ai-${Date.now()}`,
+                conversation_type: 'voice',
+                sessionId: currentSessionRef.current.id,
+                sender: 'assistant',
+                text: replyClean,
+                timestamp: Date.now(),
+                voiceIdentity: settingsRef.current.activeIdentity,
+                audioDuration: 3
+              });
+              saveVoiceSession(currentSessionRef.current);
+            }
+          }
+          liveInputBufRef.current = '';
+          liveOutputBufRef.current = '';
+          liveCommittedInputRef.current = false;
+          liveCommandHandledRef.current = false;
+        },
+        onInterrupted: () => {
+          if (isCancelledRef.current) return;
+          liveIsSpeakingRef.current = false;
+          liveOutputBufRef.current = '';
+          setOrbState('listening');
+          setStatusText('LISTENING...');
+        },
+        onError: ({ message, fatal }) => {
+          if (isCancelledRef.current) return;
+          if (fatal) {
+            usingLiveWsRef.current = false;
+            liveSession.stopMicStream(false);
+            setIsVoiceActive(false);
+            setOrbState('error');
+            setDebugError(message);
+            setStatusText('VOICE ERROR • TAP TO RETRY');
+          }
+        }
+      });
+
+      const liveConn = await liveSession.ensureConnected(liveConfig);
+      if (isCancelledRef.current) {
+        liveSession.stopMicStream(false);
+        return;
+      }
+
+      if (liveConn.connected) {
+        const micOk = await liveSession.startMicStream();
+        if (isCancelledRef.current) {
+          liveSession.stopMicStream(false);
+          return;
+        }
+        if (micOk) {
+          usingLiveWsRef.current = true;
+          liveInputBufRef.current = '';
+          liveOutputBufRef.current = '';
+          liveCommittedInputRef.current = false;
+          liveCommandHandledRef.current = false;
+          setDebugError(null);
+          setOrbState('listening');
+          setIsVoiceActive(true);
+          setStatusText('LISTENING...');
+          return;
+        }
+        liveSession.stopMicStream(false);
+      } else if (
+        liveConn.status === 401 ||
+        liveConn.status === 403 ||
+        liveConn.status === 429 ||
+        liveConn.quotaScope === 'auth' ||
+        liveConn.quotaScope === 'daily_rpd' ||
+        liveConn.quotaScope === 'zero_limit_or_billing'
+      ) {
+        setOrbState('error');
+        setDebugError(liveConn.error || 'Gemini API connection rejected.');
+        setStatusText('API ERROR • TAP TO RETRY');
+        setIsVoiceActive(false);
+        if (liveConn.status === 401 && onRequestApiKeyModal) {
+          onRequestApiKeyModal('Voice Assistant');
+        }
+        return;
+      } else {
+        usingLiveWsRef.current = false;
+        updateVoiceConnectionDiagnostics({
+          status: 'disconnected',
+          mode: 'streaming_pipeline',
+          disconnectReason: liveConn.error || 'Live WS unavailable; using streaming PCM pipeline'
+        });
+      }
+    }
+
+    updateVoiceConnectionDiagnostics({
+      status: 'disconnected',
+      mode: 'streaming_pipeline'
+    });
 
     const diagId = beginVoiceTurnDiagnostics('dashboard_inline');
     currentTurnDiagRef.current = diagId;
@@ -517,6 +802,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
     streamingTtsRef.current?.cancel();
     streamingTtsRef.current = null;
+    if (usingLiveWsRef.current) {
+      usingLiveWsRef.current = false;
+      liveIsSpeakingRef.current = false;
+      getSharedVoiceLiveSession().close();
+    }
     if (captureControllerRef.current) {
       captureControllerRef.current.cancel();
       captureControllerRef.current = null;
@@ -540,6 +830,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     isMutedRef.current = nextMuted;
     setIsMuted(nextMuted);
     setSpeakingMuted(nextMuted);
+    if (usingLiveWsRef.current) {
+      getSharedVoiceLiveSession().setOutputMuted(nextMuted);
+    }
     if (nextMuted) {
       setStatusText('MUTED • TAP TO UNMUTE');
     } else if (orbState === 'speaking') {
@@ -674,18 +967,64 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         return;
       }
 
-      // 1. Check Voice Switch Intent
-      const switchIntent = detectVoiceSwitchIntent(cleanedSpoken, currentId);
+      // 1. Check Personality Mode Switch Intent (pure internal app settings action; no Accessibility needed)
+      const personalityIntent = detectPersonalitySwitchIntent(
+        cleanedSpoken,
+        latestSettings.activePersonality,
+        latestSettings.userNickname
+      );
+      if (personalityIntent.isSwitchCommand && personalityIntent.targetPersonality) {
+        const nextMode = personalityIntent.targetPersonality;
+        const prevMode = latestSettings.activePersonality;
+        const nextSettings: AppSettings = {
+          ...latestSettings,
+          activePersonality: nextMode,
+          ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+        };
+        settingsRef.current = nextSettings;
+        onUpdateSettings({
+          activePersonality: nextMode,
+          ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+        });
+        if (currentSessionRef.current) {
+          currentSessionRef.current.personality = nextMode;
+          saveVoiceSession(currentSessionRef.current);
+        }
+        const confirmation = personalityIntent.confirmationSpoken;
+        setLastAiResponse(confirmation);
+        speakSpokenReply(confirmation, currentId, undefined, {
+          voiceName: nextSettings.geminiVoiceName,
+          personality: nextMode
+        });
+        return;
+      }
+
+      // 1.05 Check Voice Switch Intent (gender or specific verified Gemini voice ID)
+      const switchIntent = detectVoiceSwitchIntent(
+        cleanedSpoken,
+        currentId,
+        latestSettings.geminiVoiceName
+      );
       if (switchIntent.isSwitchCommand && switchIntent.targetIdentity) {
         const newIdentity = switchIntent.targetIdentity;
+        const newVoice = switchIntent.targetVoiceName || getDefaultGeminiVoiceForIdentity(newIdentity).id;
+        const nextSettings: AppSettings = {
+          ...latestSettings,
+          activeIdentity: newIdentity,
+          geminiVoiceName: newVoice
+        };
+        settingsRef.current = nextSettings;
         onUpdateSettings({
           activeIdentity: newIdentity,
-          geminiVoiceName: getDefaultGeminiVoiceForIdentity(newIdentity).id
+          geminiVoiceName: newVoice
         });
 
         const confirmation = switchIntent.confirmationSpoken;
         setLastAiResponse(confirmation);
-        speakSpokenReply(confirmation, newIdentity);
+        speakSpokenReply(confirmation, newIdentity, undefined, {
+          voiceName: newVoice,
+          personality: nextSettings.activePersonality
+        });
         return;
       }
 
@@ -746,11 +1085,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
 
       // Collect prior history BEFORE recording the current turn so user message is NEVER duplicated
-      const priorHistoryContext = (currentSessionRef.current?.messages || []).map(m => ({
-        sender: m.sender,
-        text: m.text,
-        usedRealtimeSearch: m.usedRealtimeSearch
-      }));
+      // Exclude prior assistant turns if personality changed (prevents e.g. Zen G tui-tukari leaking into GF/Friendly mode)
+      const sameModeSession =
+        !currentSessionRef.current || currentSessionRef.current.personality === latestSettings.activePersonality;
+      const priorHistoryContext = (currentSessionRef.current?.messages || [])
+        .filter((m) => sameModeSession || m.sender === 'user')
+        .map(m => ({
+          sender: m.sender,
+          text: m.text,
+          usedRealtimeSearch: m.usedRealtimeSearch
+        }));
 
       // Record user message in Voice Session
       const userVoiceMsg: VoiceMessage = {
@@ -780,7 +1124,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ? resolvedVoice.id
           : getDefaultGeminiVoiceForIdentity(currentId).id;
 
-      const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
+      const screenFrameBase64 = screenStreamActive ? (await captureFreshScreenFrame()) || undefined : undefined;
       if (controller.signal.aborted || isCancelledRef.current) {
         setOrbState('idle');
         setIsVoiceActive(false);
@@ -953,9 +1297,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   // Speak response using expressive Gemini TTS or emotion-calibrated fallback speech
-  const speakSpokenReply = (textToSpeak: string, identity: VoiceIdentity, emotionStyle?: EmotionStyleId) => {
+  const speakSpokenReply = (
+    textToSpeak: string,
+    identity: VoiceIdentity,
+    emotionStyle?: EmotionStyleId,
+    overrides?: { voiceName?: string; personality?: PersonalityId }
+  ) => {
     const latestSettings = settingsRef.current;
-    const resolved = resolveGeminiVoiceForSettings(latestSettings.geminiVoiceName, identity);
+    const activePersonality = overrides?.personality || latestSettings.activePersonality;
+    const requestedVoice = overrides?.voiceName || latestSettings.geminiVoiceName;
+    const resolved = resolveGeminiVoiceForSettings(requestedVoice, identity);
     const voiceName =
       resolved.gender === identity ? resolved.id : getDefaultGeminiVoiceForIdentity(identity).id;
 
@@ -970,7 +1321,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       voiceName,
       customGeminiKey: latestSettings.customGeminiApiKey,
       emotionStyle,
-      personality: latestSettings.activePersonality,
+      personality: activePersonality,
       gfIntensity: latestSettings.gfIntensity,
       languageHint: latestSettings.recognitionLanguage,
       speechRate: latestSettings.speechRate,

@@ -1,4 +1,5 @@
-import { ReminderRecurrence, VoiceIdentity } from '../types';
+import { PersonalityId, ReminderRecurrence, VoiceIdentity } from '../types';
+import { getDefaultGeminiVoiceForIdentity, getGeminiVoiceByName } from '../constants/personalities';
 import { getNativeZuzuPlugin } from './permission';
 import {
   addNoteVerified,
@@ -17,10 +18,18 @@ import {
 export interface SwitchIntentResult {
   isSwitchCommand: boolean;
   targetIdentity?: VoiceIdentity;
+  targetVoiceName?: string;
   detectedLanguage: 'en' | 'bn';
   confirmationSpoken: string;
   isAmbiguous?: boolean;
   ambiguousQuestion?: string;
+}
+
+export interface PersonalitySwitchIntentResult {
+  isSwitchCommand: boolean;
+  targetPersonality?: PersonalityId;
+  detectedLanguage: 'en' | 'bn';
+  confirmationSpoken: string;
 }
 
 export interface SleepStopIntentResult {
@@ -77,9 +86,183 @@ export function detectSleepStopIntent(
   };
 }
 
+/**
+ * Detects natural voice commands to switch Zuzu's own personality mode
+ * as an authorized internal app settings action (no Accessibility permission required).
+ */
+export function detectPersonalitySwitchIntent(
+  rawTranscript: string,
+  currentPersonality: PersonalityId,
+  userNickname = ''
+): PersonalitySwitchIntentResult {
+  if (!rawTranscript || typeof rawTranscript !== 'string') {
+    return { isSwitchCommand: false, detectedLanguage: 'en', confirmationSpoken: '' };
+  }
+
+  const trimmed = rawTranscript.trim();
+  const text = trimmed.toLowerCase();
+  const isBengali = /[\u0980-\u09FF]/.test(trimmed);
+  const detectedLang: 'en' | 'bn' = isBengali ? 'bn' : 'en';
+
+  // Ignore explanatory questions like "what is girlfriend mode?" or "tell me about zen g mode"
+  if (
+    /^(?:what\s+is|what's|who\s+is|tell\s+me\s+about|explain|describe|how\s+does)\b/i.test(text) ||
+    /(?:মোড|mode)\s*(?:কী|কি|কে|কেমন)/i.test(trimmed)
+  ) {
+    return { isSwitchCommand: false, detectedLanguage: detectedLang, confirmationSpoken: '' };
+  }
+
+  const hasSwitchVerbEn = /\b(?:switch|change|activate|enable|turn\s+on|set|use|go\s+to|be\s+in|enter|talk\s+in|speak\s+in|start)\b/i.test(text);
+  const hasSwitchVerbBn = /(?:সুইচ|চেঞ্জ|পরিবর্তন|চালু|অন|অ্যাক্টিভেট|অ্যাকটিভেট|সেট|কথা\s*বলো|হয়ে\s*যাও|হয়ে\s*যাও|যাও|দাও|করো)/i.test(trimmed);
+  const hasSwitchVerbBanglish = /\b(?:switch|change|activate|enable|on|set|koro|dao|jao|hoy|hoye|bolo|kotha)\b/i.test(text);
+  const isActionRequest = hasSwitchVerbEn || hasSwitchVerbBn || hasSwitchVerbBanglish;
+
+  if (!isActionRequest) {
+    return { isSwitchCommand: false, detectedLanguage: detectedLang, confirmationSpoken: '' };
+  }
+
+  // Specific mode patterns (ordered so more specific modes match cleanly before Normal)
+  const modeMatchers: Array<{ id: PersonalityId; patterns: RegExp[] }> = [
+    {
+      id: 'GF Mode',
+      patterns: [
+        /\b(?:girl\s*friend|gf)\s*(?:mode|personality|vibe)?\b/i,
+        /(?:গার্ল\s*ফ্রেন্ড|জি\s*এফ|প্রেমিকা)\s*(?:মোড|পার্সোনালিটি|ভয়েস|ভয়েস)?/i
+      ]
+    },
+    {
+      id: 'Zen G',
+      patterns: [
+        /\b(?:zen[\s-]?g|gen[\s-]?z|zeng|genz)\s*(?:mode|personality|vibe)?\b/i,
+        /(?:জেন\s*জি|জেনজি|তুই\s*তুকারি)\s*(?:মোড|পার্সোনালিটি)?/i
+      ]
+    },
+    {
+      id: 'Friendly',
+      patterns: [
+        /\bfriendly\s*(?:mode|personality|tone|vibe)?\b/i,
+        /(?:ফ্রেন্ডলি|বন্ধুত্বপূর্ণ|বন্ধু)\s*(?:মোড|পার্সোনালিটি|টোন)/i
+      ]
+    },
+    {
+      id: 'Professional',
+      patterns: [
+        /\b(?:professional|formal|business|work|executive)\s*(?:mode|personality|tone|vibe)?\b/i,
+        /(?:প্রফেশনাল|ফরমাল|অফিসিয়াল|অফিশিয়াল)\s*(?:মোড|পার্সোনালিটি|টোন)?/i
+      ]
+    },
+    {
+      id: 'Funny',
+      patterns: [
+        /\b(?:funny|humor|humour|comic|joke|comedy)\s*(?:mode|personality|tone|vibe)?\b/i,
+        /(?:ফানি|মজার|হাসির)\s*(?:মোড|পার্সোনালিটি|টোন)/i
+      ]
+    },
+    {
+      id: 'Normal',
+      patterns: [
+        /\b(?:normal|default|standard|regular)\s*(?:mode|personality|tone|vibe)?\b/i,
+        /(?:নরমাল|ডিফল্ট|সাধারণ)\s*(?:মোড|পার্সোনালিটি|টোন)?/i
+      ]
+    },
+    {
+      id: 'Custom',
+      patterns: [
+        /\bcustom\s*(?:mode|personality|tone|vibe)\b/i,
+        /(?:কাস্টম)\s*(?:মোড|পার্সোনালিটি)/i
+      ]
+    }
+  ];
+
+  // Ensure the utterance actually targets a mode/personality (avoid firing on "set a friendly reminder")
+  const explicitModeCue =
+    /\b(?:mode|personality|vibe|tone)\b/i.test(text) ||
+    /(?:মোড|পার্সোনালিটি|টোন|তুই\s*তুকারি)/i.test(trimmed) ||
+    /\b(?:girl\s*friend|gf|zen[\s-]?g|gen[\s-]?z)\b/i.test(text) ||
+    /(?:গার্ল\s*ফ্রেন্ড|জি\s*এফ|জেন\s*জি|জেনজি|প্রেমিকা)/i.test(trimmed);
+
+  if (!explicitModeCue) {
+    return { isSwitchCommand: false, detectedLanguage: detectedLang, confirmationSpoken: '' };
+  }
+
+  let matchedMode: PersonalityId | undefined;
+  for (const matcher of modeMatchers) {
+    if (matcher.patterns.some((p) => p.test(trimmed))) {
+      matchedMode = matcher.id;
+      break;
+    }
+  }
+
+  if (!matchedMode) {
+    return { isSwitchCommand: false, detectedLanguage: detectedLang, confirmationSpoken: '' };
+  }
+
+  const nick = (userNickname || '').trim();
+  const bnName = nick ? ` ${nick}` : '';
+  const enName = nick ? `, ${nick}` : '';
+
+  const confirmations: Record<PersonalityId, { en: string; bn: string; alreadyEn: string; alreadyBn: string }> = {
+    'GF Mode': {
+      en: `Mmm, I'm in Girlfriend mode now${enName}. Tell me about your day—I'm all yours.`,
+      bn: `আচ্ছা${bnName}, এখন আমি গার্লফ্রেন্ড মোডে আছি। বলো তো, আজ তোমার দিনটা কেমন যাচ্ছে?`,
+      alreadyEn: `I'm already right here in Girlfriend mode with you${enName}.`,
+      alreadyBn: `আমি তো ইতিমধ্যেই তোমার সাথে গার্লফ্রেন্ড মোডে আছি${bnName}।`
+    },
+    'Zen G': {
+      en: `Ayy locked in! Zen G mode is live now—what's the tea, bro?`,
+      bn: `ওকে ব্রো, Zen G মোড অন হয়ে গেছে! বল তোর কী লাগবে, আজ একদম আগুন হবে।`,
+      alreadyEn: `Bro, I'm already in Zen G mode—we're vibing!`,
+      alreadyBn: `আরে, আমি তো আগে থেকেই Zen G মোডেই আছি! বল তোর কী চাই?`
+    },
+    Friendly: {
+      en: `Yay! Friendly mode is on now${enName}. How can I help make your day easier?`,
+      bn: `দারুণ! এখন আমি ফ্রেন্ডলি মোডে চলে এসেছি${bnName}। বলুন, আজ কীভাবে সাহায্য করতে পারি?`,
+      alreadyEn: `I'm already in Friendly mode${enName}! What should we chat about?`,
+      alreadyBn: `আমি ইতিমধ্যেই ফ্রেন্ডলি মোডেই আছি${bnName}! কী নিয়ে কথা বলব?`
+    },
+    Professional: {
+      en: `Professional mode is now active${enName}. How may I assist you?`,
+      bn: `প্রফেশনাল মোড চালু করা হয়েছে${bnName}। কীভাবে আপনাকে সাহায্য করতে পারি?`,
+      alreadyEn: `Professional mode is already active.`,
+      alreadyBn: `আমি ইতিমধ্যেই প্রফেশনাল মোডে আছি।`
+    },
+    Funny: {
+      en: `Boom, Funny mode activated! Warning: terrible puns ahead.`,
+      bn: `ডান! ফানি মোড চালু হয়ে গেছে—এখন থেকে জোকসের বন্যা বইবে!`,
+      alreadyEn: `Already in Funny mode—my comedy license is still warm!`,
+      alreadyBn: `আরে আমি তো আগে থেকেই ফানি মোডেই আছি!`
+    },
+    Normal: {
+      en: `Switched back to Normal mode${enName}. Clear, calm, and ready to help.`,
+      bn: `নরমাল মোডে ফিরে এসেছি${bnName}। বলুন, এখন কীভাবে সাহায্য করব?`,
+      alreadyEn: `I'm already in Normal mode.`,
+      alreadyBn: `আমি ইতিমধ্যেই নরমাল মোডে আছি।`
+    },
+    Custom: {
+      en: `Custom personality mode is now active${enName}.`,
+      bn: `কাস্টম মোড চালু করা হয়েছে${bnName}।`,
+      alreadyEn: `Custom personality mode is already active.`,
+      alreadyBn: `কাস্টম মোড ইতিমধ্যেই চালু আছে।`
+    }
+  };
+
+  const c = confirmations[matchedMode];
+  const alreadyActive = currentPersonality === matchedMode;
+
+  return {
+    isSwitchCommand: true,
+    targetPersonality: matchedMode,
+    detectedLanguage: detectedLang,
+    confirmationSpoken: alreadyActive
+      ? detectedLang === 'bn' ? c.alreadyBn : c.alreadyEn
+      : detectedLang === 'bn' ? c.bn : c.en
+  };
+}
+
 export function detectVoiceSwitchIntent(
   rawTranscript: string,
-  currentIdentity: VoiceIdentity
+  currentIdentity: VoiceIdentity,
+  currentVoiceName?: string
 ): SwitchIntentResult {
   if (!rawTranscript || typeof rawTranscript !== 'string') {
     return {
@@ -93,67 +276,9 @@ export function detectVoiceSwitchIntent(
   const isBengali = /[\u0980-\u09FF]/.test(rawTranscript);
   const detectedLang: 'en' | 'bn' = isBengali ? 'bn' : 'en';
 
-  const femalePatterns = [
-    /convert to female/i,
-    /switch to female/i,
-    /change to female/i,
-    /turn into female/i,
-    /become female/i,
-    /make voice female/i,
-    /female voice/i,
-    /female zuzu/i,
-    /female stonic/i,
-    /male\s+(zuzu|stonic)?.*(?:convert|switch|change|turn).*female/i,
-    /(?:convert|switch|change|turn).*(?:female\s+)?(zuzu|stonic)/i,
-    /want you to be(?:come)? female/i,
-    /be(?:come)? a female/i,
-    /female\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /female\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যেতে/i,
-    /আমি চাই তুমি\s*female\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /আমি চাই তুমি ফিমেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /ফিমেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /ফিমেল\s*ভয়েস/i,
-    /ফিমেল\s*ভয়েস/i,
-    /ফিমেল\s*কণ্ঠ/i,
-    /মেয়ে\s*কণ্ঠ/i,
-    /মেয়ের\s*কণ্ঠে\s*কথা\s*বলো/i,
-    /মেয়ে\s*কণ্ঠে\s*কথা\s*বলো/i,
-    /ফিমেল\s*এ\s*সুইচ\s*করো/i,
-    /ফিমেল\s*হও/i
-  ];
-
-  const malePatterns = [
-    /convert to male/i,
-    /switch to male/i,
-    /change to male/i,
-    /turn into male/i,
-    /become male/i,
-    /make voice male/i,
-    /male voice/i,
-    /male zuzu/i,
-    /male stonic/i,
-    /female\s+(zuzu|stonic)?.*(?:convert|switch|change|turn).*male/i,
-    /(?:convert|switch|change|turn).*(?:male\s+)?(zuzu|stonic)/i,
-    /want you to be(?:come)? male/i,
-    /be(?:come)? a male/i,
-    /male\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /male\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যেতে/i,
-    /আমি চাই তুমি\s*male\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /আমি চাই তুমি মেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /মেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
-    /মেল\s*ভয়েস/i,
-    /মেল\s*ভয়েস/i,
-    /মেল\s*কণ্ঠ/i,
-    /ছেলে\s*কণ্ঠ/i,
-    /ছেলের\s*কণ্ঠে\s*কথা\s*বলো/i,
-    /ছেলে\s*কণ্ঠে\s*কথা\s*বলো/i,
-    /মেল\s*এ\s*সুইচ\s*করো/i,
-    /মেল\s*হও/i
-  ];
-
   const isQuestionAboutIdentity =
-    /(what is|who is|tell me about|explain)\s+(male|female)\s+(zuzu|stonic)/i.test(text) ||
-    /(মেল|ফিমেল)\s+(জুজু|স্টনিক)\s*(কী|কি|কে)/i.test(text);
+    /(what is|who is|tell me about|explain)\s+(male|female)\s+(zuzu|stonic|voice)/i.test(text) ||
+    /(মেল|ফিমেল)\s+(জুজু|স্টনিক|ভয়েস|ভয়েস)\s*(কী|কি|কে)/i.test(text);
 
   if (isQuestionAboutIdentity) {
     return {
@@ -163,8 +288,86 @@ export function detectVoiceSwitchIntent(
     };
   }
 
-  const wantsFemale = femalePatterns.some(pattern => pattern.test(text));
-  const wantsMale = malePatterns.some(pattern => pattern.test(text));
+  // Direct specific Gemini voice name switching (Aoede, Kore, Fenrir, Puck, Charon)
+  const hasVoiceActionCue =
+    /\b(?:switch|change|use|set|select|enable|activate|speak|talk|turn)\b/i.test(text) ||
+    /(?:সুইচ|চেঞ্জ|পরিবর্তন|চালু|সেট|কণ্ঠে|ভয়েস|ভয়েস|ব্যবহার)/i.test(rawTranscript);
+  if (hasVoiceActionCue) {
+    const namedVoiceMatch = text.match(/\b(aoede|kore|fenrir|puck|charon)\b/i);
+    if (namedVoiceMatch) {
+      const matchedVoice = getGeminiVoiceByName(namedVoiceMatch[1]);
+      if (matchedVoice) {
+        const alreadySame = (currentVoiceName || '').toLowerCase() === matchedVoice.id.toLowerCase();
+        return {
+          isSwitchCommand: true,
+          targetIdentity: matchedVoice.gender,
+          targetVoiceName: matchedVoice.id,
+          detectedLanguage: detectedLang,
+          confirmationSpoken: alreadySame
+            ? detectedLang === 'bn'
+              ? `আমি ইতিমধ্যেই ${matchedVoice.name} (${matchedVoice.gender === 'female' ? 'ফিমেল' : 'মেল'}) ভয়েসে কথা বলছি।`
+              : `I'm already speaking with the ${matchedVoice.name} ${matchedVoice.gender} voice.`
+            : detectedLang === 'bn'
+            ? `ঠিক আছে! এখন আমি ${matchedVoice.name} ${matchedVoice.gender === 'female' ? 'ফিমেল' : 'মেল'} ভয়েসে কথা বলছি।`
+            : `Switching now. I'm speaking with the ${matchedVoice.name} ${matchedVoice.gender} voice.`
+        };
+      }
+    }
+  }
+
+  const femalePatterns = [
+    /\b(?:convert|switch|change|turn|set|use|make)\b.{0,24}\bfemale\b/i,
+    /\bbe(?:come)?\s+(?:a\s+)?female\b/i,
+    /\bfemale\s+(?:voice|zuzu|stonic)\b/i,
+    /\bwoman(?:'s)?\s+voice\b/i,
+    /\bgirl(?:'s)?\s+voice\b/i,
+    /\bspeak\s+(?:in|with)\s+(?:a\s+)?female\b/i,
+    /female\s*(?:zuzu|stonic|voice)?\s*(?:হয়ে|হয়ে|এ|তে)\s*(?:যাও|সুইচ|চেঞ্জ|করো|দাও)/i,
+    /আমি চাই তুমি\s*female\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
+    /আমি চাই তুমি ফিমেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
+    /ফিমেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
+    /ফিমেল\s*ভয়েস/i,
+    /ফিমেল\s*ভয়েস/i,
+    /ফিমেল\s*কণ্ঠ/i,
+    /মেয়ে\s*কণ্ঠ/i,
+    /মেয়ে\s*কণ্ঠ/i,
+    /মেয়ের\s*কণ্ঠে/i,
+    /মেয়ের\s*কণ্ঠে/i,
+    /ফিমেল\s*এ\s*সুইচ\s*করো/i,
+    /ফিমেল\s*হও/i
+  ];
+
+  const malePatterns = [
+    /\b(?:convert|switch|change|turn|set|use|make)\b.{0,24}\bmale\b/i,
+    /\bbe(?:come)?\s+(?:a\s+)?male\b/i,
+    /\bmale\s+(?:voice|zuzu|stonic)\b/i,
+    /\bman(?:'s)?\s+voice\b/i,
+    /\bboy(?:'s)?\s+voice\b/i,
+    /\bspeak\s+(?:in|with)\s+(?:a\s+)?male\b/i,
+    /male\s*(?:zuzu|stonic|voice)?\s*(?:হয়ে|হয়ে|এ|তে)\s*(?:যাও|সুইচ|চেঞ্জ|করো|দাও)/i,
+    /আমি চাই তুমি\s*male\s*(?:zuzu|stonic)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
+    /আমি চাই তুমি মেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
+    /মেল\s*(?:জুজু|স্টনিক)?\s*(?:হয়ে|হয়ে)\s*যাও/i,
+    /মেল\s*ভয়েস/i,
+    /মেল\s*ভয়েস/i,
+    /মেল\s*কণ্ঠ/i,
+    /ছেলে\s*কণ্ঠ/i,
+    /ছেলের\s*কণ্ঠে/i,
+    /মেল\s*এ\s*সুইচ\s*করো/i,
+    /মেল\s*হও/i
+  ];
+
+  // Handle explicit "from X to Y" phrases cleanly instead of marking them ambiguous
+  const explicitToFemale = /\bfrom\s+male\b.{0,20}\bto\s+female\b|\bmale\b.{0,24}\b(?:to|into)\s+female\b/i.test(text);
+  const explicitToMale = /\bfrom\s+female\b.{0,20}\bto\s+male\b|\bfemale\b.{0,24}\b(?:to|into)\s+male\b/i.test(text);
+
+  let wantsFemale = explicitToFemale || (!explicitToMale && femalePatterns.some(pattern => pattern.test(text)));
+  let wantsMale = explicitToMale || (!explicitToFemale && malePatterns.some(pattern => pattern.test(text)));
+
+  // Guard against accidental match inside personality phrases like "girlfriend mode"
+  if (wantsFemale && /\b(?:girl\s*friend|gf)\s*mode\b/i.test(text) && !/\b(?:female|woman)\b/i.test(text)) {
+    wantsFemale = false;
+  }
 
   if (wantsFemale && wantsMale) {
     return {
@@ -175,60 +378,66 @@ export function detectVoiceSwitchIntent(
       ambiguousQuestion:
         detectedLang === 'bn'
           ? 'আপনি কি মেল নাকি ফিমেল জুজুতে পরিবর্তন করতে চান? অনুগ্রহ করে স্পষ্ট করে বলুন।'
-          : 'Did you want to switch to Male Zuzu or Female Zuzu? Please specify.'
+          : 'Did you want to switch to Male voice or Female voice? Please specify.'
     };
   }
 
   if (wantsFemale) {
+    const defaultFemaleVoice = getDefaultGeminiVoiceForIdentity('female').id;
     if (currentIdentity === 'female') {
       return {
         isSwitchCommand: false,
+        targetIdentity: 'female',
         detectedLanguage: detectedLang,
         confirmationSpoken:
           detectedLang === 'bn'
-            ? 'আমি ইতিমধ্যেই ফিমেল জুজু হিসেবে সক্রিয় আছি।'
-            : 'I am already operating as Female Zuzu!'
+            ? 'আমি ইতিমধ্যেই ফিমেল ভয়েসে কথা বলছি।'
+            : 'I am already using a female voice!'
       };
     }
 
     return {
       isSwitchCommand: true,
       targetIdentity: 'female',
+      targetVoiceName: defaultFemaleVoice,
       detectedLanguage: detectedLang,
       confirmationSpoken:
         detectedLang === 'bn'
-          ? 'অবশ্যই! আমি এখন ফিমেল জুজু হয়ে গেলাম। আপনার কি সেবা করতে পারি বলুন?'
-          : 'Switching to Female Zuzu. I am now your female assistant, ready to help you!'
+          ? 'অবশ্যই! আমি এখন ফিমেল ভয়েসে কথা বলছি। বলুন কীভাবে সাহায্য করতে পারি?'
+          : 'Switching to female voice. I am now speaking with my female voice, ready to help you!'
     };
   }
 
   if (wantsMale) {
+    const defaultMaleVoice = getDefaultGeminiVoiceForIdentity('male').id;
     if (currentIdentity === 'male') {
       return {
         isSwitchCommand: false,
+        targetIdentity: 'male',
         detectedLanguage: detectedLang,
         confirmationSpoken:
           detectedLang === 'bn'
-            ? 'আমি ইতিমধ্যেই মেল জুজু হিসেবে সক্রিয় আছি।'
-            : 'I am already operating as Male Zuzu!'
+            ? 'আমি ইতিমধ্যেই মেল ভয়েসে কথা বলছি।'
+            : 'I am already using a male voice!'
       };
     }
 
     return {
       isSwitchCommand: true,
       targetIdentity: 'male',
+      targetVoiceName: defaultMaleVoice,
       detectedLanguage: detectedLang,
       confirmationSpoken:
         detectedLang === 'bn'
-          ? 'অবশ্যই! আমি এখন মেল জুজু হয়ে গেলাম। বলুন কীভাবে সাহায্য করব?'
-          : 'Switching to Male Zuzu. I am now your male assistant, ready to assist you!'
+          ? 'অবশ্যই! আমি এখন মেল ভয়েসে কথা বলছি। বলুন কীভাবে সাহায্য করব?'
+          : 'Switching to male voice. I am now speaking with my male voice, ready to assist you!'
     };
   }
 
   const isVagueSwitch = /(change your voice|switch voice|switch identity|change identity|ভয়েস পরিবর্তন করো|ভয়েস চেঞ্জ করো)/i.test(text);
   if (isVagueSwitch) {
-    const nextTarget = currentIdentity === 'male' ? 'Female Zuzu' : 'Male Zuzu';
-    const nextTargetBn = currentIdentity === 'male' ? 'ফিমেল জুজু' : 'মেল জুজু';
+    const nextTarget = currentIdentity === 'male' ? 'Female voice' : 'Male voice';
+    const nextTargetBn = currentIdentity === 'male' ? 'ফিমেল ভয়েস' : 'মেল ভয়েস';
     return {
       isSwitchCommand: false,
       isAmbiguous: true,
@@ -236,7 +445,7 @@ export function detectVoiceSwitchIntent(
       confirmationSpoken: '',
       ambiguousQuestion:
         detectedLang === 'bn'
-          ? `আপনি কি ${nextTargetBn}-তে পরিবর্তন করতে চান? 'হ্যাঁ' বলুন বা বলুন 'সুইচ টু ${nextTargetBn}'।`
+          ? `আপনি কি ${nextTargetBn}-এ পরিবর্তন করতে চান? বলুন 'সুইচ টু ${nextTargetBn}'।`
           : `Would you like to switch to ${nextTarget}? You can say 'Switch to ${nextTarget}'.`
     };
   }

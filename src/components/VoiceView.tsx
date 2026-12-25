@@ -10,7 +10,7 @@ import {
   Monitor,
   Square
 } from 'lucide-react';
-import { AppSettings, EmotionStyleId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
+import { AppSettings, EmotionStyleId, PersonalityId, SearchSourceItem, VoiceIdentity, VoiceMessage, VoiceSession } from '../types';
 import {
   PERSONALITIES,
   VOICE_IDENTITIES,
@@ -19,6 +19,7 @@ import {
 } from '../constants/personalities';
 import { parseEmotionTaggedResponse, validateVoiceTranscript } from '../utils/conversationEngine';
 import {
+  detectPersonalitySwitchIntent,
   detectSleepStopIntent,
   detectVoiceSwitchIntent,
   executeAppLaunchIntent,
@@ -304,10 +305,14 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     // 1. Prefer persistent Gemini Live WebSocket session across multiple turns when available
     if (canAttemptLiveWebSocket()) {
       const liveSession = getSharedVoiceLiveSession();
-      const recentTurns = (sessionRef.current?.messages || []).slice(-8).map((m) => ({
-        sender: m.sender,
-        text: m.text
-      }));
+      const sameModeSession =
+        !sessionRef.current || sessionRef.current.personality === latestSettings.activePersonality;
+      const recentTurns = sameModeSession
+        ? (sessionRef.current?.messages || []).slice(-8).map((m) => ({
+            sender: m.sender,
+            text: m.text
+          }))
+        : [];
       const liveConfig = buildLiveSessionConfigFromSettings(
         latestSettings,
         latestSettings.memoryEnabled ? getMemories() : [],
@@ -368,11 +373,88 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
             if (!liveCommandHandledRef.current) {
               liveCommandHandledRef.current = true;
               const sleepIntent = detectSleepStopIntent(userUtterance, settingsRef.current.assistantNickname || 'Zuzu');
+              const personalitySwitch = detectPersonalitySwitchIntent(
+                userUtterance,
+                settingsRef.current.activePersonality,
+                settingsRef.current.userNickname
+              );
+              const voiceSwitch = detectVoiceSwitchIntent(
+                userUtterance,
+                activeIdentityRef.current,
+                settingsRef.current.geminiVoiceName
+              );
+
               if (sleepIntent.isSleepCommand) {
                 suppressContinuousOnceRef.current = true;
                 setTimeout(() => {
                   if (!isCancelledRef.current) handleCancel();
                 }, 1400);
+              } else if (personalitySwitch.isSwitchCommand && personalitySwitch.targetPersonality) {
+                const nextMode = personalitySwitch.targetPersonality;
+                const prevMode = settingsRef.current.activePersonality;
+                const nextSettings: AppSettings = {
+                  ...settingsRef.current,
+                  activePersonality: nextMode,
+                  ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+                };
+                settingsRef.current = nextSettings;
+                onUpdateSettings({
+                  activePersonality: nextMode,
+                  ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+                });
+                if (sessionRef.current) {
+                  sessionRef.current.personality = nextMode;
+                  saveVoiceSession(sessionRef.current);
+                }
+                liveSession.interruptAudio();
+                liveOutputBufRef.current = '';
+                setAiReplyText(personalitySwitch.confirmationSpoken);
+                const nextCfg = buildLiveSessionConfigFromSettings(
+                  nextSettings,
+                  nextSettings.memoryEnabled ? getMemories() : [],
+                  { isScreenSharing, recentTurns: [] }
+                );
+                liveSession.updateContext(nextCfg);
+                appendVoiceMessage({
+                  sender: 'assistant',
+                  text: personalitySwitch.confirmationSpoken,
+                  timestamp: Date.now() + 80,
+                  voiceIdentity: nextSettings.activeIdentity
+                });
+                speakZuzuResponse(personalitySwitch.confirmationSpoken, nextSettings.activeIdentity, undefined, undefined, {
+                  voiceName: nextSettings.geminiVoiceName,
+                  personality: nextMode
+                });
+              } else if (voiceSwitch.isSwitchCommand && voiceSwitch.targetIdentity) {
+                const nextId = voiceSwitch.targetIdentity;
+                const nextVoice = voiceSwitch.targetVoiceName || getDefaultGeminiVoiceForIdentity(nextId).id;
+                const nextSettings: AppSettings = {
+                  ...settingsRef.current,
+                  activeIdentity: nextId,
+                  geminiVoiceName: nextVoice
+                };
+                settingsRef.current = nextSettings;
+                activeIdentityRef.current = nextId;
+                onUpdateSettings({ activeIdentity: nextId, geminiVoiceName: nextVoice });
+                liveSession.interruptAudio();
+                liveOutputBufRef.current = '';
+                setAiReplyText(voiceSwitch.confirmationSpoken);
+                const nextCfg = buildLiveSessionConfigFromSettings(
+                  nextSettings,
+                  nextSettings.memoryEnabled ? getMemories() : [],
+                  { isScreenSharing }
+                );
+                liveSession.updateContext(nextCfg);
+                appendVoiceMessage({
+                  sender: 'assistant',
+                  text: voiceSwitch.confirmationSpoken,
+                  timestamp: Date.now() + 80,
+                  voiceIdentity: nextId
+                });
+                speakZuzuResponse(voiceSwitch.confirmationSpoken, nextId, undefined, undefined, {
+                  voiceName: nextVoice,
+                  personality: nextSettings.activePersonality
+                });
               } else {
                 void detectVoiceActionIntentSmart(userUtterance, settingsRef.current.customGeminiApiKey).then((act) => {
                   if (act.hasActionIntent && act.intentType === 'open_app') {
@@ -798,11 +880,14 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
     responseText: string,
     targetIdentity: VoiceIdentity,
     onFinishCallback?: () => void,
-    emotionStyle?: EmotionStyleId
+    emotionStyle?: EmotionStyleId,
+    overrides?: { voiceName?: string; personality?: PersonalityId }
   ) => {
     if (isCancelledRef.current) return;
     const latestSettings = settingsRef.current;
-    const resolved = resolveGeminiVoiceForSettings(latestSettings.geminiVoiceName, targetIdentity);
+    const activePersonality = overrides?.personality || latestSettings.activePersonality;
+    const requestedVoice = overrides?.voiceName || latestSettings.geminiVoiceName;
+    const resolved = resolveGeminiVoiceForSettings(requestedVoice, targetIdentity);
     const voiceName =
       resolved.gender === targetIdentity
         ? resolved.id
@@ -817,7 +902,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       voiceName,
       customGeminiKey: latestSettings.customGeminiApiKey,
       emotionStyle,
-      personality: latestSettings.activePersonality,
+      personality: activePersonality,
       gfIntensity: latestSettings.gfIntensity,
       languageHint: latestSettings.recognitionLanguage,
       speechRate: latestSettings.speechRate,
@@ -944,15 +1029,73 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
       }
       pendingClarificationRef.current = null;
 
-      // 1. Check for Voice Switch Command in English or Bengali
-      const switchIntent = detectVoiceSwitchIntent(spokenText, currentId);
+      // 0.8 Check Personality Mode Switch Command (pure internal app settings action; no Accessibility needed)
+      const personalityIntent = detectPersonalitySwitchIntent(
+        spokenText,
+        latestSettings.activePersonality,
+        latestSettings.userNickname
+      );
+      if (personalityIntent.isSwitchCommand && personalityIntent.targetPersonality) {
+        const nextMode = personalityIntent.targetPersonality;
+        const prevMode = latestSettings.activePersonality;
+        const nextSettings: AppSettings = {
+          ...latestSettings,
+          activePersonality: nextMode,
+          ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+        };
+        settingsRef.current = nextSettings;
+        onUpdateSettings({
+          activePersonality: nextMode,
+          ...(nextMode === 'GF Mode' && prevMode !== 'GF Mode' ? { previousPersonality: prevMode } : {})
+        });
+        if (sessionRef.current) {
+          sessionRef.current.personality = nextMode;
+          saveVoiceSession(sessionRef.current);
+        }
+
+        appendVoiceMessage({
+          sender: 'user',
+          text: spokenText,
+          timestamp: Date.now(),
+          voiceIdentity: currentId,
+          isSwitchCommand: true
+        });
+        const confirmationText = personalityIntent.confirmationSpoken;
+        appendVoiceMessage({
+          sender: 'assistant',
+          text: confirmationText,
+          timestamp: Date.now() + 100,
+          voiceIdentity: currentId,
+          audioDuration: 3
+        });
+
+        setIsProcessing(false);
+        setAiReplyText(confirmationText);
+        speakZuzuResponse(confirmationText, currentId, undefined, undefined, {
+          voiceName: nextSettings.geminiVoiceName,
+          personality: nextMode
+        });
+        return;
+      }
+
+      // 1. Check for Voice Switch Command (gender or specific verified Gemini voice ID)
+      const switchIntent = detectVoiceSwitchIntent(
+        spokenText,
+        currentId,
+        latestSettings.geminiVoiceName
+      );
 
       if (switchIntent.isSwitchCommand && switchIntent.targetIdentity) {
         const newIdentity = switchIntent.targetIdentity;
-        const newVoice = getDefaultGeminiVoiceForIdentity(newIdentity).id;
-
-        onUpdateSettings({ activeIdentity: newIdentity, geminiVoiceName: newVoice });
+        const newVoice = switchIntent.targetVoiceName || getDefaultGeminiVoiceForIdentity(newIdentity).id;
+        const nextSettings: AppSettings = {
+          ...latestSettings,
+          activeIdentity: newIdentity,
+          geminiVoiceName: newVoice
+        };
+        settingsRef.current = nextSettings;
         activeIdentityRef.current = newIdentity;
+        onUpdateSettings({ activeIdentity: newIdentity, geminiVoiceName: newVoice });
 
         appendVoiceMessage({
           sender: 'user',
@@ -972,7 +1115,11 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
         });
 
         setIsProcessing(false);
-        speakZuzuResponse(confirmationText, newIdentity);
+        setAiReplyText(confirmationText);
+        speakZuzuResponse(confirmationText, newIdentity, undefined, undefined, {
+          voiceName: newVoice,
+          personality: nextSettings.activePersonality
+        });
         return;
       }
 
@@ -1047,12 +1194,16 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
 
       // Case C: Standard Voice Query / Conversation / Live Internet Search
       // Collect prior history BEFORE appending current turn so user message is NEVER duplicated
+      // Exclude previous-mode assistant turns so e.g. Zen G tui-tukari never leaks into GF/Friendly mode
       const priorSession = sessionRef.current;
-      const priorHistoryContext = (priorSession?.messages || []).map(m => ({
-        sender: m.sender,
-        text: m.text,
-        usedRealtimeSearch: m.usedRealtimeSearch
-      }));
+      const sameModePrior = !priorSession || priorSession.personality === latestSettings.activePersonality;
+      const priorHistoryContext = (priorSession?.messages || [])
+        .filter((m) => sameModePrior || m.sender === 'user')
+        .map(m => ({
+          sender: m.sender,
+          text: m.text,
+          usedRealtimeSearch: m.usedRealtimeSearch
+        }));
 
       appendVoiceMessage({
         sender: 'user',
@@ -1100,7 +1251,7 @@ export const VoiceView: React.FC<VoiceViewProps> = ({
           ? resolvedVoice.id
           : getDefaultGeminiVoiceForIdentity(currentId).id;
 
-      const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
+      const screenFrameBase64 = isScreenSharing ? (await captureFreshScreenFrame()) || undefined : undefined;
       if (controller.signal.aborted || isCancelledRef.current) {
         setIsProcessing(false);
         return;

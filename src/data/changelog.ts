@@ -23,76 +23,73 @@ export const APP_CHANGELOG: ChangelogRecord[] = [
     id: 'release-3.8.0',
     version: '3.8.0',
     versionCode: 380,
-    title: 'Voice Orb Fix, Smart Permissions & Live Changelog',
-    date: '2026-11-24',
+    title: 'Voice Switching, Faster Dashboard & In-App Updates',
+    date: '2026-12-25',
     category: 'Major',
     description:
-      'Repaired the end-to-end Voice Orb capture pipeline, trimmed Android permissions down to only active capabilities, and introduced a live structured Update Changelog system.',
+      'Fixed live voice gender and personality switching, sped up Dashboard voice replies, and added a real GitHub Releases APK update popup.',
     newFeatures: [
-      'Added full 5-state Voice Orb feedback (Idle, Listening, Thinking, Speaking, Error) with visual recovery hints',
-      'Added Live Software Updates API & browsable Release History grouped into Features, Bug Fixes, and Improvements',
-      'Added explicit permanently-denied permission detection with direct App Settings recovery across Orb & Permissions Center'
+      'Natural voice commands to switch Male/Female voices and specific voices (Aoede, Kore, Fenrir, Puck, Charon)',
+      'Voice commands to switch personality modes with confirmation in the newly selected mode',
+      'In-app APK update dialog with version details, size, download progress, SHA-256 verification, and Android installer handoff'
     ],
     bugFixes: [
-      'Fixed Voice Orb stalling on "Microphone Permission Granted" without starting speech recognition',
-      'Fixed premature "LISTENING..." indicator appearing before the microphone/SpeechRecognizer engine was actually ready',
-      'Fixed background Wake Word / audio trigger monitors holding microphone hardware during active Orb taps',
-      'Eliminated unwanted startup location and bulk permission popups on initial app launch'
+      'Fixed voice gender switching not updating the active Live voice session',
+      'Fixed Zuzu staying in Zen G mode after selecting Girlfriend or Friendly mode',
+      'Fixed Voice Orb stalling after microphone permission grant and removed unnecessary startup permission prompts'
     ],
     improvements: [
-      'Removed 14 unused Android manifest & runtime permissions (Contacts, Calls, SMS, Bluetooth, Overlays, Package Inventory)',
-      'Added session-generation isolation to Android SpeechRecognizer so stale callbacks cannot corrupt active turns',
-      'Aligned app version metadata cleanly at v3.8.0 (Build 380) across Android Gradle, CI workflow, Web, and API server'
+      'Dashboard voice now reuses the persistent Gemini Live WebSocket pipeline for faster replies',
+      'Internal app voice/personality commands run without requiring Android Accessibility permission',
+      'Trimmed changelog history to concise release notes synced with v3.8.0 (Build 380)'
     ],
-    buildTag: 'Build 380-Production'
+    buildTag: 'Build 380'
   },
   {
     id: 'release-3.7.0',
     version: '3.7.0',
     versionCode: 370,
-    title: 'Google Search Grounding, Advanced Reminders & Unified Auth',
+    title: 'Google Search Grounding & Reminders',
     date: '2026-11-20',
     category: 'Feature',
     description:
-      'Upgraded Zuzu AI with live Google Search Grounding for breaking updates, custom & recurring Android AlarmManager reminders, and per-account isolated Firebase workspaces.',
+      'Added Gemini Google Search Grounding, recurring Android reminders, and Firebase authentication.',
     newFeatures: [
-      'Integrated official Gemini Google Search Grounding with clickable sources and 20-minute breaking news timestamps',
-      'Added custom date/time pickers, recurring schedules, edit/pause/resume, and notification alerts to Reminders',
-      'Added Firebase Google Sign-In and Mobile Phone OTP authentication with isolated per-user workspaces'
+      'Gemini Google Search Grounding with clickable sources',
+      'Custom and recurring Android AlarmManager reminders',
+      'Firebase Google Sign-In and Phone OTP authentication'
     ],
     bugFixes: [
-      'Removed deprecated third-party Facebook/YouTube search token requirements in favor of native Google Search access',
-      'Fixed timezone formatting and overdue tracking for scheduled voice & manual reminders'
+      'Fixed timezone formatting and overdue reminder tracking',
+      'Removed deprecated third-party search token requirements'
     ],
     improvements: [
-      'Unified Chat, Voice, Vision, and Image Generation behind one Google Gemini API Key settings card',
-      'Enhanced English & Bengali natural-language detection for search, reminder, note, and app-launch commands'
+      'Unified Chat, Voice, Vision, and Image Generation under one Gemini API Key'
     ],
-    buildTag: 'Build 370-Production'
+    buildTag: 'Build 370'
   },
   {
     id: 'release-3.6.0',
     version: '3.6.0',
     versionCode: 360,
-    title: 'Native Android Speech Engine & Particle Orb Core',
+    title: 'Native Android Speech & Particle Orb',
     date: '2026-11-12',
     category: 'Improvement',
     description:
-      'Introduced the native Android Capacitor speech bridge with Bangla cloud fallback, acoustic triggers, and 4 holographic 3D Particle Orb animations.',
+      'Added the native Android SpeechRecognizer bridge, Bangla cloud fallback, and 3D Particle Orb styles.',
     newFeatures: [
-      'Added native Android SpeechRecognizer bridge with automatic Cloud Audio fallback for Bangla offline errors',
-      'Introduced 4 customizable 3D holographic Particle Orb styles with configurable colors and glow intensity',
-      'Added Notebook & long-term personal memory vault with voice recall commands'
+      'Native Android SpeechRecognizer bridge with Bangla cloud fallback',
+      'Four 3D holographic Particle Orb styles',
+      'Personal memory vault with voice recall'
     ],
     bugFixes: [
-      'Fixed double audio playback when interrupting Gemini TTS speech mid-response',
-      'Stabilized Android edge-to-edge status bar inset handling on Android 9 through Android 16'
+      'Fixed double audio playback when interrupting TTS mid-response',
+      'Stabilized edge-to-edge status bar insets on Android 9–16'
     ],
     improvements: [
-      'Added silent foreground Wake Word service and whistle/snap acoustic trigger calibration',
-      'Optimized streaming SSE voice response latency for natural turn-taking'
+      'Reduced streaming voice response latency'
     ],
-    buildTag: 'Build 360-Production'
+    buildTag: 'Build 360'
   }
 ];
 

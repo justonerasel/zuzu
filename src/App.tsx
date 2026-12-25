@@ -22,6 +22,8 @@ import { ImageCreatorView } from './components/ImageCreatorView';
 import { FirstLaunchPermissionModal } from './components/FirstLaunchPermissionModal';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { ForceUpdateOverlay, ForceUpdatePayload } from './components/ForceUpdateOverlay';
+import { AppUpdateDialog } from './components/AppUpdateDialog';
+import { LivingCharactersOverlay } from './components/LivingCharactersOverlay';
 import {
   stopSpeaking,
   resumeAudioContextOnGesture,
@@ -476,6 +478,12 @@ export default function App() {
         }}
       />
 
+      {/* Independent Miniature 3D Living Characters Overlay */}
+      <LivingCharactersOverlay
+        enabled={settings.livingCharactersEnabled !== false && !showIntroSplash}
+        activeTab={activeTab}
+      />
+
       {/* First-Launch Permission Introduction Popup */}
       <FirstLaunchPermissionModal
         isOpen={showFirstLaunch && !showIntroSplash}
@@ -502,6 +510,9 @@ export default function App() {
         onSuccessResume={apiKeyModalConfig.onResume}
       />
 
+      {/* In-App Official Release Update Popup */}
+      <AppUpdateDialog />
+
       {/* Mandatory Force Update Overlay ("OTA Update Required") */}
       <ForceUpdateOverlay
         isOpen={Boolean(forceUpdateInfo)}
@@ -510,7 +521,7 @@ export default function App() {
           setForceUpdateInfo(null);
           setActiveTab('updates');
           setTimeout(() => {
-            window.dispatchEvent(new CustomEvent('zuzu-trigger-ota-sync'));
+            window.dispatchEvent(new CustomEvent('zuzu-check-update'));
           }, 120);
         }}
       />

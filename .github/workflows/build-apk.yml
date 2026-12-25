@@ -5,9 +5,15 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish permanent GitHub Release & version.json for in-app updates"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-apk-${{ github.ref }}
@@ -60,10 +66,12 @@ jobs:
             echo "No zuzu-patch.zip in the repo, building the repo files as they are."
           fi
 
-      - name: Stamp build number (used by the in-app update check)
+      - name: Stamp build number (aligned with Android versionCode)
         run: |
           set -euo pipefail
-          printf '// Written by the build workflow (GitHub Actions run number).\nexport const BUILD_NUMBER = %s;\n' "${{ github.run_number }}" > src/utils/buildInfo.ts
+          RUN_NO="${GITHUB_RUN_NUMBER:-1}"
+          VERSION_CODE=$((1000 + RUN_NO))
+          printf '// Written by the build workflow (aligned with android/app/build.gradle versionCode).\nexport const BUILD_NUMBER = %s;\n' "$VERSION_CODE" > src/utils/buildInfo.ts
           cat src/utils/buildInfo.ts
 
       - name: Use the fixed signing key (so every update installs over the old app)
@@ -413,7 +421,7 @@ jobs:
             exit 1
           fi
 
-      - name: Package & Verify Versioned APK Output
+      - name: Package APK & Generate version.json Manifest
         run: |
           set -euo pipefail
           DEBUG_APK="$(find android/app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)"
@@ -426,15 +434,82 @@ jobs:
           VERSION_CODE=$((1000 + RUN_NO))
           VERSION_NAME="3.8.${RUN_NO}"
           OUT_APK="apk-output/Zuzu-AI-v${VERSION_NAME}-b${VERSION_CODE}-debug.apk"
+          STABLE_APK="apk-output/Zuzu-AI.apk"
           cp -v "$DEBUG_APK" "$OUT_APK"
-          ls -lh "$OUT_APK"
-          sha256sum "$OUT_APK"
+          cp -v "$DEBUG_APK" "$STABLE_APK"
+          APK_SHA256="$(sha256sum "$STABLE_APK" | awk '{print $1}')"
+          APK_SIZE="$(stat -c%s "$STABLE_APK")"
+          export VERSION_CODE VERSION_NAME APK_SHA256 APK_SIZE
+          python3 - <<'PY'
+          import json, os, datetime
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "justonerasel/zuzu")
+          vc = int(os.environ["VERSION_CODE"])
+          vn = os.environ["VERSION_NAME"]
+          sha = os.environ["APK_SHA256"]
+          size = int(os.environ["APK_SIZE"])
+          tag = f"v{vn}-build{vc}"
+          base_changelog = [f"Zuzu AI v{vn} (Build {vc})"]
+          if os.path.exists("version.json"):
+              try:
+                  old = json.load(open("version.json", encoding="utf-8"))
+                  if isinstance(old.get("changelog"), list) and old["changelog"]:
+                      base_changelog = [str(x).strip() for x in old["changelog"] if str(x).strip()][:6]
+              except Exception:
+                  pass
+          manifest = {
+              "versionCode": vc,
+              "versionName": vn,
+              "title": f"Zuzu AI v{vn}",
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/Zuzu-AI.apk",
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "sizeBytes": size,
+              "sha256": sha,
+              "changelog": base_changelog
+          }
+          with open("apk-output/version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print("Generated apk-output/version.json:", json.dumps(manifest, indent=2))
+          PY
+          ls -lh apk-output/
           echo "Packaged installable Debug APK: $OUT_APK (Release APK signing requires a private keystore not stored in this repository.)"
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Zuzu-AI-v3.8.${{ github.run_number }}-debug-APK
-          path: apk-output/*.apk
+          path: apk-output/Zuzu-AI-v*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish Permanent GitHub Release (APK + version.json)
+        if: github.event_name == 'push' || inputs.publish_release != false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN_NO="${GITHUB_RUN_NUMBER:-1}"
+          VERSION_CODE=$((1000 + RUN_NO))
+          VERSION_NAME="3.8.${RUN_NO}"
+          TAG="v${VERSION_NAME}-build${VERSION_CODE}"
+          APK_SHA256="$(sha256sum apk-output/Zuzu-AI.apk | awk '{print $1}')"
+          NOTES="$(python3 - <<'PY'
+          import json
+          m = json.load(open("apk-output/version.json", encoding="utf-8"))
+          lines = [f"- {c}" for c in m.get("changelog", [])]
+          print("\n".join(lines))
+          PY
+          )"
+          BODY="$(printf '%s\n\nSHA-256: `%s`\n' "$NOTES" "$APK_SHA256")"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" apk-output/Zuzu-AI.apk apk-output/version.json --clobber
+            gh release edit "$TAG" --title "Zuzu AI v${VERSION_NAME} (Build ${VERSION_CODE})" --notes "$BODY" --latest
+          else
+            gh release create "$TAG" apk-output/Zuzu-AI.apk apk-output/version.json \
+              --title "Zuzu AI v${VERSION_NAME} (Build ${VERSION_CODE})" \
+              --notes "$BODY" \
+              --latest
+          fi
+          echo "Published permanent GitHub Release: $TAG"

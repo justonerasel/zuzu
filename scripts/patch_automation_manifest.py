@@ -45,6 +45,28 @@ if "ZuzuScreenShareService" not in s:
     ])
     s = s.replace("</application>", screen_svc, 1)
 
+if "REQUEST_INSTALL_PACKAGES" not in s:
+    s = s.replace(
+        "<application",
+        '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application',
+        1,
+    )
+
+if ".zuzuupdate" not in s:
+    provider = "\n".join([
+        '        <provider',
+        '            android:name="androidx.core.content.FileProvider"',
+        '            android:authorities="${applicationId}.zuzuupdate"',
+        '            android:exported="false"',
+        '            android:grantUriPermissions="true">',
+        '            <meta-data',
+        '                android:name="android.support.FILE_PROVIDER_PATHS"',
+        '                android:resource="@xml/zuzu_update_paths" />',
+        '        </provider>',
+        '    </application>',
+    ])
+    s = s.replace("</application>", provider, 1)
+
 open(p, "w", encoding="utf-8").write(s)
 ET.parse(p)
-print("Automation & ScreenShare services added to AndroidManifest.xml and XML validated")
+print("Automation, ScreenShare & In-App Update entries added to AndroidManifest.xml and XML validated")

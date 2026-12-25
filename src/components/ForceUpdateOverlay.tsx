@@ -40,7 +40,7 @@ export const ForceUpdateOverlay: React.FC<ForceUpdateOverlayProps> = ({
 
         <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-bold uppercase tracking-wider mb-2">
           <AlertTriangle className="w-3 h-3" />
-          <span>OTA Update Required</span>
+          <span>Update Required</span>
         </div>
 
         <h2 className="text-xl font-black text-slate-900 tracking-tight">
@@ -57,7 +57,7 @@ export const ForceUpdateOverlay: React.FC<ForceUpdateOverlayProps> = ({
             <span className="font-mono text-slate-500">v{APP_VERSION}</span>
           </div>
           <div className="flex justify-between font-bold text-purple-800">
-            <span>Latest OTA Release:</span>
+            <span>Latest Release:</span>
             <span className="font-mono">{updateInfo.latestVersion}</span>
           </div>
           {updateInfo.changelogSummary && updateInfo.changelogSummary.length > 0 && (
@@ -79,7 +79,7 @@ export const ForceUpdateOverlay: React.FC<ForceUpdateOverlayProps> = ({
             className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white text-xs font-bold shadow-md shadow-purple-200 flex items-center justify-center gap-1.5 transition-all"
           >
             <RefreshCw className="w-4 h-4" />
-            <span>Install In-App OTA Update</span>
+            <span>Check &amp; Download Update</span>
           </button>
 
           <a

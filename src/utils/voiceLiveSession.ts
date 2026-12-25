@@ -335,6 +335,15 @@ export class VoiceLiveSessionManager {
     );
   }
 
+  private needsPersonalityReset(prev: LiveSessionConfig | null, next: LiveSessionConfig): boolean {
+    if (!prev) return false;
+    return (
+      prev.personality !== next.personality ||
+      prev.customPersonalityPrompt !== next.customPersonalityPrompt ||
+      prev.gfIntensity !== next.gfIntensity
+    );
+  }
+
   private hasContextChanged(prev: LiveSessionConfig | null, next: LiveSessionConfig): boolean {
     if (!prev) return true;
     return (
@@ -353,9 +362,19 @@ export class VoiceLiveSessionManager {
   updateContext(nextConfig: LiveSessionConfig): void {
     const prev = this.config;
     const hardChange = Boolean(prev && this.needsHardReconnect(prev, nextConfig));
+    const personalityChanged = Boolean(prev && this.needsPersonalityReset(prev, nextConfig));
     const contextChanged = this.hasContextChanged(prev, nextConfig);
     this.config = { ...nextConfig };
-    if (nextConfig.recentTurns && nextConfig.recentTurns.length > 0 && this.recentTurns.length === 0) {
+    if (personalityChanged) {
+      // Clear stale resumption handle & previous-mode turns so e.g. Zen G tui-tukari never bleeds into GF/Friendly mode
+      this.resumptionHandle = '';
+      this.resumable = false;
+      this.recentTurns = [];
+    } else if (hardChange) {
+      // Clear stale resumption handle so Gemini Live actually starts with the new male/female voice ID
+      this.resumptionHandle = '';
+      this.resumable = false;
+    } else if (nextConfig.recentTurns && nextConfig.recentTurns.length > 0 && this.recentTurns.length === 0) {
       this.recentTurns = nextConfig.recentTurns.slice(-8);
     }
     if (this.pcmPlayer) {
@@ -367,6 +386,12 @@ export class VoiceLiveSessionManager {
     if (hardChange) {
       logVoiceConnectionEvent('voice_identity_changed', `Switching to ${nextConfig.voiceName}`);
       void this.reconnectNow('voice_changed');
+      return;
+    }
+
+    if (personalityChanged) {
+      logVoiceConnectionEvent('personality_changed', `Switching to ${nextConfig.personality}`);
+      void this.reconnectNow('personality_changed');
       return;
     }
 
@@ -398,12 +423,22 @@ export class VoiceLiveSessionManager {
   async ensureConnected(
     config: LiveSessionConfig
   ): Promise<{ connected: boolean; reused: boolean; error?: string; status?: number; quotaScope?: GeminiQuotaScope }> {
-    if (config.recentTurns && config.recentTurns.length > 0 && this.recentTurns.length === 0) {
+    const hardVoiceChange = Boolean(this.config && this.needsHardReconnect(this.config, config));
+    const personalityChanged = Boolean(this.config && this.needsPersonalityReset(this.config, config));
+
+    if (personalityChanged) {
+      this.resumptionHandle = '';
+      this.resumable = false;
+      this.recentTurns = [];
+    } else if (hardVoiceChange) {
+      this.resumptionHandle = '';
+      this.resumable = false;
+    } else if (config.recentTurns && config.recentTurns.length > 0 && this.recentTurns.length === 0) {
       this.recentTurns = config.recentTurns.slice(-8);
     }
 
-    // Reuse already-open session across turns unless voice or API key changed
-    if (this.isConnected() && this.config && !this.needsHardReconnect(this.config, config)) {
+    // Reuse already-open session across turns unless voice, API key, or personality changed
+    if (this.isConnected() && this.config && !hardVoiceChange && !personalityChanged) {
       this.updateContext(config);
       return { connected: true, reused: true };
     }
@@ -413,9 +448,9 @@ export class VoiceLiveSessionManager {
       return this.connectPromise;
     }
 
-    const hardVoiceChange = Boolean(this.config && this.isConnected() && this.needsHardReconnect(this.config, config));
+    const mustResetSocket = Boolean(this.isConnected() && (hardVoiceChange || personalityChanged));
     this.config = { ...config };
-    if (hardVoiceChange) {
+    if (mustResetSocket) {
       this.closeWebSocketOnly();
     }
 

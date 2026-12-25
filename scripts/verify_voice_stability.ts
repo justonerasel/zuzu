@@ -109,19 +109,34 @@ async function runTests() {
     assert.equal(c3.reused, true);
     assert.equal(sockets.length, 1, 'Multi-turn conversation must reuse the open Live WebSocket');
 
-    // Mid-session personality/language change sends context_update without dropping socket
+    // Mid-session language-only change sends context_update without dropping socket
+    manager.updateContext({
+      ...SAMPLE_CONFIG,
+      recognitionLanguage: 'en-US'
+    });
+    assert.equal(sockets.length, 1);
+    const ctxMsg = sockets[0].sent.find((m) => m.type === 'context_update');
+    assert.ok(ctxMsg, 'Mid-session language change should send context_update');
+    assert.equal(ctxMsg.recognitionLanguage, 'en-US');
+
+    // Mid-session personality change intentionally clears handle & recentTurns and reconnects
+    // so previous-mode instructions/turns (e.g. Zen G tui-tukari) cannot bleed into the new mode
     manager.updateContext({
       ...SAMPLE_CONFIG,
       personality: 'GF Mode',
       recognitionLanguage: 'en-US'
     });
-    assert.equal(sockets.length, 1);
-    const ctxMsg = sockets[0].sent.find((m) => m.type === 'context_update');
-    assert.ok(ctxMsg, 'Mid-session personality/language change should send context_update');
-    assert.equal(ctxMsg.personality, 'GF Mode');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sockets.length, 2, 'Personality change must reconnect cleanly to prevent old-mode bleed');
+    const gfSetup = sockets[1].sent.find((m) => m.type === 'reconnect' || m.type === 'setup');
+    assert.ok(gfSetup, 'Clean reconnect after personality change should send fresh setup/reconnect payload');
+    assert.equal(gfSetup.personality, 'GF Mode');
+    assert.equal(gfSetup.resumptionHandle, '', 'Fresh personality reconnect must clear resumptionHandle');
+    assert.equal(gfSetup.recentTurns.length, 0, 'Fresh personality session must not replay old-mode turns');
+    assert.equal(manager.getResumptionHandle(), '');
 
     // sessionResumptionUpdate + GoAway preemptive reconnect preserves handle
-    sockets[0].triggerMessage({
+    sockets[1].triggerMessage({
       type: 'session_resumption_update',
       newHandle: 'resume-handle-xyz',
       resumable: true
@@ -129,7 +144,7 @@ async function runTests() {
     assert.equal(manager.getResumptionHandle(), 'resume-handle-xyz');
     assert.equal(getVoiceConnectionDiagnostics().resumptionHandlePresent, true);
 
-    sockets[0].triggerMessage({
+    sockets[1].triggerMessage({
       type: 'go_away',
       timeLeft: '1800ms',
       resumptionHandle: 'resume-handle-xyz',
@@ -138,8 +153,8 @@ async function runTests() {
     assert.equal(getVoiceConnectionDiagnostics().goAwayCount >= 1, true);
 
     await new Promise((r) => setTimeout(r, 420));
-    assert.equal(sockets.length, 2, 'GoAway must trigger preemptive clean reconnect');
-    const reconnectSetup = sockets[1].sent.find((m) => m.type === 'reconnect');
+    assert.equal(sockets.length, 3, 'GoAway must trigger preemptive clean reconnect');
+    const reconnectSetup = sockets[2].sent.find((m) => m.type === 'reconnect');
     assert.ok(reconnectSetup, 'Reconnect payload should be emitted after GoAway');
     assert.equal(reconnectSetup.resumptionHandle, 'resume-handle-xyz', 'Resumption handle must be passed on GoAway reconnect');
     assert.equal(manager.getStatus(), 'connected');

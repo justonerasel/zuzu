@@ -514,13 +514,13 @@ app.get('/api/system/check-update', (req, res) => {
     status: hasNewerVersion ? 'update_available' : 'up_to_date',
     updateRequired: hasNewerVersion,
     forceUpdate: forceFlag,
-    otaAvailable: true,
-    otaMethod: 'in_app_delta',
+    otaAvailable: false,
+    otaMethod: 'github_release_apk',
     targetCompatibility: 'Android 9.0 (Pie) through Android 16',
     websiteUrl: 'https://ais-pre-requvmmuycwborvooarj55-817905745905.asia-east1.run.app',
     message: forceFlag
-      ? `OTA update required (v${latestVer}). Syncing Zuzu AI ${latest?.title || 'latest release'}.`
-      : `Zuzu AI is up to date on v${latestVer} (OTA Verified) — ${latest?.title || 'Latest Release'}.`,
+      ? `Update required (v${latestVer}). Download the latest official Zuzu AI APK.`
+      : `Zuzu AI is up to date on v${latestVer}.`,
     changelogSummary: summaryItems,
     latestRelease: latest
   });

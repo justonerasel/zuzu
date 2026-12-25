@@ -585,7 +585,7 @@ function buildSystemInstruction(
     isScreenSharing
   });
   const modeForBridge = contextMode || (isVoiceMode ? 'voice' : 'text');
-  return `${base}${buildCrossModeContextHint(modeForBridge, 3, latestUserMsg ? [latestUserMsg] : [])}`;
+  return `${base}${buildCrossModeContextHint(modeForBridge, 3, latestUserMsg ? [latestUserMsg] : [], settings.activePersonality)}`;
 }
 
 type GeminiRestPart = { text?: string; inlineData?: { mimeType: string; data: string } };

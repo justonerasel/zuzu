@@ -26,6 +26,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(ZuzuNativeBridgePlugin.class);
         registerPlugin(ZuzuAutomationPlugin.class);
+        registerPlugin(ZuzuUpdatePlugin.class);
         super.onCreate(savedInstanceState);
 
         Window window = getWindow();

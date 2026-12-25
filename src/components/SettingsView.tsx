@@ -2625,6 +2625,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
 
                 </div>
+
+                {/* Zuzu Living Characters Toggle */}
+                <div className="p-4 bg-white/90 border border-violet-100 rounded-2xl shadow-xs flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-800">
+                      Zuzu 3D Companion
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                      One tiny high-res 3D companion that freely explores the screen, plays activities, and reacts to app events.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.livingCharactersEnabled !== false}
+                    onClick={() => {
+                      playHapticSound('switch');
+                      onUpdateSettings({
+                        livingCharactersEnabled: settings.livingCharactersEnabled === false
+                      });
+                    }}
+                    className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
+                      settings.livingCharactersEnabled !== false ? 'bg-violet-600' : 'bg-slate-300'
+                    }`}
+                    title="Toggle Zuzu Living Characters"
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ${
+                        settings.livingCharactersEnabled !== false ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
             )}
 

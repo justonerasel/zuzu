@@ -510,7 +510,8 @@ export function validateVoiceTranscript(
 export function buildCrossModeContextHint(
   currentMode: 'text' | 'voice' | 'dashboard',
   maxTurns = 4,
-  excludeTexts: string[] = []
+  excludeTexts: string[] = [],
+  activePersonality?: PersonalityId
 ): string {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return '';
@@ -528,6 +529,10 @@ export function buildCrossModeContextHint(
         if (Array.isArray(parsed)) {
           for (const msg of parsed.slice(-maxTurns)) {
             if (!msg || typeof msg.text !== 'string' || String(msg.id || '').startsWith('seed-')) continue;
+            // Do not leak previous-mode assistant phrasing (e.g., Zen G tui-tukari) into a different active mode
+            if (activePersonality && msg.sender === 'assistant' && msg.personality && msg.personality !== activePersonality) {
+              continue;
+            }
             const clean = stripSpeechControlArtifacts(msg.text).replace(/\s+/g, ' ').trim();
             if (!clean || excludedSet.has(clean.toLowerCase())) continue;
             snippets.push({
@@ -548,8 +553,12 @@ export function buildCrossModeContextHint(
           // For Dashboard inline voice, avoid re-injecting the currently active voice session's latest turns
           const targetSession = currentMode === 'dashboard' && sessions.length > 1 ? sessions[1] : currentMode === 'text' ? sessions[0] : null;
           const msgs = Array.isArray(targetSession?.messages) ? targetSession.messages.slice(-maxTurns) : [];
+          const sessionPersonality = targetSession?.personality;
           for (const msg of msgs) {
             if (!msg || typeof msg.text !== 'string') continue;
+            if (activePersonality && msg.sender === 'assistant' && sessionPersonality && sessionPersonality !== activePersonality) {
+              continue;
+            }
             const clean = stripSpeechControlArtifacts(msg.text).replace(/\s+/g, ' ').trim();
             if (!clean || excludedSet.has(clean.toLowerCase())) continue;
             snippets.push({
@@ -755,6 +764,9 @@ Voice Persona: ${voiceIdentity === 'female' ? 'Female' : 'Male'} companion voice
 PERSONALITY & TONE (${personality}):
 ${personalityGuides[personality] || personalityGuides.Normal}
 ${customPersonalityPrompt && personality !== 'Custom' ? `Extra user style note: ${customPersonalityPrompt.trim()}` : ''}
+STRICT ACTIVE PERSONALITY PRECEDENCE:
+- You MUST speak exclusively in the active "${personality}" personality right now.
+- Completely ignore the tone, slang, catchphrases, or pronouns (such as Zen G tui-tukari তুই/তোকে/তোর) from ANY earlier conversation messages written under a previous mode.${personality !== 'Zen G' ? '\n- Do NOT use Zen G tui-tukari (তুই/তোকে/তোর) or bro/homie slang unless the active personality is Zen G.' : ''}
 
 MULTILINGUAL INTELLIGENCE:
 - You are fluently multilingual across Bengali (natural Bangladeshi phrasing & script), natural Bengali-English (Banglish) code-switching, English, Hindi, Urdu, Nepali, Arabic, Spanish, French, German, Japanese, Korean, Chinese, Turkish, Indonesian, Tamil, and ANY language the user writes or speaks in.

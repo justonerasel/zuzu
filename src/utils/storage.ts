@@ -125,6 +125,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customBgColor: '#FAF5FF',
   customCardColor: '#FFFFFF',
   customAccentColor: '#8B5CF6',
+  livingCharactersEnabled: true,
 
   // Profile & Identity
   userNickname: 'Rasel',
@@ -586,6 +587,19 @@ export function saveAppSettings(settings: Partial<AppSettings>): AppSettings {
   ) {
     nextPatch.previousPersonality = current.activePersonality;
   }
+  // Keep voice gender and Gemini voice ID strictly synchronized
+  if (nextPatch.geminiVoiceName !== undefined) {
+    const matched = getGeminiVoiceByName(nextPatch.geminiVoiceName);
+    if (matched) {
+      nextPatch.geminiVoiceName = matched.id;
+      nextPatch.activeIdentity = matched.gender;
+    }
+  } else if (nextPatch.activeIdentity !== undefined) {
+    const currentVoice = getGeminiVoiceByName(current.geminiVoiceName);
+    if (!currentVoice || currentVoice.gender !== nextPatch.activeIdentity) {
+      nextPatch.geminiVoiceName = getDefaultGeminiVoiceForIdentity(nextPatch.activeIdentity).id;
+    }
+  }
   const updated: AppSettings = { ...current, ...nextPatch };
   if (hasNativeSecureStore()) {
     if (nextPatch.customGeminiApiKey !== undefined) {
@@ -883,6 +897,15 @@ export function restoreAllBackupPayload(
     }
     if (!merged.userNickname && current.userNickname) {
       merged.userNickname = current.userNickname;
+    }
+    const restoredVoice = getGeminiVoiceByName(merged.geminiVoiceName);
+    if (restoredVoice) {
+      merged.geminiVoiceName = restoredVoice.id;
+      merged.activeIdentity = restoredVoice.gender;
+    } else {
+      const def = getDefaultGeminiVoiceForIdentity(merged.activeIdentity === 'female' ? 'female' : 'male');
+      merged.geminiVoiceName = def.id;
+      merged.activeIdentity = def.gender;
     }
     localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(merged));
     return merged;

@@ -22,7 +22,9 @@ import { playHapticSound } from '../utils/audio';
 import { streamUnifiedAiChat } from '../utils/apiConfig';
 import { captureFreshScreenFrame, stopScreenShare, subscribeScreenShare } from '../utils/screenShare';
 import {
+  detectPersonalitySwitchIntent,
   detectVoiceActionIntent,
+  detectVoiceSwitchIntent,
   executeAppLaunchIntent,
   PendingReminderClarification,
   resolvePendingReminderClarification
@@ -82,7 +84,7 @@ function notifyChatUpdated(): void {
   } catch {}
 }
 
-export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyModal }) => {
+export const ChatView: React.FC<ChatViewProps> = ({ settings, onUpdateSettings, onRequestApiKeyModal }) => {
   const [messages, setMessages] = useState<ChatMessage[]>(() => getChatMessages());
   const [inputText, setInputText] = useState('');
   const [isLoading, setIsLoading] = useState<boolean>(() => chatRequestInFlight);
@@ -224,6 +226,60 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
       }
       pendingClarificationRef.current = null;
 
+      // 2.1 Check internal app settings commands: personality mode & voice gender switching (no Accessibility needed)
+      const personalityIntent = detectPersonalitySwitchIntent(
+        text,
+        settings.activePersonality,
+        settings.userNickname
+      );
+      if (personalityIntent.isSwitchCommand && personalityIntent.targetPersonality) {
+        const nextMode = personalityIntent.targetPersonality;
+        onUpdateSettings?.({
+          activePersonality: nextMode,
+          ...(nextMode === 'GF Mode' && settings.activePersonality !== 'GF Mode'
+            ? { previousPersonality: settings.activePersonality }
+            : {})
+        });
+        const assistantMsg: ChatMessage = {
+          id: `chat-ai-${Date.now() + 1}`,
+          conversation_type: 'text',
+          sender: 'assistant',
+          text: personalityIntent.confirmationSpoken,
+          timestamp: Date.now() + 1,
+          voiceIdentity: settings.activeIdentity,
+          personality: nextMode
+        };
+        saveChatMessage(assistantMsg);
+        setMessages(prev => [...prev, assistantMsg]);
+        return;
+      }
+
+      const voiceSwitchIntent = detectVoiceSwitchIntent(
+        text,
+        settings.activeIdentity,
+        settings.geminiVoiceName
+      );
+      if (voiceSwitchIntent.isSwitchCommand && voiceSwitchIntent.targetIdentity) {
+        const nextIdentity = voiceSwitchIntent.targetIdentity;
+        const nextVoice = voiceSwitchIntent.targetVoiceName;
+        onUpdateSettings?.({
+          activeIdentity: nextIdentity,
+          ...(nextVoice ? { geminiVoiceName: nextVoice } : {})
+        });
+        const assistantMsg: ChatMessage = {
+          id: `chat-ai-${Date.now() + 1}`,
+          conversation_type: 'text',
+          sender: 'assistant',
+          text: voiceSwitchIntent.confirmationSpoken,
+          timestamp: Date.now() + 1,
+          voiceIdentity: nextIdentity,
+          personality: settings.activePersonality
+        };
+        saveChatMessage(assistantMsg);
+        setMessages(prev => [...prev, assistantMsg]);
+        return;
+      }
+
       // 3. Check Smart Notebook, Smart Reminder, App Launch & Safe Phone Action commands in text chat
       const diagId = beginVoiceTurnDiagnostics('text_chat');
       markVoiceTurnStage(diagId, 'intent_check_start');
@@ -301,13 +357,16 @@ export const ChatView: React.FC<ChatViewProps> = ({ settings, onRequestApiKeyMod
         }
       }
 
-      const conversationContext = updatedMessages.map(m => ({
-        sender: m.sender,
-        text: m.text,
-        usedRealtimeSearch: m.usedRealtimeSearch
-      }));
+      // Exclude previous-mode assistant turns (e.g., Zen G tui-tukari) so they never override the newly selected personality
+      const conversationContext = updatedMessages
+        .filter((m) => m.sender === 'user' || m.personality === settings.activePersonality)
+        .map(m => ({
+          sender: m.sender,
+          text: m.text,
+          usedRealtimeSearch: m.usedRealtimeSearch
+        }));
 
-        const screenFrameBase64 = (await captureFreshScreenFrame()) || undefined;
+        const screenFrameBase64 = isScreenSharing ? (await captureFreshScreenFrame()) || undefined : undefined;
         if (controller.signal.aborted) {
           markVoiceTurnStage(diagId, 'turn_cancelled', 'aborted_before_fetch');
           return;

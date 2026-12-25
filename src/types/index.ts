@@ -202,6 +202,7 @@ export interface AppSettings {
   customBgColor: string;
   customCardColor: string;
   customAccentColor: string;
+  livingCharactersEnabled?: boolean;
 
   // Profile & Identity
   userNickname: string;

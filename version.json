@@ -1,0 +1,16 @@
+{
+  "versionCode": 380,
+  "versionName": "3.8.0",
+  "title": "Zuzu AI v3.8.0",
+  "apkUrl": "https://github.com/justonerasel/zuzu/releases/latest/download/Zuzu-AI.apk",
+  "releaseUrl": "https://github.com/justonerasel/zuzu/releases/latest",
+  "publishedAt": "2026-12-25T00:00:00Z",
+  "sizeBytes": 0,
+  "sha256": "",
+  "changelog": [
+    "Added Zuzu Living Characters miniature 3D animations with Settings toggle",
+    "Fixed voice gender and personality mode switching across active Live sessions",
+    "Sped up Dashboard voice pipeline by reusing the persistent Live WebSocket",
+    "Added automatic in-app update checking with official GitHub Releases manifest"
+  ]
+}
