@@ -407,34 +407,4 @@ jobs:
         with:
           name: Zuzu-AI-v3.8.0-debug-APK
           path: apk-output/Zuzu-AI-v3.8.0-b380-debug.apk
-          retention-days: 30
-          if-no-files-found: error
-
-      - name: Publish release for the in-app update window
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          N="${{ github.run_number }}"
-          TAG="build-${N}"
-          SRC="apk-output/Zuzu-AI-v3.8.0-b380-debug.apk"
-          cp "$SRC" apk-output/Zuzu-AI.apk
-          SHA="$(sha256sum apk-output/Zuzu-AI.apk | cut -d' ' -f1)"
-          MSG="$(git log -1 --pretty=%s || true)"
-          {
-            echo "Zuzu AI build ${N}"
-            echo
-            echo "${MSG:-Bug fixes and improvements.}"
-            echo
-            echo "sha256: ${SHA}"
-          } > release-notes.md
-          gh release create "$TAG" apk-output/Zuzu-AI.apk \
-            --title "Zuzu AI build ${N}" \
-            --notes-file release-notes.md \
-            --target "${{ github.sha }}" \
-            --latest
-          # keep only the newest 5 releases
-          gh release list --limit 100 --json tagName -q '.[5:][].tagName' | while read -r old; do
-            [ -n "$old" ] && gh release delete "$old" --cleanup-tag -y || true
-          done
+          retention-days
