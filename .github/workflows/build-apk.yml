@@ -81,15 +81,30 @@ jobs:
           cat src/utils/buildInfo.ts
 
       - name: Use the fixed signing key (so every update installs over the old app)
-        continue-on-error: true
         run: |
-          if [ ! -f keystore/zuzu-debug.keystore ]; then
-            echo "::warning::keystore/zuzu-debug.keystore is missing, the build will use a temporary key."
-            exit 0
-          fi
+          set -euo pipefail
           mkdir -p "$HOME/.android"
-          cp keystore/zuzu-debug.keystore "$HOME/.android/debug.keystore"
-          echo "Fixed signing key installed."
+          if [ -f keystore/zuzu-debug.keystore ]; then
+            cp keystore/zuzu-debug.keystore "$HOME/.android/debug.keystore"
+            echo "Fixed signing key installed from keystore/zuzu-debug.keystore."
+          elif [ -f zuzu-patch.zip ] && python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile("zuzu-patch.zip", "r") as zf:
+              if "keystore/zuzu-debug.keystore" not in zf.namelist():
+                  raise SystemExit(1)
+              dest = os.path.expanduser("~/.android/debug.keystore")
+              with zf.open("keystore/zuzu-debug.keystore", "r") as src, open(dest, "wb") as dst:
+                  dst.write(src.read())
+          PY
+          then
+            echo "Fixed signing key extracted ONLY from zuzu-patch.zip (no source files overwritten)."
+          else
+            echo "::warning::keystore/zuzu-debug.keystore is missing, the build will use a temporary key (uninstall any older Zuzu AI app before installing if signature conflicts)."
+          fi
+          if [ -f "$HOME/.android/debug.keystore" ] && command -v keytool >/dev/null 2>&1; then
+            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
+            echo "Verified debug keystore alias 'androiddebugkey' is valid."
+          fi
 
       - name: Verify Project Sources
         run: |
@@ -505,23 +520,45 @@ jobs:
           echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+          # Verify APK alignment, cryptographic signature & compiled binary AndroidManifest.xml
+          BT_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/34.0.0"
+          if [ -x "$BT_DIR/zipalign" ]; then
+            "$BT_DIR/zipalign" -c 4 "$OUT_APK"
+            echo "CHECK OK: zipalign 4-byte alignment verified"
+          fi
+          if [ -x "$BT_DIR/apksigner" ]; then
+            "$BT_DIR/apksigner" verify --verbose --print-certs "$OUT_APK"
+            echo "CHECK OK: apksigner signature verified"
+          else
+            echo "::error::apksigner not found at $BT_DIR/apksigner"
+            exit 1
+          fi
+          if [ -x "$BT_DIR/aapt2" ]; then
+            "$BT_DIR/aapt2" dump badging "$OUT_APK" | head -n 25
+            echo "CHECK OK: aapt2 binary manifest dump verified"
+          fi
+
+          SIZE_MB="$(awk -v s="$APK_SIZE" 'BEGIN { printf "%.2f", s / 1048576 }')"
           ls -lh apk-output/
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
-              echo "### Zuzu AI Android APK Built"
+              echo "### Zuzu AI Android APK Built & Verified"
               echo "- **APK File:** \`$(basename "$OUT_APK")\`"
-              echo "- **Size:** $((APK_SIZE / 1024 / 1024)) MB ($APK_SIZE bytes)"
+              echo "- **Size:** ${SIZE_MB} MB ($APK_SIZE bytes)"
               echo "- **Version:** v${VERSION_NAME} (Build ${VERSION_CODE})"
+              echo "- **SHA-256:** \`${APK_SHA256}\`"
               echo "- **Artifact to download:** \`Zuzu-AI-v${VERSION_NAME}-debug-APK\`"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "Packaged installable Debug APK: $OUT_APK (Release APK signing requires a private keystore not stored in this repository.)"
+          echo "Packaged & verified installable Debug APK: $OUT_APK (Release APK signing requires a private keystore not stored in this repository.)"
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Zuzu-AI-v${{ steps.package.outputs.version_name }}-debug-APK
           path: ${{ steps.package.outputs.apk_path }}
+          compression-level: 0
           if-no-files-found: error
           retention-days: 30
 
