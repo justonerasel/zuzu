@@ -437,13 +437,17 @@ jobs:
           fi
 
       - name: Package APK & Generate version.json Manifest
+        id: package
         run: |
           set -euo pipefail
-          DEBUG_APK="$(find android/app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)"
+          DEBUG_APK="$(find android/app/build/outputs/apk/debug -maxdepth 3 -type f -name '*.apk' | head -n 1 || true)"
           if [ -z "$DEBUG_APK" ] || [ ! -s "$DEBUG_APK" ]; then
+            echo "Contents of android/app/build/outputs/apk/:"
+            find android/app/build/outputs/apk -maxdepth 4 2>/dev/null || true
             echo "::error::No installable Debug APK was generated under android/app/build/outputs/apk/debug/"
             exit 1
           fi
+          rm -rf apk-output
           mkdir -p apk-output
           RUN_NO="${GITHUB_RUN_NUMBER:-1}"
           VERSION_CODE=$((1000 + RUN_NO))
@@ -452,17 +456,27 @@ jobs:
           STABLE_APK="apk-output/Zuzu-AI.apk"
           cp -v "$DEBUG_APK" "$OUT_APK"
           cp -v "$DEBUG_APK" "$STABLE_APK"
+          test -s "$OUT_APK" || { echo "::error::Packaged APK missing or empty: $OUT_APK"; exit 1; }
+          test -s "$STABLE_APK" || { echo "::error::Stable APK missing or empty: $STABLE_APK"; exit 1; }
           APK_SHA256="$(sha256sum "$STABLE_APK" | awk '{print $1}')"
           APK_SIZE="$(stat -c%s "$STABLE_APK")"
-          export VERSION_CODE VERSION_NAME APK_SHA256 APK_SIZE
+          export VERSION_CODE VERSION_NAME APK_SHA256 APK_SIZE OUT_APK
           python3 - <<'PY'
-          import json, os, datetime
+          import json, os, datetime, zipfile
+
+          out_apk = os.environ["OUT_APK"]
+          with zipfile.ZipFile(out_apk, "r") as zf:
+              names = zf.namelist()
+          assert "AndroidManifest.xml" in names, "APK missing AndroidManifest.xml"
+          assert any(n.endswith(".dex") for n in names), "APK missing classes.dex"
+          size = int(os.environ["APK_SIZE"])
+          assert size > 100_000, f"APK file unexpectedly small ({size} bytes)"
+          print(f"Verified valid Android APK: {out_apk} ({size / (1024 * 1024):.2f} MB, {len(names)} entries)")
 
           repo = os.environ.get("GITHUB_REPOSITORY", "justonerasel/zuzu")
           vc = int(os.environ["VERSION_CODE"])
           vn = os.environ["VERSION_NAME"]
           sha = os.environ["APK_SHA256"]
-          size = int(os.environ["APK_SIZE"])
           tag = f"v{vn}-build{vc}"
           base_changelog = [f"Zuzu AI v{vn} (Build {vc})"]
           if os.path.exists("version.json"):
@@ -488,16 +502,34 @@ jobs:
               f.write("\n")
           print("Generated apk-output/version.json:", json.dumps(manifest, indent=2))
           PY
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           ls -lh apk-output/
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Zuzu AI Android APK Built"
+              echo "- **APK File:** \`$(basename "$OUT_APK")\`"
+              echo "- **Size:** $((APK_SIZE / 1024 / 1024)) MB ($APK_SIZE bytes)"
+              echo "- **Version:** v${VERSION_NAME} (Build ${VERSION_CODE})"
+              echo "- **Artifact to download:** \`Zuzu-AI-v${VERSION_NAME}-debug-APK\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "Packaged installable Debug APK: $OUT_APK (Release APK signing requires a private keystore not stored in this repository.)"
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Zuzu-AI-v3.8.${{ github.run_number }}-debug-APK
-          path: |
-            apk-output/Zuzu-AI-v*.apk
-            apk-output/version.json
+          name: Zuzu-AI-v${{ steps.package.outputs.version_name }}-debug-APK
+          path: ${{ steps.package.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Version Manifest Artifact (version.json)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zuzu-AI-v${{ steps.package.outputs.version_name }}-version-manifest
+          path: apk-output/version.json
           if-no-files-found: error
           retention-days: 30
 
